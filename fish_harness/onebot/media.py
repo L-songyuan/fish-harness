@@ -46,6 +46,9 @@ MAX_TOTAL_DECODE_PIXELS = 256_000_000
 MAX_DURATION_MS = 30 * 60 * 1000
 MAX_STORYBOARD_FRAMES = 8
 MAX_STORYBOARD_SIDE = 1536
+MAX_VISION_SIDE = 1280
+MAX_VISION_BYTES = 256 * 1024
+VISION_JPEG_QUALITY = 85
 DEFAULT_FRAME_DURATION_MS = 100
 SIMILARITY_MSE = 1.0
 LABEL_HEIGHT = 24
@@ -85,6 +88,8 @@ class NormalizedImage:
     frame_count: int
     sha256: str
     storyboard: Optional[AnimationStoryboard] = None
+    vision_width: int = 0
+    vision_height: int = 0
 
 
 def detect_image_mime(raw_bytes: bytes) -> str:
@@ -123,6 +128,62 @@ def _rgb_frame(image: Image.Image) -> Image.Image:
     background = Image.new("RGBA", rgba.size, "white")
     background.alpha_composite(rgba)
     return background.convert("RGB")
+
+
+def _encode_vision_bounded(
+    image: Image.Image,
+    *,
+    max_side: int = MAX_VISION_SIDE,
+    max_bytes: int = MAX_VISION_BYTES,
+    allow_png_if_smaller: bool = False,
+    pnginfo: Optional[PngInfo] = None,
+) -> Tuple[bytes, str, int, int]:
+    """Resize and compress a vision-facing image so dimensions <= max_side and bytes <= max_bytes."""
+    rgb = _rgb_frame(image) if image.mode != "RGB" else image.copy()
+    if max(rgb.width, rgb.height) > max_side:
+        rgb.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
+
+    png_bytes: Optional[bytes] = None
+    if allow_png_if_smaller or pnginfo is not None:
+        pbuf = BytesIO()
+        if pnginfo is not None:
+            rgb.save(pbuf, format="PNG", optimize=True, pnginfo=pnginfo)
+        else:
+            rgb.save(pbuf, format="PNG", optimize=True)
+        cand_png = pbuf.getvalue()
+        if len(cand_png) <= max_bytes:
+            png_bytes = cand_png
+
+    best_jpeg: Optional[bytes] = None
+    for quality in (VISION_JPEG_QUALITY, 75, 65):
+        jbuf = BytesIO()
+        rgb.save(jbuf, format="JPEG", quality=quality, optimize=True)
+        cand = jbuf.getvalue()
+        best_jpeg = cand
+        if len(cand) <= max_bytes:
+            if png_bytes is not None and len(png_bytes) <= len(cand):
+                return png_bytes, "image/png", rgb.width, rgb.height
+            return cand, "image/jpeg", rgb.width, rgb.height
+
+    if png_bytes is not None:
+        return png_bytes, "image/png", rgb.width, rgb.height
+
+    # Progressive resize fallback if even quality=65 exceeded max_bytes.
+    for side in (960, 720, 512, 384):
+        if max(rgb.width, rgb.height) > side:
+            scaled = rgb.copy()
+            scaled.thumbnail((side, side), Image.Resampling.LANCZOS)
+        else:
+            scaled = rgb
+        jbuf = BytesIO()
+        scaled.save(jbuf, format="JPEG", quality=70, optimize=True)
+        cand = jbuf.getvalue()
+        best_jpeg = cand
+        if len(cand) <= max_bytes:
+            return cand, "image/jpeg", scaled.width, scaled.height
+
+    assert best_jpeg is not None
+    return best_jpeg, "image/jpeg", rgb.width, rgb.height
 
 
 def _signature(image: Image.Image) -> np.ndarray:
@@ -208,9 +269,15 @@ def build_animation_storyboard(
                     raise ValueError("Animation frame scan limit exceeded")
                 check_frame(source)
                 source.load()
-                frame_duration = float(source.info.get("duration", DEFAULT_FRAME_DURATION_MS))
+                raw_duration = source.info.get("duration", DEFAULT_FRAME_DURATION_MS)
+                try:
+                    frame_duration = float(
+                        DEFAULT_FRAME_DURATION_MS if raw_duration is None else raw_duration
+                    )
+                except (TypeError, ValueError):
+                    frame_duration = float(DEFAULT_FRAME_DURATION_MS)
                 if not isfinite(frame_duration) or frame_duration < 0:
-                    raise ValueError("Invalid animation frame duration")
+                    frame_duration = float(DEFAULT_FRAME_DURATION_MS)
                 frame_duration_ms = max(1, round(frame_duration)) if frame_duration > 0 else DEFAULT_FRAME_DURATION_MS
                 timestamps.append(duration_ms)
                 duration_ms += frame_duration_ms
@@ -233,7 +300,6 @@ def build_animation_storyboard(
         with Image.open(BytesIO(image_bytes)) as source:
             for index in range(indices[-1] + 1):
                 source.seek(index)
-                check_frame(source)
                 source.load()
                 if index in indices:
                     frame = _rgb_frame(source)
@@ -313,12 +379,16 @@ def normalize_image_for_storage(
                 buf = BytesIO()
                 rgb.save(buf, format="PNG")
                 clean_png = buf.getvalue()
+                if max(rgb.width, rgb.height) <= MAX_VISION_SIDE and len(clean_png) <= MAX_VISION_BYTES:
+                    v_bytes, v_mime, vw, vh = clean_png, "image/png", rgb.width, rgb.height
+                else:
+                    v_bytes, v_mime, vw, vh = _encode_vision_bounded(rgb)
                 return NormalizedImage(
                     raw_bytes=image_bytes,
                     storage_bytes=clean_png,
-                    vision_bytes=clean_png,
+                    vision_bytes=v_bytes,
                     mime_type="image/png",
-                    vision_mime_type="image/png",
+                    vision_mime_type=v_mime,
                     source_format="MPO",
                     width=rgb.width,
                     height=rgb.height,
@@ -326,6 +396,8 @@ def normalize_image_for_storage(
                     frame_count=1,
                     sha256=sha256,
                     storyboard=None,
+                    vision_width=vw,
+                    vision_height=vh,
                 )
 
             # Handle GIF (static or animated) -> clean PNG for storage; storyboard for vision if animated.
@@ -342,18 +414,34 @@ def normalize_image_for_storage(
                         storyboard = build_animation_storyboard(
                             image_bytes,
                             max_frames=max_storyboard_frames,
+                            max_side=min(MAX_STORYBOARD_SIDE, MAX_VISION_SIDE),
                         )
                     except ValueError as exc:
                         logger.warning("Animated GIF storyboard failed (%s); falling back to frame-0 PNG", exc)
                         storyboard = None
 
-                vision_bytes = storyboard.png_bytes if storyboard is not None else snapshot_png
+                if storyboard is not None:
+                    with Image.open(BytesIO(storyboard.png_bytes)) as sb_im:
+                        sb_w, sb_h = sb_im.size
+                        if max(sb_w, sb_h) <= MAX_VISION_SIDE and len(storyboard.png_bytes) <= MAX_VISION_BYTES:
+                            vision_bytes, vision_mime, vw, vh = storyboard.png_bytes, "image/png", sb_w, sb_h
+                        else:
+                            sb_meta = PngInfo()
+                            sb_meta.add_text(STORYBOARD_METADATA_KEY, STORYBOARD_METADATA_VALUE)
+                            vision_bytes, vision_mime, vw, vh = _encode_vision_bounded(
+                                sb_im, allow_png_if_smaller=True, pnginfo=sb_meta
+                            )
+                elif max(first_rgb.width, first_rgb.height) <= MAX_VISION_SIDE and len(snapshot_png) <= MAX_VISION_BYTES:
+                    vision_bytes, vision_mime, vw, vh = snapshot_png, "image/png", first_rgb.width, first_rgb.height
+                else:
+                    vision_bytes, vision_mime, vw, vh = _encode_vision_bounded(first_rgb)
+
                 return NormalizedImage(
                     raw_bytes=image_bytes,
                     storage_bytes=snapshot_png,
                     vision_bytes=vision_bytes,
                     mime_type="image/png",
-                    vision_mime_type="image/png",
+                    vision_mime_type=vision_mime,
                     source_format="GIF",
                     width=width,
                     height=height,
@@ -361,6 +449,8 @@ def normalize_image_for_storage(
                     frame_count=storyboard.source_frame_count if storyboard is not None else n_frames,
                     sha256=sha256,
                     storyboard=storyboard,
+                    vision_width=vw,
+                    vision_height=vh,
                 )
 
             # Handle animated WEBP / APNG.
@@ -377,18 +467,34 @@ def normalize_image_for_storage(
                         storyboard = build_animation_storyboard(
                             image_bytes,
                             max_frames=max_storyboard_frames,
+                            max_side=min(MAX_STORYBOARD_SIDE, MAX_VISION_SIDE),
                         )
                     except ValueError as exc:
                         logger.warning("Animated %s storyboard failed (%s); falling back to frame-0 PNG", source_format, exc)
                         storyboard = None
 
-                vision_bytes = storyboard.png_bytes if storyboard is not None else snapshot_png
+                if storyboard is not None:
+                    with Image.open(BytesIO(storyboard.png_bytes)) as sb_im:
+                        sb_w, sb_h = sb_im.size
+                        if max(sb_w, sb_h) <= MAX_VISION_SIDE and len(storyboard.png_bytes) <= MAX_VISION_BYTES:
+                            vision_bytes, vision_mime, vw, vh = storyboard.png_bytes, "image/png", sb_w, sb_h
+                        else:
+                            sb_meta = PngInfo()
+                            sb_meta.add_text(STORYBOARD_METADATA_KEY, STORYBOARD_METADATA_VALUE)
+                            vision_bytes, vision_mime, vw, vh = _encode_vision_bounded(
+                                sb_im, allow_png_if_smaller=True, pnginfo=sb_meta
+                            )
+                elif max(first_rgb.width, first_rgb.height) <= MAX_VISION_SIDE and len(snapshot_png) <= MAX_VISION_BYTES:
+                    vision_bytes, vision_mime, vw, vh = snapshot_png, "image/png", first_rgb.width, first_rgb.height
+                else:
+                    vision_bytes, vision_mime, vw, vh = _encode_vision_bounded(first_rgb)
+
                 return NormalizedImage(
                     raw_bytes=image_bytes,
                     storage_bytes=snapshot_png,
                     vision_bytes=vision_bytes,
                     mime_type="image/png",
-                    vision_mime_type="image/png",
+                    vision_mime_type=vision_mime,
                     source_format=source_format,
                     width=width,
                     height=height,
@@ -396,18 +502,43 @@ def normalize_image_for_storage(
                     frame_count=storyboard.source_frame_count if storyboard is not None else n_frames,
                     sha256=sha256,
                     storyboard=storyboard,
+                    vision_width=vw,
+                    vision_height=vh,
                 )
 
-            # Standard static images (JPEG / PNG / WEBP): keep byte-identical!
+            # Standard static images (JPEG / PNG / WEBP): keep byte-identical within vision bounds;
+            # downscale/compress vision_bytes when oversized (>1280px or >256KiB) while preserving storage_bytes!
             if source_format in {"JPEG", "PNG", "WEBP"}:
                 mime_map = {"JPEG": "image/jpeg", "PNG": "image/png", "WEBP": "image/webp"}
                 mime = mime_map[source_format]
+                if max(width, height) <= MAX_VISION_SIDE and len(image_bytes) <= MAX_VISION_BYTES:
+                    return NormalizedImage(
+                        raw_bytes=image_bytes,
+                        storage_bytes=image_bytes,
+                        vision_bytes=image_bytes,
+                        mime_type=mime,
+                        vision_mime_type=mime,
+                        source_format=source_format,
+                        width=width,
+                        height=height,
+                        animated=False,
+                        frame_count=1,
+                        sha256=sha256,
+                        storyboard=None,
+                        vision_width=width,
+                        vision_height=height,
+                    )
+                transposed = ImageOps.exif_transpose(img)
+                v_bytes, v_mime, vw, vh = _encode_vision_bounded(
+                    transposed,
+                    allow_png_if_smaller=(source_format == "PNG"),
+                )
                 return NormalizedImage(
                     raw_bytes=image_bytes,
                     storage_bytes=image_bytes,
-                    vision_bytes=image_bytes,
+                    vision_bytes=v_bytes,
                     mime_type=mime,
-                    vision_mime_type=mime,
+                    vision_mime_type=v_mime,
                     source_format=source_format,
                     width=width,
                     height=height,
@@ -415,6 +546,8 @@ def normalize_image_for_storage(
                     frame_count=1,
                     sha256=sha256,
                     storyboard=None,
+                    vision_width=vw,
+                    vision_height=vh,
                 )
 
             # Other rare static formats (BMP, TIFF, ICO, etc.): normalize to clean RGB PNG.
@@ -422,12 +555,16 @@ def normalize_image_for_storage(
             buf = BytesIO()
             rgb.save(buf, format="PNG")
             clean_png = buf.getvalue()
+            if max(rgb.width, rgb.height) <= MAX_VISION_SIDE and len(clean_png) <= MAX_VISION_BYTES:
+                v_bytes, v_mime, vw, vh = clean_png, "image/png", rgb.width, rgb.height
+            else:
+                v_bytes, v_mime, vw, vh = _encode_vision_bounded(rgb)
             return NormalizedImage(
                 raw_bytes=image_bytes,
                 storage_bytes=clean_png,
-                vision_bytes=clean_png,
+                vision_bytes=v_bytes,
                 mime_type="image/png",
-                vision_mime_type="image/png",
+                vision_mime_type=v_mime,
                 source_format=source_format or "UNKNOWN",
                 width=rgb.width,
                 height=rgb.height,
@@ -435,6 +572,8 @@ def normalize_image_for_storage(
                 frame_count=1,
                 sha256=sha256,
                 storyboard=None,
+                vision_width=vw,
+                vision_height=vh,
             )
     except (Image.DecompressionBombError, UnidentifiedImageError, OSError, EOFError, SyntaxError) as exc:
         raise ValueError(f"Unsupported or corrupt image data: {type(exc).__name__}") from exc

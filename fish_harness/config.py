@@ -172,9 +172,9 @@ class ChatProviderConfig(ProviderEndpointConfig):
     max_tokens_main: int = 4096
     max_tokens_subagent: int = 8192
     max_tokens_utility: int = 4096
-    first_chunk_timeout_s: float = 120.0
-    high_effort_first_chunk_timeout_s: float = 180.0
-    total_timeout_s: float = 300.0
+    first_chunk_timeout_s: float = 240.0
+    high_effort_first_chunk_timeout_s: float = 300.0
+    total_timeout_s: float = 360.0
 
     def to_safe_dict(self) -> dict[str, Any]:
         base = super().to_safe_dict()
@@ -958,6 +958,13 @@ class HarnessConfig(BaseModel):
             chat_key = _env_lookup("DEEPSEEK_API_KEY", dotenv_values) or _env_lookup("OPENAI_API_KEY", dotenv_values)
             if chat_key:
                 chat_tbl["api_key"] = chat_key
+        if "first_chunk_timeout_s" not in chat_tbl and "timeout_s" in chat_tbl:
+            try:
+                ep_timeout = float(chat_tbl["timeout_s"])
+            except (TypeError, ValueError):
+                ep_timeout = 0.0
+            if ep_timeout > 0:
+                chat_tbl["first_chunk_timeout_s"] = max(45.0, ep_timeout)
         data["chat"] = chat_tbl
 
         emb_tbl = dict(data.get("embedding") or {})
@@ -1083,9 +1090,9 @@ utility_reasoning_effort = "none"
 max_tokens_main = 4096
 max_tokens_subagent = 8192
 max_tokens_utility = 4096
-first_chunk_timeout_s = 120.0
-high_effort_first_chunk_timeout_s = 180.0
-total_timeout_s = 300.0
+first_chunk_timeout_s = 240.0
+high_effort_first_chunk_timeout_s = 300.0
+total_timeout_s = 360.0
 
 [chat.effort_map]
 off = "none"

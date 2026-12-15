@@ -997,9 +997,14 @@
             <select class="select" id="trace-action-filter" onchange="renderTraces()">
               <option value="">全部动作</option>
               <option value="emit_reply">emit_reply (回复)</option>
+              <option value="emit_reply_fallback">emit_reply_fallback (纯文本回复)</option>
               <option value="stay_silent">stay_silent (沉默)</option>
+              <option value="stay_silent_empty">stay_silent_empty (空输出沉默)</option>
               <option value="send_emoji">send_emoji (表情)</option>
               <option value="send_voice">send_voice (语音)</option>
+              <option value="preempted">preempted (被抢占)</option>
+              <option value="max_rounds_stopped">max_rounds_stopped (达轮次上限)</option>
+              <option value="error">error (异常)</option>
             </select>
             <input class="input" id="trace-search" placeholder="过滤消息或工具名..." oninput="renderTraces()" style="width:200px;" />
             <button class="btn btn-sm" onclick="loadTraces()">刷新</button>
@@ -1678,6 +1683,13 @@
       return '<span class="badge badge-slate">群友</span>';
     }
 
+    function actionBadgeClass(action) {
+      if (action === 'error') return 'badge-rose';
+      if (action === 'preempted' || action === 'max_rounds_stopped') return 'badge-amber';
+      if (action === 'stay_silent' || action === 'stay_silent_empty') return 'badge-slate';
+      return 'badge-emerald';
+    }
+
     function renderTraceInner(t) {
       const inbound = t.inbound_messages || [];
       const reasoning = Array.isArray(t.reasoning_steps) ? t.reasoning_steps.filter(Boolean) : [];
@@ -1745,22 +1757,37 @@
       }
 
       html += `<div><div class="section-label">最终决策与输出 (${esc(t.action_taken || 'unknown')})</div>`;
-      if (t.error) {
-        html += `<div class="inbound-item" style="border-color:rgba(251,113,133,0.45);color:var(--accent-rose);">错误: ${esc(t.error)}</div>`;
-      } else if (t.action_taken === 'stay_silent' || bubbles.length === 0) {
-        html += `<div class="chat-bubble-silent">保持沉默 (stay_silent) — 未发送气泡</div>`;
+      if (t.error || t.action_taken === 'error') {
+        html += `<div class="inbound-item" style="border-color:rgba(251,113,133,0.45);color:var(--accent-rose);">错误: ${esc(t.error || '未知异常 (action_taken=error)')}</div>`;
+      } else if (t.action_taken === 'preempted') {
+        html += `<div class="chat-bubble-silent" style="border-color:rgba(251,191,36,0.45);color:var(--accent-amber);">本轮被新消息打断/抢占 (preempted) — 未发送气泡</div>`;
+      } else if (t.action_taken === 'max_rounds_stopped') {
+        html += `<div class="chat-bubble-silent" style="border-color:rgba(251,191,36,0.45);color:var(--accent-amber);">达到最大工具调用轮次上限 (max_rounds_stopped) — 未发送气泡</div>`;
+      } else if (t.action_taken === 'stay_silent' || t.action_taken === 'stay_silent_empty' || bubbles.length === 0) {
+        html += `<div class="chat-bubble-silent">保持沉默 (${esc(t.action_taken || 'stay_silent')}) — 未发送气泡</div>`;
       } else {
-        html += `<div class="stack" style="gap:8px;">` + bubbles.map((b, i) => `
+        const receipts = Array.isArray(t.delivery_receipts) ? t.delivery_receipts : [];
+        const deliveredCnt = Number(t.bubbles_delivered || 0);
+        const deliveryBadgeClass = deliveredCnt >= bubbles.length ? 'badge-emerald' : (deliveredCnt > 0 ? 'badge-amber' : 'badge-rose');
+        html += `<div class="stack" style="gap:8px;">` + bubbles.map((b, i) => {
+          const rec = receipts.find(r => Number(r && r.bubble_index) === i);
+          const recErr = (rec && rec.status && rec.status !== 'sent' && rec.status !== 'dry_run')
+            ? `<span class="badge badge-rose">投递失败: ${esc(rec.status)}${rec.error ? ' · ' + esc(rec.error) : ''}</span>`
+            : '';
+          return `
           <div class="bubble-chip">
             <div class="flex" style="margin-bottom:4px;">
               <span class="badge badge-cyan">气泡 ${i + 1}</span>
               ${b.quote_msg_id ? `<span class="badge badge-slate">引用 #${esc(b.quote_msg_id)}</span>` : ''}
               ${(b.at_user_ids && b.at_user_ids.length) ? `<span class="badge badge-amber">@${esc(b.at_user_ids.join(', @'))}</span>` : ''}
               ${b.emoji_id ? `<span class="badge badge-violet">表情 ${esc(b.emoji_id.slice(0, 10))}</span>` : ''}
-              ${t.shadow_mode ? '<span class="badge badge-amber">SHADOW DRY-RUN</span>' : `<span class="badge badge-emerald">已投递 (${t.bubbles_delivered || 0}/${bubbles.length})</span>`}
+              ${t.shadow_mode ? '<span class="badge badge-amber">SHADOW DRY-RUN</span>' : `<span class="badge ${deliveryBadgeClass}">已投递 (${deliveredCnt}/${bubbles.length})</span>`}
+              ${recErr}
             </div>
             <div>${esc(b.text || (b.emoji_id ? '[表情包]' : '[媒体消息]'))}</div>
-          </div>`).join('') + `</div>`;
+            ${b.emoji_id ? `<img src="/api/emojis/${encodeURIComponent(b.emoji_id)}/file" alt="emoji" loading="lazy" style="max-height:72px;border-radius:6px;margin-top:6px;" onerror="this.style.display='none'" />` : ''}
+          </div>`;
+        }).join('') + `</div>`;
       }
       html += '</div>';
       return html;
@@ -1768,10 +1795,12 @@
 
     function renderTraces() {
       const container = document.getElementById('traces-list');
+      const sessFilter = document.getElementById('trace-session-filter').value;
       const actFilter = document.getElementById('trace-action-filter').value;
       const q = (document.getElementById('trace-search').value || '').trim().toLowerCase();
 
       const filtered = state.traces.filter(t => {
+        if (sessFilter && t.session_key !== sessFilter) return false;
         if (actFilter && t.action_taken !== actFilter) return false;
         if (q) {
           const hay = JSON.stringify(t).toLowerCase();
@@ -1796,7 +1825,7 @@
               <div class="flex">
                 <span class="badge badge-cyan">${esc(t.session_key)}</span>
                 <span class="badge badge-slate">${esc(t.trigger_reason || 'inbound')}</span>
-                <span class="badge ${t.action_taken === 'stay_silent' ? 'badge-slate' : 'badge-emerald'}">${esc(t.action_taken || 'done')}</span>
+                <span class="badge ${actionBadgeClass(t.action_taken)}">${esc(t.action_taken || 'done')}</span>
                 ${t.shadow_mode ? '<span class="badge badge-amber">SHADOW DRY-RUN</span>' : ''}
                 ${t.error ? '<span class="badge badge-rose">ERR</span>' : ''}
               </div>

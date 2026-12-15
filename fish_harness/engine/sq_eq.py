@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
+import logging
 import random
 import time
 from collections import deque
@@ -18,6 +20,44 @@ from fish_harness.types import (
     SessionEvent,
     SessionKey,
 )
+
+logger = logging.getLogger("fish_harness.engine.sq_eq")
+
+_REASON_PRIORITY: dict[str, int] = {
+    "owner_at_while_paused": 100,
+    "private_chat": 95,
+    "at_bot": 90,
+    "reply_to_bot": 80,
+    "name_mentioned": 70,
+    "human_group_photo": 60,
+    "ambient_human_group": 10,
+}
+
+
+def _pick_highest_priority_reason(reasons: Sequence[str]) -> str:
+    """Return the highest-priority trigger reason across a coalesced burst."""
+    if not reasons:
+        return "inbound"
+    best = reasons[0]
+    best_prio = _REASON_PRIORITY.get(best, 0)
+    for reason in reasons[1:]:
+        prio = _REASON_PRIORITY.get(reason, 0)
+        if prio >= best_prio:
+            best = reason
+            best_prio = prio
+    return best
+
+
+def _supports_kwarg(fn: Any, kwarg: str) -> bool:
+    """Check whether callable accepts keyword argument `kwarg` or `**kwargs`."""
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    for param in sig.parameters.values():
+        if param.name == kwarg or param.kind == inspect.Parameter.VAR_KEYWORD:
+            return True
+    return False
 
 BubbleSenderFn = Callable[
     [SessionKey, BubbleSpec, bool],
@@ -282,6 +322,7 @@ class SessionActor:
         on_turn_finished: Callable[[SessionKey, TurnOutcome, DeliveryOutcome | None], Awaitable[None] | None] | None = None,
         clock_fn: Callable[[], float] | None = None,
         check_stale_wall_clock: bool = True,
+        preempt_grace_window_s: float = 8.0,
     ) -> None:
         self.session_key = session_key
         self.config = config
@@ -290,6 +331,7 @@ class SessionActor:
         self._on_turn_finished = on_turn_finished
         self._clock_fn = clock_fn or time.time
         self._check_stale_wall_clock = check_stale_wall_clock
+        self._preempt_grace_window_s = max(0.0, float(preempt_grace_window_s))
 
         self._passive_buffer: deque[InboundEvent] = deque(maxlen=passive_buffer_maxlen)
         self._known_peer_bot_msg_ids: deque[str] = deque(maxlen=256)
@@ -297,6 +339,7 @@ class SessionActor:
         self._pending_burst: list[InboundEvent] = []
         self._pending_reasons: list[str] = []
         self._burst_started_mono: float | None = None
+        self._pending_fire_at_mono: float | None = None
         self._debounce_handle: asyncio.TimerHandle | None = None
 
         self._ambient_turn_times: deque[float] = deque(maxlen=64)
@@ -304,7 +347,13 @@ class SessionActor:
         self._active_turn_task: asyncio.Task[None] | None = None
         self._active_cancel_event: asyncio.Event | None = None
         self._active_turn_batch: list[InboundEvent] = []
+        self._active_turn_burst: list[InboundEvent] = []
+        self._active_turn_passive: list[InboundEvent] = []
+        self._active_turn_reasons: list[str] = []
         self._active_turn_speakers: set[str] = set()
+        self._active_turn_committed: bool = False
+        self._active_turn_started_mono: float | None = None
+        self._active_turn_ambient_ts: float | None = None
         self._active_delivery_task: asyncio.Task[None] | None = None
         self._active_delivery_abort: asyncio.Event | None = None
         self._first_bubble_shipped: bool = False
@@ -357,9 +406,9 @@ class SessionActor:
             self._passive_buffer.append(event)
             return PreGateDecision(action="passive_buffer", reason="stale_event_buffered")
 
-        if decision.counts_towards_ambient_budget:
-            self._ambient_turn_times.append(now_mono)
-
+        # Codex Live Steering: preempt in-flight LLM stream or pre-bubble-0 EQ delivery
+        # when the same human speaker (or private chat user) sends a follow-up.
+        # Ambient budget is charged once when the turn actually launches (not per raw msg).
         same_speaker_followup = (
             self.session_key.is_private
             or event.sender_id in self._active_turn_speakers
@@ -368,19 +417,31 @@ class SessionActor:
         eq_running = self._active_delivery_task is not None and not self._active_delivery_task.done()
 
         if turn_running and same_speaker_followup and self._active_cancel_event is not None:
-            self._active_cancel_event.set()
-            if self._active_turn_batch:
-                existing_ids = {e.msg_id for e in self._pending_burst}
-                merged = [e for e in self._active_turn_batch if e.msg_id not in existing_ids]
-                self._pending_burst = [*merged, *self._pending_burst]
-                self._active_turn_batch = []
+            turn_elapsed = (
+                (now_mono - self._active_turn_started_mono)
+                if self._active_turn_started_mono is not None
+                else 0.0
+            )
+            can_preempt = (
+                not self._active_turn_committed
+                and turn_elapsed <= self._preempt_grace_window_s
+            )
+            if can_preempt:
+                # Signal cooperative cancellation; _run_turn_and_dispatch_eq rolls back
+                # uncommitted burst + passive_buffer only if Round 1 did not commit.
+                self._active_cancel_event.set()
+            else:
+                logger.info(
+                    "Skipping preemption for %s follow-up (committed=%s elapsed=%.2fs grace=%.2fs)",
+                    self.session_key.canonical,
+                    self._active_turn_committed,
+                    turn_elapsed,
+                    self._preempt_grace_window_s,
+                )
         elif eq_running and same_speaker_followup and self._active_delivery_abort is not None:
+            # Abort unsent bubbles in EQ; Turn 1 already committed inbound_batch,
+            # so never re-merge _active_turn_batch into _pending_burst.
             self._active_delivery_abort.set()
-            if not self._first_bubble_shipped and self._active_turn_batch:
-                existing_ids = {e.msg_id for e in self._pending_burst}
-                merged = [e for e in self._active_turn_batch if e.msg_id not in existing_ids]
-                self._pending_burst = [*merged, *self._pending_burst]
-                self._active_turn_batch = []
 
         self._pending_burst.append(event)
         self._pending_reasons.append(decision.reason)
@@ -390,6 +451,7 @@ class SessionActor:
         elapsed = now_mono - self._burst_started_mono
         remaining_cap = max(0.0, self.config.debounce_max_batch_seconds - elapsed)
         wait_s = min(decision.debounce_s, remaining_cap)
+        self._pending_fire_at_mono = now_mono + wait_s
         self._schedule_debounce(wait_s)
         return decision
 
@@ -400,14 +462,81 @@ class SessionActor:
         loop = asyncio.get_running_loop()
         self._debounce_handle = loop.call_later(max(0.0, wait_s), self._on_debounce_fired)
 
-    def _on_debounce_fired(self) -> None:
-        self._debounce_handle = None
-        if self._closed or not self._pending_burst:
+    def _schedule_pending_flush(self) -> None:
+        """Schedule pending burst when active work finishes, without 50ms polling."""
+        if self._closed or not self._pending_burst or self._debounce_handle is not None:
             return
         if (self._active_turn_task is not None and not self._active_turn_task.done()) or (
             self._active_delivery_task is not None and not self._active_delivery_task.done()
         ):
-            self._schedule_debounce(0.05)
+            return
+        now_mono = time.monotonic()
+        wait_s = max(0.0, (self._pending_fire_at_mono or now_mono) - now_mono)
+        self._schedule_debounce(wait_s)
+
+    def _refund_ambient_ts(self) -> None:
+        target = self._active_turn_ambient_ts
+        self._active_turn_ambient_ts = None
+        if target is None:
+            return
+        items = list(self._ambient_turn_times)
+        for idx in range(len(items) - 1, -1, -1):
+            if items[idx] == target:
+                items.pop(idx)
+                self._ambient_turn_times = deque(items, maxlen=self._ambient_turn_times.maxlen)
+                break
+
+    def _clear_turn_context(self) -> None:
+        self._active_turn_batch = []
+        self._active_turn_burst = []
+        self._active_turn_passive = []
+        self._active_turn_reasons = []
+        self._active_turn_committed = False
+        self._active_turn_started_mono = None
+        self._active_turn_ambient_ts = None
+
+    def _restore_uncommitted_batch(self) -> None:
+        """Restore burst, reasons, and passive buffer when preempted before DB commit."""
+        if self._active_turn_passive:
+            passive_seen = {ev.msg_id for ev in self._passive_buffer if ev.msg_id}
+            restored_passive = [
+                ev
+                for ev in self._active_turn_passive
+                if not ev.msg_id or ev.msg_id not in passive_seen
+            ]
+            self._passive_buffer = deque(
+                [*restored_passive, *self._passive_buffer],
+                maxlen=self._passive_buffer.maxlen,
+            )
+
+        if self._active_turn_burst:
+            existing_ids = {ev.msg_id for ev in self._pending_burst if ev.msg_id}
+            merged_events: list[InboundEvent] = []
+            merged_reasons: list[str] = []
+            for idx, ev in enumerate(self._active_turn_burst):
+                if ev.msg_id and ev.msg_id in existing_ids:
+                    continue
+                if ev.msg_id:
+                    existing_ids.add(ev.msg_id)
+                merged_events.append(ev)
+                reason = (
+                    self._active_turn_reasons[idx]
+                    if idx < len(self._active_turn_reasons)
+                    else "inbound"
+                )
+                merged_reasons.append(reason)
+            self._pending_burst = [*merged_events, *self._pending_burst]
+            self._pending_reasons = [*merged_reasons, *self._pending_reasons]
+
+    def _on_debounce_fired(self) -> None:
+        self._debounce_handle = None
+        if self._closed or not self._pending_burst:
+            return
+        # If an earlier turn or delivery is still winding down, let completion call
+        # _schedule_pending_flush() directly instead of busy-polling every 50ms.
+        if (self._active_turn_task is not None and not self._active_turn_task.done()) or (
+            self._active_delivery_task is not None and not self._active_delivery_task.done()
+        ):
             return
 
         now_wall = time.time()
@@ -423,6 +552,7 @@ class SessionActor:
         self._pending_burst.clear()
         self._pending_reasons.clear()
         self._burst_started_mono = None
+        self._pending_fire_at_mono = None
 
         seen: set[str] = set()
         combined: list[InboundEvent] = []
@@ -433,13 +563,26 @@ class SessionActor:
                 seen.add(ev.msg_id)
             combined.append(ev)
 
-        trigger_reason = reasons[-1] if reasons else "inbound"
+        trigger_reason = _pick_highest_priority_reason(reasons)
+        now_mono = time.monotonic()
         self._active_turn_batch = list(burst)
+        self._active_turn_burst = burst
+        self._active_turn_passive = passive_context
+        self._active_turn_reasons = reasons
         self._active_turn_speakers = {ev.sender_id for ev in burst if ev.sender_role != "peer_bot"}
-        self._active_cancel_event = asyncio.Event()
+        self._active_turn_committed = False
+        self._active_turn_started_mono = now_mono
+        if trigger_reason == "ambient_human_group":
+            self._ambient_turn_times.append(now_mono)
+            self._active_turn_ambient_ts = now_mono
+        else:
+            self._active_turn_ambient_ts = None
+
+        cancel_event = asyncio.Event()
+        self._active_cancel_event = cancel_event
         self._first_bubble_shipped = False
         self._active_turn_task = asyncio.create_task(
-            self._run_turn_and_dispatch_eq(combined, trigger_reason, self._active_cancel_event)
+            self._run_turn_and_dispatch_eq(combined, trigger_reason, cancel_event)
         )
 
     async def _run_turn_and_dispatch_eq(
@@ -449,36 +592,69 @@ class SessionActor:
         cancel_event: asyncio.Event,
     ) -> None:
         outcome: TurnOutcome | None = None
+
+        def _mark_committed() -> None:
+            if self._active_cancel_event is cancel_event:
+                self._active_turn_committed = True
+
+        run_kwargs: dict[str, Any] = {
+            "trigger_reason": trigger_reason,
+            "cancel_event": cancel_event,
+            "peer_bot_msg_ids": set(self._known_peer_bot_msg_ids),
+        }
+        if _supports_kwarg(self.agent_loop.run_turn, "on_inbound_committed"):
+            run_kwargs["on_inbound_committed"] = _mark_committed
+
         try:
             outcome = await self.agent_loop.run_turn(
                 self.session_key,
                 batch,
-                trigger_reason=trigger_reason,
-                cancel_event=cancel_event,
-                peer_bot_msg_ids=set(self._known_peer_bot_msg_ids),
+                **run_kwargs,
             )
         except Exception:
-            self._active_turn_batch = []
+            logger.exception(
+                "Unhandled error in turn execution for %s (trigger=%s)",
+                self.session_key.canonical,
+                trigger_reason,
+            )
+            self._refund_ambient_ts()
+            self._clear_turn_context()
             self._active_turn_speakers.clear()
             return
         finally:
             self._active_turn_task = None
+            self._active_cancel_event = None
+            if outcome is None:
+                self._schedule_pending_flush()
 
         if outcome.preempted:
-            if self._pending_burst and self._debounce_handle is None:
-                self._schedule_debounce(0.05)
+            self._refund_ambient_ts()
+            if not outcome.inbound_committed:
+                self._restore_uncommitted_batch()
+            self._clear_turn_context()
+            self._active_turn_speakers.clear()
+            self._schedule_pending_flush()
             return
 
         if not outcome.bubbles:
-            self._active_turn_batch = []
+            self._clear_turn_context()
             self._active_turn_speakers.clear()
             if self._on_turn_finished is not None:
-                res = self._on_turn_finished(self.session_key, outcome, None)
-                if asyncio.iscoroutine(res):
-                    await res
-            if self._pending_burst and self._debounce_handle is None:
-                self._schedule_debounce(0.05)
+                try:
+                    res = self._on_turn_finished(self.session_key, outcome, None)
+                    if asyncio.iscoroutine(res):
+                        await res
+                except Exception:
+                    logger.exception(
+                        "on_turn_finished hook failed for %s",
+                        self.session_key.canonical,
+                    )
+            self._schedule_pending_flush()
             return
+
+        # Inbound batch is already committed cleanly before EQ begins; retain only
+        # _active_turn_speakers until EQ completes so same-speaker abort still works.
+        self._clear_turn_context()
 
         abort_ev = asyncio.Event()
         self._active_delivery_abort = abort_ev
@@ -505,7 +681,7 @@ class SessionActor:
         finally:
             self._active_delivery_task = None
             self._active_delivery_abort = None
-            self._active_turn_batch = []
+            self._clear_turn_context()
             self._active_turn_speakers.clear()
 
         outcome.trace.bubbles_delivered = [r.model_dump() for r in delivery.receipts]
@@ -534,12 +710,17 @@ class SessionActor:
             },
         )
         if self._on_turn_finished is not None:
-            res = self._on_turn_finished(self.session_key, outcome, delivery)
-            if asyncio.iscoroutine(res):
-                await res
+            try:
+                res = self._on_turn_finished(self.session_key, outcome, delivery)
+                if asyncio.iscoroutine(res):
+                    await res
+            except Exception:
+                logger.exception(
+                    "on_turn_finished hook failed after EQ delivery for %s",
+                    self.session_key.canonical,
+                )
 
-        if self._pending_burst and self._debounce_handle is None:
-            self._schedule_debounce(0.05)
+        self._schedule_pending_flush()
 
     async def wait_idle(self, *, timeout: float = 10.0) -> None:
         deadline = time.monotonic() + timeout

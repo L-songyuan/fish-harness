@@ -88,13 +88,25 @@ class FishHarnessApp:
             default_provider_key=chat_key,
         )
         self._owns_provider = provider is None
-        self.provider: DeepSeekProvider = provider or DeepSeekProvider(
-            self.config.chat,
-            self.scheduler,
-            provider_key=chat_key,
-            first_chunk_timeout_s=self.config.llm_first_chunk_timeout_s,
-            total_timeout_s=self.config.llm_total_timeout_s,
-        )
+        if provider is not None:
+            self.provider: DeepSeekProvider = provider
+        else:
+            provider_kwargs: dict[str, Any] = {
+                "provider_key": chat_key,
+                "first_chunk_timeout_s": self.config.llm_first_chunk_timeout_s,
+                "total_timeout_s": self.config.llm_total_timeout_s,
+            }
+            if "high_effort_first_chunk_timeout_s" in inspect.signature(DeepSeekProvider).parameters:
+                provider_kwargs["high_effort_first_chunk_timeout_s"] = getattr(
+                    self.config,
+                    "llm_high_effort_first_chunk_timeout_s",
+                    self.config.llm_first_chunk_timeout_s,
+                )
+            self.provider = DeepSeekProvider(
+                self.config.chat,
+                self.scheduler,
+                **provider_kwargs,
+            )
 
         # Embedding client is optional: defaults off (graceful SQLite FTS5-only fallback)
         self._owns_embedding_client = False
@@ -164,6 +176,7 @@ class FishHarnessApp:
             profile_loader=self._load_speaker_profiles,
             alias_hit_loader=self._load_alias_hits,
             on_trace_persisted=self._on_trace_persisted,
+            trace_bus=self.trace_bus,
         )
         self.delivery_worker = OutboundDeliveryWorker(
             self.config,
@@ -587,6 +600,7 @@ class FishHarnessApp:
             host=self.config.gui_host,
             port=int(self.config.gui_port),
             log_level="warning",
+            log_config=None,
             access_log=False,
         )
         server = uvicorn.Server(uvi_cfg)

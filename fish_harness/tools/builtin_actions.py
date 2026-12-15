@@ -599,7 +599,15 @@ def register_action_tools(
             )
         item = emoji_store.get(emoji_id)
         if item is None:
-            return _err("send_emoji", "emoji_not_found", f"Emoji {emoji_id} was not found.")
+            return _err(
+                "send_emoji",
+                "emoji_not_found",
+                (
+                    f"Emoji {emoji_id} was not found. "
+                    "Call show_emoji_list(query='') or use a single short keyword first, "
+                    "then pass one of the returned items[].emoji_id hashes (not descriptive words)."
+                ),
+            )
         if item["is_banned"]:
             return _err("send_emoji", "emoji_banned", f"Emoji {emoji_id} is banned and cannot be sent.")
         fpath = Path(item["file_path"])
@@ -637,11 +645,14 @@ def register_action_tools(
     registry.register(
         LLMToolSpec(
             name="send_emoji",
-            description="终结动作：发送一张表情包库的表情（可先调用 show_emoji_list 查看编号与画面）。",
+            description="终结动作：发送一张表情包库的表情（必须先调用 show_emoji_list，并传入返回 items 中的精确 emoji_id 哈希值，不可传中文描述词）。",
             parameters={
                 "type": "object",
                 "properties": {
-                    "emoji_id": {"type": "string", "description": "表情包ID"},
+                    "emoji_id": {
+                        "type": "string",
+                        "description": "表情包精确 ID（来自 show_emoji_list 返回的 items[].emoji_id，如 64位或8位十六进制ID）",
+                    },
                     "quote_msg_id": {"type": "string", "description": "可选：引用的真人消息msg_id"},
                 },
                 "required": ["emoji_id"],

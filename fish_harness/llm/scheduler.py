@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import random
 import time
 from collections import deque
@@ -11,6 +12,8 @@ from dataclasses import dataclass, field
 from typing import AsyncIterator, Awaitable, Callable, TypeVar
 
 from fish_harness.types import PriorityLane, SchedulerSnapshot
+
+logger = logging.getLogger("fish_harness.llm.scheduler")
 
 T = TypeVar("T")
 
@@ -218,6 +221,12 @@ class ProviderConcurrencyScheduler:
         )
         now = time.monotonic()
         bucket.cooldown_until = max(bucket.cooldown_until, now + delay)
+        logger.warning(
+            "Provider 429 rate-limited: provider=%s cooldown=%.2fs total_429s=%d",
+            bucket.provider_key,
+            delay,
+            bucket.total_429s,
+        )
         return delay
 
     async def _sleep_interruptible(
@@ -243,7 +252,9 @@ class ProviderConcurrencyScheduler:
                 try:
                     await wait_task
                 except asyncio.CancelledError:
-                    pass
+                    cur = asyncio.current_task()
+                    if cur is not None and cur.cancelling():
+                        raise
 
     async def run_with_retry(
         self,
@@ -253,15 +264,19 @@ class ProviderConcurrencyScheduler:
         provider_key: str | None = None,
         max_retries: int = 3,
         is_rate_limit: Callable[[BaseException], float | None] | None = None,
+        is_transient_error: Callable[[BaseException], float | None] | None = None,
+        max_transient_retries: int = 2,
         cancel_event: asyncio.Event | None = None,
     ) -> T:
-        """Execute ``fn`` under a scheduler slot, releasing the permit before 429 backoff."""
+        """Execute ``fn`` under a scheduler slot, releasing the permit before backoff."""
         bucket = self._get_bucket(provider_key)
         attempt = 0
+        transient_attempt = 0
         while True:
             if cancel_event is not None and cancel_event.is_set():
                 raise asyncio.CancelledError("Request cancelled before slot acquisition")
 
+            # Respect active provider cooldown BEFORE holding a permit.
             remaining = bucket.cooldown_until - time.monotonic()
             if remaining > 0:
                 await self._sleep_interruptible(remaining, cancel_event)
@@ -281,12 +296,32 @@ class ProviderConcurrencyScheduler:
                     matched_429 = True
                     retry_after = getattr(exc, "retry_after", None)
 
-                if not matched_429 or attempt >= max_retries:
-                    raise
+                if matched_429:
+                    if attempt >= max_retries:
+                        raise
+                    # Permit is already released by exiting `async with self.acquire(...)`!
+                    attempt += 1
+                    delay = self.record_429(provider_key=provider_key, cooldown_s=retry_after)
+                    await self._sleep_interruptible(delay, cancel_event)
+                    continue
 
-                attempt += 1
-                delay = self.record_429(provider_key=provider_key, cooldown_s=retry_after)
-                await self._sleep_interruptible(delay, cancel_event)
+                if is_transient_error is not None and transient_attempt < max_transient_retries:
+                    t_delay = is_transient_error(exc)
+                    if t_delay is not None:
+                        transient_attempt += 1
+                        delay = max(0.05, float(t_delay))
+                        logger.warning(
+                            "Transient provider error (permit released), retrying %d/%d in %.2fs: provider=%s err=%s",
+                            transient_attempt,
+                            max_transient_retries,
+                            delay,
+                            bucket.provider_key,
+                            exc,
+                        )
+                        await self._sleep_interruptible(delay, cancel_event)
+                        continue
+
+                raise
 
     def snapshot(self, provider_key: str | None = None) -> SchedulerSnapshot:
         return self._get_bucket(provider_key).snapshot()

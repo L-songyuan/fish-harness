@@ -16,10 +16,10 @@ import uuid
 from collections import deque
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, AsyncIterator, Protocol
+from typing import Any, AsyncIterator, Awaitable, Callable, Protocol
 
 from fastapi import FastAPI, HTTPException, Query, Request
-from fastapi.responses import FileResponse, HTMLResponse, Response, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 
 from fish_harness.config import HarnessConfig
@@ -31,6 +31,12 @@ from fish_harness.types import (
     SessionKey,
     TurnTrace,
 )
+
+
+class UTF8JSONResponse(JSONResponse):
+    """JSONResponse with explicit UTF-8 charset for Windows and strict HTTP clients."""
+
+    media_type = "application/json; charset=utf-8"
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 INDEX_HTML_PATH = STATIC_DIR / "index.html"
@@ -52,6 +58,18 @@ _SENSITIVE_KEY_TOKENS = (
     "cookie",
 )
 _SAFE_BOOLEAN_KEY_PREFIXES = ("has_", "is_", "use_", "enable_", "require_")
+_SAFE_TOKEN_METRIC_KEYS = frozenset(
+    {
+        "tokens",
+        "prompt_tokens",
+        "completion_tokens",
+        "cached_tokens",
+        "reasoning_tokens",
+        "total_tokens",
+        "max_tokens",
+        "token_estimate",
+    }
+)
 
 
 def collect_config_secrets(config: HarnessConfig | None) -> list[str]:
@@ -76,14 +94,7 @@ def _is_sensitive_key(key: str) -> bool:
     low = key.lower().strip()
     if any(low.startswith(prefix) for prefix in _SAFE_BOOLEAN_KEY_PREFIXES):
         return False
-    if low in (
-        "prompt_tokens",
-        "completion_tokens",
-        "cached_tokens",
-        "reasoning_tokens",
-        "total_tokens",
-        "max_tokens",
-    ):
+    if low in _SAFE_TOKEN_METRIC_KEYS:
         return False
     if low.endswith("_tokens") or low.startswith("max_tokens") or low.startswith("compaction_"):
         return False
@@ -346,7 +357,19 @@ def create_gui_app(
         version="0.1.0",
         docs_url=None,
         redoc_url=None,
+        default_response_class=UTF8JSONResponse,
     )
+
+    @app.middleware("http")
+    async def _ensure_json_utf8_charset(
+        request: Request,
+        call_next: Callable[[Request], Awaitable[Response]],
+    ) -> Response:
+        response = await call_next(request)
+        ct = response.headers.get("content-type", "")
+        if ct.lower().split(";", 1)[0].strip() == "application/json" and "charset=" not in ct.lower():
+            response.headers["content-type"] = "application/json; charset=utf-8"
+        return response
 
     bus = event_bus or getattr(runtime, "trace_bus", None) or TraceEventBus()
     app.state.runtime = runtime
@@ -384,7 +407,10 @@ def create_gui_app(
         if callable(fn):
             raw = fn()
             if isinstance(raw, dict):
-                return sanitize_secrets(raw, secret_values=_secrets())
+                normalized = dict(raw)
+                if "last_heartbeat_at" in normalized:
+                    normalized["last_heartbeat_at"] = _to_iso(normalized.get("last_heartbeat_at"))
+                return sanitize_secrets(normalized, secret_values=_secrets())
 
         transport = getattr(runtime, "onebot_transport", None)
         if transport is None:

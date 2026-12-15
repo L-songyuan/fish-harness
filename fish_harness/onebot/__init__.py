@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Dict, Iterable, Mapping, Optional
 from urllib.parse import urlsplit
+import asyncio
 import logging
 import time
 
@@ -147,6 +148,8 @@ class OneBotGateway:
             emoji_path_resolver=emoji_path_resolver,
             log=self._logger,
         )
+        # Serialize inbound decoding per session_key so fast text never overtakes slow image downloads.
+        self._session_decode_locks: Dict[str, asyncio.Lock] = {}
 
     @property
     def outbound_enabled(self) -> bool:
@@ -255,23 +258,47 @@ class OneBotGateway:
             )
         return await self.send_bubble(session_key, bubble)
 
+    @staticmethod
+    def _raw_payload_session_key(payload: Mapping[str, Any]) -> Optional[str]:
+        msg_type = str(payload.get("message_type") or "").strip().lower()
+        if msg_type == "group":
+            gid = str(payload.get("group_id") or "").strip()
+            return f"group:{gid}" if gid else None
+        if msg_type == "private":
+            sender = payload.get("sender")
+            sender_uid = sender.get("user_id") if isinstance(sender, Mapping) else None
+            uid = str(payload.get("user_id") or sender_uid or "").strip()
+            return f"private:{uid}" if uid else None
+        return None
+
     async def _handle_raw_payload(self, payload: Dict[str, Any]) -> None:
         if payload.get("post_type") != "message":
             return
         if not self.inbound.is_allowed_raw_payload(payload):
             return
-        event = await self.inbound.decode_message_event(payload)
-        if event is None:
-            return
-        if not self.inbound.is_allowed_session(
-            event.session_key,
-            event.sender_id,
-            mentions_bot=event.mentions_bot,
-            for_outbound=False,
-        ):
-            return
-        if self._on_inbound_event is not None:
-            await self._on_inbound_event(event)
+
+        sk_key = self._raw_payload_session_key(payload)
+        lock = self._session_decode_locks.setdefault(sk_key, asyncio.Lock()) if sk_key else None
+
+        async def _decode_and_dispatch() -> None:
+            event = await self.inbound.decode_message_event(payload)
+            if event is None:
+                return
+            if not self.inbound.is_allowed_session(
+                event.session_key,
+                event.sender_id,
+                mentions_bot=event.mentions_bot,
+                for_outbound=False,
+            ):
+                return
+            if self._on_inbound_event is not None:
+                await self._on_inbound_event(event)
+
+        if lock is not None:
+            async with lock:
+                await _decode_and_dispatch()
+        else:
+            await _decode_and_dispatch()
 
 
 __all__ = [

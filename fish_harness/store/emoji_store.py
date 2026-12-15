@@ -8,6 +8,7 @@ import io
 import json
 import math
 import os
+import re
 import struct
 import threading
 import time
@@ -209,6 +210,19 @@ def content_fingerprint(data: bytes) -> CanonicalImageInfo:
         Image.MAX_IMAGE_PIXELS = old_limit
 
 
+def _escape_like(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def _tokenize_emoji_query(query: str) -> list[str]:
+    raw = str(query or "").strip()
+    if not raw:
+        return []
+    parts = [p.strip().lstrip("#") for p in re.split(r"[\s,，、;|/]+", raw)]
+    tokens = list(dict.fromkeys(p for p in parts if p))
+    return tokens[:8] if tokens else [raw]
+
+
 def _row_to_dict(row: Any) -> dict[str, Any]:
     tags: list[str] = []
     try:
@@ -388,7 +402,17 @@ class EmojiStore:
             """,
             (key, key, key),
         ).fetchone()
-        return _row_to_dict(row) if row is not None else None
+        if row is not None:
+            return _row_to_dict(row)
+        # Support unambiguous 8..63-char hex prefix (matching the #idx <8-char> collage label).
+        if re.fullmatch(r"[0-9a-fA-F]{8,63}", key):
+            prefix_rows = conn.execute(
+                "SELECT * FROM emoji_items WHERE emoji_id LIKE ? ESCAPE '\\' LIMIT 2",
+                (_escape_like(key) + "%",),
+            ).fetchall()
+            if len(prefix_rows) == 1:
+                return _row_to_dict(prefix_rows[0])
+        return None
 
     def get_file_path(self, emoji_id_or_hash: str) -> Path | None:
         item = self.get(emoji_id_or_hash)
@@ -408,31 +432,72 @@ class EmojiStore:
     ) -> dict[str, Any]:
         safe_page = max(1, int(page))
         safe_size = max(1, min(100, int(page_size)))
-        clauses: list[str] = []
-        params: list[Any] = []
+        base_clauses: list[str] = []
+        base_params: list[Any] = []
         if registered_only:
-            clauses.append("is_registered = 1")
+            base_clauses.append("is_registered = 1")
         if not include_banned:
-            clauses.append("is_banned = 0")
-        q = str(query or "").strip()
-        if q:
-            like = f"%{q}%"
-            clauses.append("(description LIKE ? OR tags_json LIKE ? OR emoji_id LIKE ?)")
-            params.extend([like, like, like])
-        where_sql = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+            base_clauses.append("is_banned = 0")
+
+        tokens = _tokenize_emoji_query(query)
         conn = self.db.connect()
-        total_row = conn.execute(f"SELECT COUNT(*) AS c FROM emoji_items {where_sql}", params).fetchone()
-        total = int(total_row["c"]) if total_row else 0
         offset = (safe_page - 1) * safe_size
-        rows = conn.execute(
-            f"""
-            SELECT * FROM emoji_items
-            {where_sql}
-            ORDER BY is_registered DESC, usage_count DESC, created_at DESC
-            LIMIT ? OFFSET ?
-            """,
-            params + [safe_size, offset],
-        ).fetchall()
+        pred_sql = "(description LIKE ? ESCAPE '\\' OR tags_json LIKE ? ESCAPE '\\' OR emoji_id LIKE ? ESCAPE '\\')"
+
+        def _query_rows(
+            clauses: list[str],
+            where_params: list[Any],
+            *,
+            order_prefix_sql: str = "",
+            order_prefix_params: list[Any] | None = None,
+        ) -> tuple[int, list[Any]]:
+            where_sql = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+            total_row = conn.execute(f"SELECT COUNT(*) AS c FROM emoji_items {where_sql}", where_params).fetchone()
+            total_cnt = int(total_row["c"]) if total_row else 0
+            if total_cnt == 0:
+                return 0, []
+            rows_found = conn.execute(
+                f"""
+                SELECT * FROM emoji_items
+                {where_sql}
+                ORDER BY {order_prefix_sql}is_registered DESC, usage_count DESC, created_at DESC
+                LIMIT ? OFFSET ?
+                """,
+                where_params + (order_prefix_params or []) + [safe_size, offset],
+            ).fetchall()
+            return total_cnt, rows_found
+
+        if not tokens:
+            total, rows = _query_rows(base_clauses, base_params)
+        elif len(tokens) == 1:
+            like = f"%{_escape_like(tokens[0])}%"
+            total, rows = _query_rows(
+                [*base_clauses, pred_sql],
+                [*base_params, like, like, like],
+            )
+        else:
+            # Multi-keyword query: try strict AND match first, then fall back to OR ranked by hit count.
+            and_clauses = [*base_clauses]
+            and_params = [*base_params]
+            per_token_likes: list[list[str]] = []
+            for tok in tokens:
+                like = f"%{_escape_like(tok)}%"
+                per_token_likes.append([like, like, like])
+                and_clauses.append(pred_sql)
+                and_params.extend([like, like, like])
+
+            total, rows = _query_rows(and_clauses, and_params)
+            if total == 0:
+                or_clause = "(" + " OR ".join(pred_sql for _ in tokens) + ")"
+                flat_likes = [p for triple in per_token_likes for p in triple]
+                score_expr = "(" + " + ".join(f"(CASE WHEN {pred_sql} THEN 1 ELSE 0 END)" for _ in tokens) + ")"
+                total, rows = _query_rows(
+                    [*base_clauses, or_clause],
+                    [*base_params, *flat_likes],
+                    order_prefix_sql=f"{score_expr} DESC, ",
+                    order_prefix_params=flat_likes,
+                )
+
         return {
             "items": [_row_to_dict(r) for r in rows],
             "page": safe_page,

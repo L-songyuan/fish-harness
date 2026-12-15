@@ -232,7 +232,7 @@ fish-harness replay run --dataset replay.json --config config.toml --mode mock
 
 常用 CLI 子命令一览：
 - `fish-harness init [--output config.toml] [--force]` — 生成带完整注释的初始配置文件
-- `fish-harness run [--config config.toml] [--live|--shadow] [--no-onebot] [--no-sleep-time] [--host 127.0.0.1] [--port 18002]` — 启动 FishHarness 主服务与 Web GUI
+- `fish-harness run [--config config.toml] [--live|--shadow] [--no-onebot] [--no-sleep-time] [--host 127.0.0.1] [--port 18002] [--log-level INFO] [--log-file PATH]` — 启动 FishHarness 主服务与 Web GUI
 - `fish-harness migrate-maibot [--maibot-dir DIR | --db-path DB | --memorix-dir DIR] [--config config.toml] [--no-copy-emojis]` — 导入旧版 MaiBot SQLite 记忆与表情包
 - `fish-harness replay export|run ...` — 导出并运行多场景回归评测
 

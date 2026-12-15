@@ -1620,9 +1620,9 @@ def test_b1_parallel_multimodal_tool_calls_preserve_tool_pairing() -> None:
 @pytest.mark.asyncio
 async def test_g2_effort_timeouts_and_graceful_llm_provider_error_handling() -> None:
     cfg = _make_test_config()
-    assert cfg.llm_first_chunk_timeout_s == 120.0
-    assert cfg.llm_high_effort_first_chunk_timeout_s == 180.0
-    assert cfg.llm_total_timeout_s == 300.0
+    assert cfg.llm_first_chunk_timeout_s == 240.0
+    assert cfg.llm_high_effort_first_chunk_timeout_s == 300.0
+    assert cfg.llm_total_timeout_s == 360.0
 
     sched = ProviderConcurrencyScheduler(max_concurrency=2)
     ep = ChatProviderConfig(name="Primary-DeepSeek", base_url="https://api.deepseek.com/v1", model="deepseek-chat")
@@ -1638,10 +1638,21 @@ async def test_g2_effort_timeouts_and_graceful_llm_provider_error_handling() -> 
         )
     )
     provider = DeepSeekProvider(ep, sched, http_client=client)
-    assert provider.effective_idle_timeout_s("low") == 120.0
-    assert provider.effective_idle_timeout_s("none") == 120.0
-    assert provider.effective_idle_timeout_s("high") == 180.0
-    assert provider.effective_idle_timeout_s("max") == 180.0
+    assert provider.effective_idle_timeout_s("low") == 240.0
+    assert provider.effective_idle_timeout_s("none") == 240.0
+    assert provider.effective_idle_timeout_s("high") == 300.0
+    assert provider.effective_idle_timeout_s("max") == 300.0
+
+    # Custom endpoint.timeout_s is honored when first_chunk_timeout_s is omitted.
+    ep_custom = ChatProviderConfig(
+        name="Primary-Custom",
+        base_url="https://api.deepseek.com/v1",
+        model="deepseek-chat",
+        timeout_s=195.0,
+    )
+    prov_custom = DeepSeekProvider(ep_custom, sched, http_client=client)
+    assert prov_custom.effective_idle_timeout_s("low") == 195.0
+    assert prov_custom.effective_idle_timeout_s("high") == 300.0
 
     provider.first_chunk_timeout_s = 0.06
     provider.high_effort_first_chunk_timeout_s = 0.06
@@ -1855,3 +1866,300 @@ async def test_a1_e1_g5fb_polish_fixes() -> None:
     out_fb2 = await loop_fb.run_turn(sk, [_make_inbound(chat_type="private", chat_id=OWNER_QQ, text="写段代码")])
     assert len(out_fb2.bubbles) == 1
     assert "```python" in out_fb2.bubbles[0].text
+
+
+@pytest.mark.asyncio
+async def test_provider_delta_reasoning_field_and_true_ttft() -> None:
+    """OpenAI/vLLM servers emitting delta['reasoning'] must capture reasoning_content & true TTFT."""
+    delta_events: list[tuple[str, str]] = []
+
+    class DelayedSSEStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b'data: {"choices":[{"index":0,"delta":{"role":"assistant","content":""}}]}\n\n'
+            await asyncio.sleep(0.03)
+            yield ('data: {"choices":[{"index":0,"delta":{"reasoning":"先想一想"}}]}\n\n').encode("utf-8")
+            await asyncio.sleep(0.14)
+            yield ('data: {"choices":[{"index":0,"delta":{"reasoning":"再作答"}}]}\n\n').encode("utf-8")
+            yield (
+                'data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"emit_reply","arguments":"{\\"bubbles\\":[{\\"text\\":\\"收到~\\"}]}"}}]},"finish_reason":"tool_calls"}]}\n\n'
+            ).encode("utf-8")
+            yield b'data: {"choices":[],"usage":{"prompt_tokens":200,"completion_tokens":30,"prompt_tokens_details":{"cached_tokens":150},"completion_tokens_details":{"reasoning_tokens":20}}}\n\n'
+            yield b"data: [DONE]\n\n"
+
+    sched = ProviderConcurrencyScheduler(max_concurrency=2)
+    ep = ChatProviderConfig(name="Primary-DeepSeek", base_url="https://api.deepseek.com/v1", model="deepseek-chat")
+    client = httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda _req: httpx.Response(200, stream=DelayedSSEStream(), headers={"Content-Type": "text/event-stream"})
+        )
+    )
+    provider = DeepSeekProvider(ep, sched, http_client=client)
+    try:
+        async def _on_delta(kind: str, text: str) -> None:
+            delta_events.append((kind, text))
+
+        resp = await provider.chat(
+            [LLMMessage(role="user", content="你好")],
+            effort="low",
+            on_delta=_on_delta,
+        )
+    finally:
+        await client.aclose()
+
+    assert resp.reasoning_content == "先想一想再作答"
+    assert resp.tool_calls and resp.tool_calls[0].name == "emit_reply"
+    assert resp.usage.cached_tokens == 150
+    assert resp.usage.reasoning_tokens == 20
+    # True TTFT reflects first delta['reasoning'] (~30ms), NOT the post-reasoning tool_calls (~170ms).
+    assert resp.ttft_ms < resp.total_ms - 80.0
+    assert delta_events == [("reasoning", "先想一想"), ("reasoning", "再作答")]
+
+
+@pytest.mark.asyncio
+async def test_provider_pre_header_cancellation_closes_socket_and_frees_slot() -> None:
+    """Setting cancel_event while awaiting HTTP response headers must abort immediately & leak 0 sockets/slots."""
+    request_arrived = asyncio.Event()
+
+    async def handle_conn(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        await reader.read(4096)
+        request_arrived.set()
+        try:
+            await asyncio.sleep(10.0)
+        except asyncio.CancelledError:
+            pass
+        finally:
+            writer.close()
+
+    srv = await asyncio.start_server(handle_conn, "127.0.0.1", 0)
+    port = srv.sockets[0].getsockname()[1]
+
+    sched = ProviderConcurrencyScheduler(max_concurrency=1)
+    ep = ProviderEndpointConfig(
+        name="Local-Mock",
+        base_url=f"http://127.0.0.1:{port}/v1",
+        model="deepseek-chat",
+        timeout_s=60.0,
+    )
+    client = httpx.AsyncClient(trust_env=False)
+    provider = DeepSeekProvider(ep, sched, http_client=client)
+    cancel_ev = asyncio.Event()
+
+    try:
+        task = asyncio.create_task(
+            provider.chat([LLMMessage(role="user", content="hello")], effort="low", cancel_event=cancel_ev)
+        )
+        await asyncio.wait_for(request_arrived.wait(), timeout=2.0)
+        cancel_ev.set()
+        with pytest.raises(StreamCancelledError):
+            await asyncio.wait_for(task, timeout=2.0)
+        assert sched.snapshot().active_fg == 0
+        assert client._transport._pool.connections == []  # type: ignore[attr-defined]
+    finally:
+        await client.aclose()
+        srv.close()
+        await srv.wait_closed()
+
+
+@pytest.mark.asyncio
+async def test_provider_outer_task_cancel_not_swallowed_and_transient_retry(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify transient pre-first-chunk retries, no post-chunk retry, and outer CancelledError propagation."""
+    monkeypatch.setattr("fish_harness.llm.provider.random.uniform", lambda _a, _b: 0.02)
+
+    attempts = 0
+    seen_during_backoff = False
+    sched = ProviderConcurrencyScheduler(max_concurrency=1)
+
+    def handler_transient_recover(_req: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            return httpx.Response(502, text="bad gateway")
+        if attempts == 2:
+            raise httpx.RemoteProtocolError("upstream closed idle keepalive")
+        return httpx.Response(
+            200,
+            content=_sse_bytes([{"choices": [{"delta": {"content": "恢复成功"}, "finish_reason": "stop"}]}]),
+            headers={"Content-Type": "text/event-stream"},
+        )
+
+    ep = ChatProviderConfig(name="Primary-DeepSeek", base_url="https://api.deepseek.com/v1", model="deepseek-chat")
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler_transient_recover))
+    provider = DeepSeekProvider(ep, sched, http_client=client, max_transient_retries=2)
+    try:
+        task = asyncio.create_task(provider.chat([LLMMessage(role="user", content="hi")], effort="none"))
+        await asyncio.sleep(0.01)
+        async with sched.acquire("foreground"):
+            seen_during_backoff = True
+        resp = await task
+    finally:
+        await client.aclose()
+
+    assert attempts == 3
+    assert seen_during_backoff is True
+    assert resp.content == "恢复成功"
+    assert sched.snapshot().total_429s == 0
+    assert sched.snapshot().active_fg == 0
+
+    # Post-first-chunk transport error MUST NOT retry (would duplicate partial output).
+    post_attempts = 0
+
+    class MidDropStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b'data: {"choices":[{"delta":{"content":"partial"}}]}\n\n'
+            raise httpx.RemoteProtocolError("dropped mid-stream")
+
+    def handler_mid_drop(_req: httpx.Request) -> httpx.Response:
+        nonlocal post_attempts
+        post_attempts += 1
+        return httpx.Response(200, stream=MidDropStream(), headers={"Content-Type": "text/event-stream"})
+
+    client_mid = httpx.AsyncClient(transport=httpx.MockTransport(handler_mid_drop))
+    prov_mid = DeepSeekProvider(ep, sched, http_client=client_mid, max_transient_retries=2)
+    try:
+        with pytest.raises(LLMProviderError, match="HTTP transport error"):
+            await prov_mid.chat([LLMMessage(role="user", content="hi")], effort="none")
+    finally:
+        await client_mid.aclose()
+    assert post_attempts == 1
+
+    # Outer task.cancel() while waiting with cancel_event must propagate CancelledError cleanly.
+    class SlowStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            await asyncio.sleep(5.0)
+            yield b"data: [DONE]\n\n"
+
+    client_slow = httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda _req: httpx.Response(200, stream=SlowStream(), headers={"Content-Type": "text/event-stream"})
+        )
+    )
+    prov_slow = DeepSeekProvider(ep, sched, http_client=client_slow)
+    try:
+        cancel_ev = asyncio.Event()
+        outer_task = asyncio.create_task(
+            prov_slow.chat([LLMMessage(role="user", content="hi")], effort="none", cancel_event=cancel_ev)
+        )
+        await asyncio.sleep(0.03)
+        outer_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(outer_task, timeout=2.0)
+        assert sched.snapshot().active_fg == 0
+    finally:
+        await client_slow.aclose()
+
+
+@pytest.mark.asyncio
+async def test_embeddings_wraps_transport_json_errors_and_config_overrides(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify OpenAIEmbeddingClient wraps httpx/JSON errors as LLMProviderError & TOML timeout overrides work."""
+    monkeypatch.setattr("fish_harness.llm.embeddings.random.uniform", lambda _a, _b: 0.01)
+    sched = ProviderConcurrencyScheduler(max_concurrency=1)
+    ep = EmbeddingProviderConfig(enabled=True, name="Embedding", base_url="https://api.openai.com/v1", model="text-embedding-3-small")
+
+    # 1. Invalid JSON -> LLMProviderError
+    client_bad_json = httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _req: httpx.Response(200, text="<html>not json</html>"))
+    )
+    emb_json = OpenAIEmbeddingClient(ep, sched, http_client=client_bad_json)
+    try:
+        with pytest.raises(LLMProviderError, match="invalid JSON"):
+            await emb_json.embed_one("hello")
+    finally:
+        await client_bad_json.aclose()
+
+    # 2. ReadTimeout -> LLMProviderError (not raw httpx.ReadTimeout)
+    def raise_timeout(_req: httpx.Request) -> httpx.Response:
+        raise httpx.ReadTimeout("timed out")
+
+    client_to = httpx.AsyncClient(transport=httpx.MockTransport(raise_timeout))
+    emb_to = OpenAIEmbeddingClient(ep, sched, http_client=client_to)
+    try:
+        with pytest.raises(LLMProviderError, match="Embedding HTTP timeout"):
+            await emb_to.embed_one("hello")
+    finally:
+        await client_to.aclose()
+
+    # 3. TOML config overrides & to_safe_dict expose aligned timeouts + recent_image_turns_keep
+    cfg_path = tmp_path / "config.toml"
+    cfg_path.write_text(
+        "\n".join(
+            [
+                "[chat]",
+                "first_chunk_timeout_s = 210.0",
+                "high_effort_first_chunk_timeout_s = 270.0",
+                "total_timeout_s = 420.0",
+                "[engine]",
+                "recent_image_turns_keep = 4",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    loaded = HarnessConfig.load(cfg_path)
+    assert loaded.llm_first_chunk_timeout_s == 210.0
+    assert loaded.llm_high_effort_first_chunk_timeout_s == 270.0
+    assert loaded.llm_total_timeout_s == 420.0
+    assert loaded.recent_image_turns_keep == 4
+    safe = loaded.to_safe_dict()
+    assert safe["providers"]["chat"]["first_chunk_timeout_s"] == 210.0
+    assert safe["providers"]["chat"]["high_effort_first_chunk_timeout_s"] == 270.0
+    assert safe["providers"]["chat"]["total_timeout_s"] == 420.0
+    assert safe["engine"]["recent_image_turns_keep"] == 4
+
+
+def test_cli_headless_rotating_logging_single_fd(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """cli._configure_logging under headless pythonw uses one RotatingFileHandler and clamps noisy loggers."""
+    import logging
+    import logging.handlers
+    import sys
+
+    import fish_harness.cli as cli_mod
+
+    log_path = tmp_path / "harness-live.log"
+    root_logger = logging.getLogger()
+    orig_handlers = list(root_logger.handlers)
+    orig_level = root_logger.level
+    orig_stdout = sys.stdout
+    orig_stderr = sys.stderr
+    orig_excepthook = sys.excepthook
+
+    try:
+        monkeypatch.setattr(sys, "stdout", None)
+        monkeypatch.setattr(sys, "stderr", None)
+        cli_mod._configure_logging("INFO", log_file=str(log_path))
+
+        assert sys.stdout is not None and sys.stderr is not None
+        assert sys.stdout is sys.stderr
+        rotating_handlers = [
+            h for h in root_logger.handlers if isinstance(h, logging.handlers.RotatingFileHandler)
+        ]
+        assert len(rotating_handlers) == 1
+        assert rotating_handlers[0].maxBytes == 10 * 1024 * 1024
+        assert rotating_handlers[0].backupCount == 5
+
+        assert logging.getLogger("httpx").level == logging.WARNING
+        assert logging.getLogger("httpcore").level == logging.WARNING
+        assert logging.getLogger("mcp.client.streamable_http").level == logging.WARNING
+
+        logging.getLogger("fish_harness.llm.provider").info("provider ok")
+        logging.getLogger("mcp.client.streamable_http").info("noisy mcp ignored")
+        print("stdout proxy line")
+
+        for h in root_logger.handlers:
+            h.flush()
+    finally:
+        for h in list(root_logger.handlers):
+            if h not in orig_handlers:
+                root_logger.removeHandler(h)
+                h.close()
+        root_logger.handlers[:] = orig_handlers
+        root_logger.setLevel(orig_level)
+        sys.stdout = orig_stdout
+        sys.stderr = orig_stderr
+        sys.excepthook = orig_excepthook
+
+    content = log_path.read_text(encoding="utf-8")
+    assert "provider ok" in content
+    assert "stdout proxy line" in content
+    assert "noisy mcp ignored" not in content

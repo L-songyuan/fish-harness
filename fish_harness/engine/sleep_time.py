@@ -4,7 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
+import os
+import sqlite3
 import time
+from pathlib import Path
 from typing import Any, Awaitable, Callable, Sequence
 
 from pydantic import BaseModel, Field
@@ -14,6 +18,8 @@ from fish_harness.engine.loop import EventStoreProtocol
 from fish_harness.engine.surface import CompactionManager, SurfaceBuilder
 from fish_harness.llm.provider import DeepSeekProvider
 from fish_harness.types import InboundEvent, LLMMessage, SessionEvent, SessionKey, SurfaceCompaction
+
+logger = logging.getLogger("fish_harness.engine.sleep_time")
 
 
 class ExtractedClaim(BaseModel):
@@ -74,6 +80,13 @@ class SleepTimeDaemon:
         self.poll_interval_s = max(0.5, float(poll_interval_s))
 
         self._last_consolidated_seq: dict[str, int] = {}
+        self._db_path: Path | None = self._resolve_db_path()
+        self._state_path: Path | None = (
+            self._db_path.with_name("sleep_time_state.json")
+            if self._db_path is not None
+            else None
+        )
+        self._load_state()
         self._task: asyncio.Task[None] | None = None
         self._stop_event = asyncio.Event()
         self._running = False
@@ -82,6 +95,76 @@ class SleepTimeDaemon:
         self._sessions_consolidated: int = 0
         self._compactions_created: int = 0
         self._last_error: str | None = None
+
+    def _resolve_db_path(self) -> Path | None:
+        db = getattr(self.event_store, "db", None)
+        raw_path = getattr(db, "db_path", None)
+        if not raw_path:
+            return None
+        path_str = str(raw_path).strip()
+        if not path_str or path_str == ":memory:":
+            return None
+        return Path(path_str)
+
+    def _load_state(self) -> None:
+        if self._state_path is None or not self._state_path.exists():
+            return
+        try:
+            raw = json.loads(self._state_path.read_text(encoding="utf-8"))
+            mapping = raw.get("last_consolidated_seq") if isinstance(raw, dict) else None
+            if isinstance(mapping, dict):
+                for key, val in mapping.items():
+                    if isinstance(key, str) and isinstance(val, int) and val >= 0:
+                        self._last_consolidated_seq[key] = val
+        except Exception as exc:
+            logger.warning("Failed to load sleep-time state from %s: %s", self._state_path, exc)
+
+    def _save_state(self) -> None:
+        if self._state_path is None:
+            return
+        try:
+            self._state_path.parent.mkdir(parents=True, exist_ok=True)
+            payload = {"last_consolidated_seq": dict(sorted(self._last_consolidated_seq.items()))}
+            tmp_path = self._state_path.with_name(f".{self._state_path.name}.{os.getpid()}.tmp")
+            tmp_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(tmp_path, self._state_path)
+        except Exception as exc:
+            logger.warning("Failed to persist sleep-time state to %s: %s", self._state_path, exc)
+
+    def _derive_seq_from_episodes(self, sk: SessionKey, events: Sequence[SessionEvent]) -> int:
+        """Fallback baseline seq from saved sleep_time episodes when no sidecar state exists yet."""
+        if self._db_path is None or not self._db_path.exists():
+            return 0
+        try:
+            uri = f"file:{self._db_path.resolve().as_posix()}?mode=ro"
+            conn = sqlite3.connect(uri, uri=True, timeout=2.0)
+            try:
+                row = conn.execute(
+                    "SELECT MAX(event_time_end) FROM episodes WHERE session_key = ? AND source = 'sleep_time'",
+                    (sk.canonical,),
+                ).fetchone()
+            finally:
+                conn.close()
+        except Exception as exc:
+            logger.debug("Could not derive sleep_time episode baseline for %s: %s", sk.canonical, exc)
+            return 0
+
+        if not row or row[0] is None:
+            return 0
+        try:
+            last_episode_end = float(row[0])
+        except (TypeError, ValueError):
+            return 0
+        if last_episode_end <= 0:
+            return 0
+        return max(
+            (
+                ev.seq
+                for ev in events
+                if ev.kind in ("inbound_batch", "assistant_turn") and ev.timestamp <= last_episode_end
+            ),
+            default=0,
+        )
 
     def status(self) -> dict[str, Any]:
         return {
@@ -126,6 +209,7 @@ class SleepTimeDaemon:
                 raise
             except Exception as exc:
                 self._last_error = f"{type(exc).__name__}: {exc}"
+                logger.warning("Sleep-time idle sweep failed: %s", self._last_error, exc_info=True)
 
     async def run_idle_sweep(self, *, force: bool = False) -> dict[str, Any]:
         """Inspect all known sessions and consolidate any that passed the idle quiet threshold."""
@@ -133,13 +217,36 @@ class SleepTimeDaemon:
         activity_map = self._session_activity_provider() if self._session_activity_provider else {}
         processed: list[str] = []
         compacted: list[str] = []
+        checked = 0
 
         for key_str, last_ts in list(activity_map.items()):
+            if not key_str or key_str == "global" or ":" not in key_str:
+                continue
+            try:
+                sk = SessionKey.parse(key_str)
+            except ValueError as exc:
+                logger.debug("Skipping non-session key in sleep-time sweep %r: %s", key_str, exc)
+                continue
+
+            checked += 1
             idle_s = now - last_ts
             if not force and idle_s < self.config.sleep_time_idle_seconds:
                 continue
-            sk = SessionKey.parse(key_str)
-            result = await self.consolidate_session(sk)
+            try:
+                result = await self.consolidate_session(sk)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                err_msg = f"{type(exc).__name__}: {exc}"
+                self._last_error = err_msg
+                logger.warning(
+                    "Sleep-time consolidation failed for session %s: %s",
+                    sk.canonical,
+                    err_msg,
+                    exc_info=True,
+                )
+                continue
+
             if result.get("consolidated"):
                 processed.append(key_str)
             if result.get("compacted"):
@@ -148,7 +255,7 @@ class SleepTimeDaemon:
         self._last_run_at = time.time()
         self._runs_completed += 1
         return {
-            "checked_sessions": len(activity_map),
+            "checked_sessions": checked,
             "consolidated_sessions": processed,
             "compacted_sessions": compacted,
             "ran_at": self._last_run_at,
@@ -168,6 +275,12 @@ class SleepTimeDaemon:
         consolidated = False
         compacted = False
         payload: ConsolidationPayload | None = None
+
+        if sk.canonical not in self._last_consolidated_seq:
+            derived_seq = self._derive_seq_from_episodes(sk, events)
+            if derived_seq > 0:
+                self._last_consolidated_seq[sk.canonical] = derived_seq
+                self._save_state()
 
         last_seq = self._last_consolidated_seq.get(sk.canonical, 0)
         new_events = [e for e in events if e.seq > last_seq and e.kind in ("inbound_batch", "assistant_turn")]
@@ -204,6 +317,7 @@ class SleepTimeDaemon:
                     if asyncio.iscoroutine(res):
                         await res
                 self._last_consolidated_seq[sk.canonical] = max(e.seq for e in new_events)
+                self._save_state()
                 self._sessions_consolidated += 1
                 consolidated = True
 

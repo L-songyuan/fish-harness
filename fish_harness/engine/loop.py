@@ -6,6 +6,7 @@ import asyncio
 import base64
 import hashlib
 import json
+import logging
 import time
 import uuid
 from collections import deque
@@ -36,6 +37,8 @@ from fish_harness.types import (
     TurnTrace,
     strip_internal_tags,
 )
+
+logger = logging.getLogger("fish_harness.engine.loop")
 
 
 @runtime_checkable
@@ -90,9 +93,17 @@ class InMemoryEventStore:
 class TraceBus:
     """Async pub/sub telemetry bus feeding GUI SSE `/api/traces/stream` and metrics."""
 
-    def __init__(self, *, max_history: int = 200) -> None:
+    def __init__(
+        self,
+        *,
+        max_history: int = 200,
+        gui_bus: Any | None = None,
+        publish_trace_to_gui: bool = True,
+    ) -> None:
         self._subscribers: set[asyncio.Queue[dict[str, Any]]] = set()
         self._traces: deque[TurnTrace] = deque(maxlen=max_history)
+        self._gui_bus = gui_bus
+        self._publish_trace_to_gui = publish_trace_to_gui
 
     def subscribe(self, *, maxsize: int = 128) -> asyncio.Queue[dict[str, Any]]:
         q: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=maxsize)
@@ -118,10 +129,24 @@ class TraceBus:
                 q.put_nowait(envelope)
             except asyncio.QueueFull:
                 pass
+        if self._gui_bus is not None and hasattr(self._gui_bus, "_broadcast"):
+            try:
+                self._gui_bus._broadcast(event_type, data)
+            except Exception:
+                pass
 
     def record_trace(self, trace: TurnTrace) -> None:
         self._traces.append(trace)
         self.publish("turn_completed", trace.model_dump())
+        if (
+            self._gui_bus is not None
+            and self._publish_trace_to_gui
+            and hasattr(self._gui_bus, "publish_trace")
+        ):
+            try:
+                self._gui_bus.publish_trace(trace)
+            except Exception:
+                pass
 
     def recent_traces(
         self,
@@ -143,6 +168,7 @@ class TurnOutcome:
     bubbles: list[BubbleSpec] = field(default_factory=list)
     action_taken: str = ""
     preempted: bool = False
+    inbound_committed: bool = False
     terminal_payload: dict[str, Any] | None = None
 
 
@@ -323,12 +349,23 @@ class AgentLoop:
         self.tool_registry = tool_registry
         self.event_store: EventStoreProtocol = event_store or InMemoryEventStore()
         self.surface_builder = surface_builder or SurfaceBuilder(config)
-        self.trace_bus = trace_bus or TraceBus()
+        if trace_bus is None:
+            self.trace_bus = TraceBus()
+        elif hasattr(trace_bus, "publish") and hasattr(trace_bus, "record_trace"):
+            self.trace_bus = trace_bus
+        elif hasattr(trace_bus, "publish_trace"):
+            self.trace_bus = TraceBus(
+                gui_bus=trace_bus,
+                publish_trace_to_gui=(on_trace_persisted is None),
+            )
+        else:
+            self.trace_bus = TraceBus()
         self._pinned_facts_loader = pinned_facts_loader
         self._profile_loader = profile_loader
         self._alias_hit_loader = alias_hit_loader
         self._on_trace_persisted = on_trace_persisted
         self.enrichment_deadline_s = max(0.1, float(enrichment_deadline_s))
+        self._session_image_cutoff: dict[str, int] = {}
 
     async def _maybe_await(self, value: Any) -> Any:
         if asyncio.iscoroutine(value) or isinstance(value, asyncio.Future):
@@ -339,8 +376,13 @@ class AgentLoop:
         self,
         session_key: SessionKey,
         inbound_batch: Sequence[InboundEvent],
+        *,
+        cancel_event: asyncio.Event | None = None,
     ) -> tuple[list[PinnedFact], list[PersonProfileSummary], list[str]]:
         """Load pinned memory, speaker profiles, and exact alias hits under a hard 1.5s deadline."""
+        if cancel_event is not None and cancel_event.is_set():
+            raise StreamCancelledError("Turn preempted before enrichment")
+
         pinned: list[PinnedFact] = []
         profiles: list[PersonProfileSummary] = []
         alias_hits: list[str] = []
@@ -379,7 +421,38 @@ class AgentLoop:
             asyncio.create_task(_fetch_profiles()),
             asyncio.create_task(_fetch_aliases()),
         ]
-        _, pending = await asyncio.wait(tasks, timeout=self.enrichment_deadline_s)
+        if cancel_event is None:
+            _, pending = await asyncio.wait(tasks, timeout=self.enrichment_deadline_s)
+        else:
+            cancel_task = asyncio.create_task(cancel_event.wait())
+            try:
+                done, pending = await asyncio.wait(
+                    [*tasks, cancel_task],
+                    timeout=self.enrichment_deadline_s,
+                )
+                if cancel_task in done and cancel_event.is_set():
+                    for t in tasks:
+                        if not t.done():
+                            t.cancel()
+                            try:
+                                await t
+                            except BaseException:
+                                pass
+                    raise StreamCancelledError("Turn preempted during enrichment")
+                pending_data = {t for t in tasks if not t.done()}
+                if pending_data:
+                    deadline_left = 0.05
+                    _, pending_after = await asyncio.wait(pending_data, timeout=deadline_left)
+                    pending = pending_after
+            finally:
+                if not cancel_task.done():
+                    cancel_task.cancel()
+                    try:
+                        await cancel_task
+                    except BaseException:
+                        pass
+                pending = {t for t in tasks if not t.done()}
+
         for p in pending:
             p.cancel()
             try:
@@ -397,33 +470,67 @@ class AgentLoop:
         tool_calls: Sequence[LLMToolCall],
         ctx: ToolContext,
         specs_by_name: dict[str, LLMToolSpec],
+        *,
+        cancel_event: asyncio.Event | None = None,
     ) -> list[ToolExecutionResult]:
-        if hasattr(self.tool_registry, "execute_batch"):
-            return await self.tool_registry.execute_batch(tool_calls, ctx)
+        """Dispatch read-only tools concurrently via asyncio.gather; side-effect/terminal sequentially."""
+        if cancel_event is not None and cancel_event.is_set():
+            raise StreamCancelledError("Turn preempted before tool execution")
 
-        execute_one = getattr(self.tool_registry, "execute")
-        read_indices: list[int] = []
-        write_indices: list[int] = []
-        for idx, tc in enumerate(tool_calls):
-            spec = specs_by_name.get(tc.name)
-            if spec and spec.read_only and not spec.is_terminal:
-                read_indices.append(idx)
-            else:
-                write_indices.append(idx)
+        async def _run_batch() -> list[ToolExecutionResult]:
+            if hasattr(self.tool_registry, "execute_batch"):
+                return await self.tool_registry.execute_batch(tool_calls, ctx)
 
-        results: dict[int, ToolExecutionResult] = {}
-        if read_indices:
-            read_res = await asyncio.gather(
-                *(execute_one(tool_calls[i], ctx) for i in read_indices),
-                return_exceptions=False,
+            execute_one = getattr(self.tool_registry, "execute")
+            read_indices: list[int] = []
+            write_indices: list[int] = []
+            for idx, tc in enumerate(tool_calls):
+                spec = specs_by_name.get(tc.name)
+                if spec and spec.read_only and not spec.is_terminal:
+                    read_indices.append(idx)
+                else:
+                    write_indices.append(idx)
+
+            results: dict[int, ToolExecutionResult] = {}
+            if read_indices:
+                read_res = await asyncio.gather(
+                    *(execute_one(tool_calls[i], ctx) for i in read_indices),
+                    return_exceptions=False,
+                )
+                for idx, r in zip(read_indices, read_res):
+                    results[idx] = r
+
+            for idx in write_indices:
+                results[idx] = await execute_one(tool_calls[idx], ctx)
+
+            return [results[i] for i in range(len(tool_calls))]
+
+        if cancel_event is None:
+            return await _run_batch()
+
+        dispatch_task = asyncio.create_task(_run_batch())
+        cancel_task = asyncio.create_task(cancel_event.wait())
+        try:
+            done, _ = await asyncio.wait(
+                {dispatch_task, cancel_task},
+                return_when=asyncio.FIRST_COMPLETED,
             )
-            for idx, r in zip(read_indices, read_res):
-                results[idx] = r
-
-        for idx in write_indices:
-            results[idx] = await execute_one(tool_calls[idx], ctx)
-
-        return [results[i] for i in range(len(tool_calls))]
+            if cancel_task in done and cancel_event.is_set() and dispatch_task not in done:
+                dispatch_task.cancel()
+                try:
+                    await dispatch_task
+                except BaseException:
+                    pass
+                raise StreamCancelledError("Turn preempted during tool execution")
+            return dispatch_task.result()
+        finally:
+            for t in (dispatch_task, cancel_task):
+                if not t.done():
+                    t.cancel()
+                    try:
+                        await t
+                    except BaseException:
+                        pass
 
     async def run_turn(
         self,
@@ -436,6 +543,7 @@ class AgentLoop:
         peer_bot_msg_ids: set[str] | None = None,
         dry_run: bool = False,
         record_inbound_event: bool = True,
+        on_inbound_committed: Callable[[], None] | None = None,
     ) -> TurnOutcome:
         """Execute a complete single-brain turn and return bubbles for async EQ delivery."""
         started_at = time.time()
@@ -492,37 +600,19 @@ class AgentLoop:
                 "shadow_mode": trace.shadow_mode,
             },
         )
-
-        pinned_facts, speaker_profiles, alias_hits = await self._load_enrichment_bounded(
-            session_key, inbound_batch
+        logger.info(
+            "Turn started trace=%s session=%s reason=%s msgs=%d shadow=%s",
+            trace_id,
+            session_key.canonical,
+            trigger_reason,
+            len(inbound_batch),
+            trace.shadow_mode,
         )
 
         in_mem_batch, persisted_batch_dicts = _externalize_inbound_batch(
             inbound_batch,
             self.config.media_cache_dir,
         )
-
-        pending_inbound_event: SessionEvent | None = None
-        if record_inbound_event and persisted_batch_dicts:
-            turn_ctx_text = format_turn_context(
-                session_key=session_key,
-                now_ts=started_at,
-                profiles=speaker_profiles,
-                exact_alias_hits=alias_hits,
-            )
-            inbound_payload = {
-                "turn_id": turn_id,
-                "events": persisted_batch_dicts,
-                "turn_context": turn_ctx_text,
-            }
-            pending_inbound_event = SessionEvent(
-                session_key=session_key,
-                kind="inbound_batch",
-                timestamp=started_at,
-                payload=inbound_payload,
-                token_estimate=estimate_text_tokens(turn_ctx_text)
-                + sum(estimate_text_tokens(ev.text) + 12 for ev in in_mem_batch),
-            )
 
         static_tools = list(self.tool_registry.specs())
         specs_by_name = {spec.name: spec for spec in static_tools}
@@ -543,14 +633,71 @@ class AgentLoop:
         terminal_payload: dict[str, Any] | None = None
         first_ttft_recorded = False
         inbound_committed = False
+        pending_inbound_event: SessionEvent | None = None
+        pinned_facts: list[PinnedFact] = []
 
         def _commit_pending_inbound() -> None:
             nonlocal inbound_committed
             if pending_inbound_event is not None and not inbound_committed:
                 self.event_store.append(pending_inbound_event)
                 inbound_committed = True
+                if on_inbound_committed is not None:
+                    try:
+                        on_inbound_committed()
+                    except Exception:
+                        pass
 
         try:
+            pinned_facts, speaker_profiles, alias_hits = await self._load_enrichment_bounded(
+                session_key,
+                inbound_batch,
+                cancel_event=cancel_event,
+            )
+
+            if record_inbound_event and persisted_batch_dicts:
+                turn_ctx_text = format_turn_context(
+                    session_key=session_key,
+                    now_ts=started_at,
+                    profiles=speaker_profiles,
+                    exact_alias_hits=alias_hits,
+                )
+                inbound_payload = {
+                    "turn_id": turn_id,
+                    "events": persisted_batch_dicts,
+                    "turn_context": turn_ctx_text,
+                }
+                visual_tokens = sum(
+                    1200
+                    for ev in in_mem_batch
+                    for att in ev.attachments
+                    if att.is_visual
+                )
+                pending_inbound_event = SessionEvent(
+                    session_key=session_key,
+                    kind="inbound_batch",
+                    timestamp=started_at,
+                    payload=inbound_payload,
+                    token_estimate=estimate_text_tokens(turn_ctx_text)
+                    + sum(estimate_text_tokens(ev.text) + 12 for ev in in_mem_batch)
+                    + visual_tokens,
+                )
+
+            base_events = self.event_store.list_events(session_key)
+            base_compactions = self.event_store.list_compactions(session_key)
+            current_turn_first_seq = (base_events[-1].seq + 1) if base_events else 1
+            preview_events = list(base_events)
+            if pending_inbound_event is not None:
+                preview_events.append(pending_inbound_event.model_copy(update={"seq": current_turn_first_seq}))
+            prev_cutoff = self._session_image_cutoff.get(session_key.canonical, 0)
+            if prev_cutoff >= current_turn_first_seq:
+                prev_cutoff = 0
+            turn_image_cutoff = self.surface_builder.compute_image_cutoff_seq(
+                preview_events,
+                compactions=base_compactions,
+                min_cutoff_seq=prev_cutoff,
+            )
+            self._session_image_cutoff[session_key.canonical] = turn_image_cutoff
+
             for round_idx in range(1, self.config.max_tool_rounds + 1):
                 if cancel_event is not None and cancel_event.is_set():
                     raise StreamCancelledError("Turn preempted before LLM round")
@@ -564,6 +711,7 @@ class AgentLoop:
                     events,
                     compactions=compactions,
                     pinned_facts=pinned_facts,
+                    image_cutoff_seq=turn_image_cutoff,
                 )
 
                 resp = await self.provider.chat(
@@ -603,7 +751,12 @@ class AgentLoop:
                 )
 
                 if resp.tool_calls:
-                    tool_results = await self._dispatch_tools(resp.tool_calls, tool_ctx, specs_by_name)
+                    tool_results = await self._dispatch_tools(
+                        resp.tool_calls,
+                        tool_ctx,
+                        specs_by_name,
+                        cancel_event=cancel_event,
+                    )
                     if cancel_event is not None and cancel_event.is_set():
                         raise StreamCancelledError("Turn preempted after tool execution")
 
@@ -647,7 +800,7 @@ class AgentLoop:
                                     "terminal_action": tr.terminal_action,
                                     "image_attachments": persisted_tool_imgs,
                                 },
-                                token_estimate=estimate_text_tokens(tr.output) + 12,
+                                token_estimate=estimate_text_tokens(tr.output) + 12 + 1200 * len(persisted_tool_imgs),
                             )
                         )
                         trace.tool_calls_log.append(
@@ -688,28 +841,28 @@ class AgentLoop:
                     continue
 
                 _commit_pending_inbound()
-                self.event_store.append(
-                    SessionEvent(
-                        session_key=session_key,
-                        kind="assistant_turn",
-                        timestamp=time.time(),
-                        payload={
-                            "turn_id": turn_id,
-                            "round": round_idx,
-                            "content": resp.content,
-                            "reasoning_content": resp.reasoning_content,
-                            "tool_calls": [],
-                        },
-                        token_estimate=estimate_text_tokens(resp.reasoning_content)
-                        + estimate_text_tokens(resp.content),
-                    )
-                )
-
                 cleaned = strip_internal_tags(resp.content)
                 if cleaned:
+                    self.event_store.append(
+                        SessionEvent(
+                            session_key=session_key,
+                            kind="assistant_turn",
+                            timestamp=time.time(),
+                            payload={
+                                "turn_id": turn_id,
+                                "round": round_idx,
+                                "content": resp.content,
+                                "reasoning_content": resp.reasoning_content,
+                                "tool_calls": [],
+                            },
+                            token_estimate=estimate_text_tokens(resp.reasoning_content)
+                            + estimate_text_tokens(resp.content),
+                        )
+                    )
                     action_taken = "emit_reply_fallback"
                     bubbles = _split_fallback_bubbles(cleaned)
                 else:
+                    # Fail-closed on empty/tag-only output without appending an empty assistant_turn.
                     action_taken = "stay_silent_empty"
                     bubbles = []
                 break
@@ -721,30 +874,78 @@ class AgentLoop:
             trace.action_taken = "preempted"
             trace.ended_at = time.time()
             trace.total_ms = round((time.monotonic() - start_mono) * 1000.0, 2)
+            logger.info(
+                "Turn preempted trace=%s session=%s rounds=%d inbound_committed=%s total=%.0fms",
+                trace_id,
+                session_key.canonical,
+                trace.rounds,
+                inbound_committed,
+                trace.total_ms,
+            )
             self.trace_bus.record_trace(trace)
             if self._on_trace_persisted is not None:
                 try:
                     await self._maybe_await(self._on_trace_persisted(trace))
                 except Exception:
                     pass
-            return TurnOutcome(trace=trace, bubbles=[], action_taken="preempted", preempted=True)
+            return TurnOutcome(
+                trace=trace,
+                bubbles=[],
+                action_taken="preempted",
+                preempted=True,
+                inbound_committed=inbound_committed,
+            )
         except LLMProviderError as exc:
             trace.error = f"{type(exc).__name__}: {exc}"
             trace.action_taken = "error"
             trace.ended_at = time.time()
             trace.total_ms = round((time.monotonic() - start_mono) * 1000.0, 2)
+            logger.error(
+                "Turn failed trace=%s session=%s total=%.0fms error=%s",
+                trace_id,
+                session_key.canonical,
+                trace.total_ms,
+                trace.error,
+            )
+            # Persist inbound_batch + brief note so user messages are never silently lost on timeout.
+            if pending_inbound_event is not None and not inbound_committed:
+                _commit_pending_inbound()
+                self.event_store.append(
+                    SessionEvent(
+                        session_key=session_key,
+                        kind="system_note",
+                        timestamp=time.time(),
+                        payload={
+                            "turn_id": turn_id,
+                            "text": f"上轮模型请求异常({type(exc).__name__})，未能回复上述消息。",
+                        },
+                        token_estimate=24,
+                    )
+                )
             self.trace_bus.record_trace(trace)
             if self._on_trace_persisted is not None:
                 try:
                     await self._maybe_await(self._on_trace_persisted(trace))
                 except Exception:
                     pass
-            return TurnOutcome(trace=trace, bubbles=[], action_taken="error", preempted=False)
+            return TurnOutcome(
+                trace=trace,
+                bubbles=[],
+                action_taken="error",
+                preempted=False,
+                inbound_committed=inbound_committed,
+            )
         except Exception as exc:
             trace.error = f"{type(exc).__name__}: {exc}"
             trace.action_taken = "error"
             trace.ended_at = time.time()
             trace.total_ms = round((time.monotonic() - start_mono) * 1000.0, 2)
+            logger.exception(
+                "Turn crashed unexpectedly trace=%s session=%s: %s",
+                trace_id,
+                session_key.canonical,
+                trace.error,
+            )
             self.trace_bus.record_trace(trace)
             if self._on_trace_persisted is not None:
                 try:
@@ -757,6 +958,17 @@ class AgentLoop:
         trace.bubbles_emitted = [b.to_trace_dict() for b in bubbles]
         trace.ended_at = time.time()
         trace.total_ms = round((time.monotonic() - start_mono) * 1000.0, 2)
+        logger.info(
+            "Turn finished trace=%s session=%s action=%s rounds=%d ttft=%.0fms total=%.0fms prompt=%d cached=%d",
+            trace_id,
+            session_key.canonical,
+            action_taken,
+            trace.rounds,
+            trace.ttft_ms,
+            trace.total_ms,
+            trace.prompt_tokens,
+            trace.cached_tokens,
+        )
 
         self.trace_bus.record_trace(trace)
         if self._on_trace_persisted is not None:
@@ -770,6 +982,7 @@ class AgentLoop:
             bubbles=bubbles,
             action_taken=action_taken,
             preempted=False,
+            inbound_committed=inbound_committed,
             terminal_payload=terminal_payload,
         )
 

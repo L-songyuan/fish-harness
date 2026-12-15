@@ -1118,3 +1118,53 @@ def test_cli_parser_init_migrate_and_replay_subcommands(tmp_path: Path):
     sc = json.loads(score_path.read_text(encoding="utf-8"))
     assert sc["total_scenarios"] >= 1
     assert sc["total_invariant_violations"] == 0
+
+
+@pytest.mark.asyncio
+async def test_gui_utf8_json_charset_heartbeat_iso_and_trace_ui_states(gui_env):
+    rt, app = gui_env
+    hb_epoch = 1797342236.286
+    rt.get_onebot_status = lambda: {  # type: ignore[method-assign]
+        "enabled": True,
+        "connected": True,
+        "login_verified": True,
+        "verified_qq": rt.config.bot_qq,
+        "ws_url": "ws://127.0.0.1:3001?access_token=TEST_ONEBOT_TOKEN_PLACEHOLDER",
+        "last_heartbeat_at": hb_epoch,
+        "reconnect_count": 0,
+        "wrong_account_locked": False,
+    }
+    rt.db.save_turn_trace(
+        TurnTrace(
+            trace_id="tr_preempt_check",
+            session_key=f"group:{GROUP_ID}",
+            started_at=time.time() - 5,
+            ended_at=time.time() - 4,
+            trigger_reason="at_bot",
+            action_taken="preempted",
+            shadow_mode=True,
+        )
+    )
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:18002") as client:
+        for path in ("/api/health", "/api/status", "/api/metrics", "/api/sessions", "/api/traces", "/api/config"):
+            resp = await client.get(path)
+            assert resp.status_code == 200
+            assert resp.headers["content-type"].lower() == "application/json; charset=utf-8"
+
+        # 4xx JSON error responses also include explicit charset=utf-8.
+        err_resp = await client.post("/api/control/outbound", json={"outbound_enabled": True, "confirm": False})
+        assert err_resp.status_code == 400
+        assert err_resp.headers["content-type"].lower() == "application/json; charset=utf-8"
+
+        st = (await client.get("/api/status")).json()
+        assert isinstance(st["onebot"]["last_heartbeat_at"], str)
+        assert st["onebot"]["last_heartbeat_at"].endswith("+08:00")
+
+        html = (await client.get("/")).text
+        assert '<option value="preempted">' in html
+        assert '<option value="error">' in html
+        assert "actionBadgeClass" in html
+        assert "本轮被新消息打断/抢占 (preempted)" in html
+        assert "trace-session-filter" in html

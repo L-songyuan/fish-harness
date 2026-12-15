@@ -1561,3 +1561,157 @@ async def test_a1_send_voice_shadow_preview_and_schema(tmp_path: Path) -> None:
         assert body["dry_run"] is True
         assert body["text_preview"] == "影子模式语音预览测试"
         assert r_shadow.payload["text_preview"] == "影子模式语音预览测试"
+
+
+@pytest.mark.asyncio
+async def test_emoji_multi_keyword_search_prefix_lookup_and_unfiltered_fallback(tmp_path: Path) -> None:
+    cfg = _make_config(tmp_path, outbound_enabled=True)
+    with HarnessDB(tmp_path / "emoji_fix.db") as db:
+        emoji_store = EmojiStore(db, tmp_path / "emojis")
+        tr_store = ToolResultStore(db)
+        mem = MemoryEngine(db)
+
+        e_relax = emoji_store.ingest(
+            _make_png((20, 140, 210)),
+            description="轻松绷住,憋笑,假装镇定",
+            is_registered=True,
+        ).emoji
+        e_cat_relax = emoji_store.ingest(
+            _make_png((210, 140, 20)),
+            description="猫猫,轻松,卖萌",
+            is_registered=True,
+        ).emoji
+        e_cat_unreg = emoji_store.ingest(
+            _make_png((220, 40, 90)),
+            description="奶凶,生气,猫猫咆哮",
+            is_registered=False,
+        ).emoji
+
+        # 1. Exact AND match runs first when all tokens match one item.
+        res_and = emoji_store.list_emojis(query="猫猫 卖萌", registered_only=True)
+        assert res_and["total"] == 1
+        assert res_and["items"][0]["emoji_id"] == e_cat_relax["emoji_id"]
+
+        # 2. Multi-word query with no single full intersection falls back to ranked OR match.
+        res_or = emoji_store.list_emojis(query="轻松 猫猫 抱头 打滚", registered_only=True)
+        assert res_or["total"] == 2
+        # Item matching 2 tokens ("轻松" + "猫猫") ranks ahead of item matching 1 token ("轻松").
+        assert res_or["items"][0]["emoji_id"] == e_cat_relax["emoji_id"]
+        assert res_or["items"][1]["emoji_id"] == e_relax["emoji_id"]
+
+        # Unregistered single-token hit also works when registered_only=False.
+        res_unreg = emoji_store.list_emojis(query="咆哮", registered_only=False)
+        assert res_unreg["total"] == 1
+        assert res_unreg["items"][0]["emoji_id"] == e_cat_unreg["emoji_id"]
+
+        # 3. Unambiguous 8-char hex prefix lookup matches collage label `#idx <8-char>`.
+        assert emoji_store.get(e_relax["emoji_id"][:8])["emoji_id"] == e_relax["emoji_id"]
+        assert emoji_store.get(e_relax["emoji_id"][:4]) is None
+
+        registry = build_default_tool_registry(
+            config=cfg,
+            db=db,
+            memory_engine=mem,
+            emoji_store=emoji_store,
+            tool_result_store=tr_store,
+        )
+
+        # 4. show_emoji_list finds multi-keyword matches & falls back to unfiltered catalog when 0 hits.
+        r_multi = await registry.execute(
+            LLMToolCall(id="em_1", name="show_emoji_list", arguments='{"query":"轻松 猫猫 抱头 打滚","page":1}'),
+            _make_ctx(),
+        )
+        assert r_multi.is_error is False
+        multi_out = json.loads(r_multi.output)
+        assert multi_out["total"] == 2
+        assert multi_out["has_collage_image"] is True
+        assert len(r_multi.image_attachments) == 1
+
+        r_miss = await registry.execute(
+            LLMToolCall(id="em_2", name="show_emoji_list", arguments='{"query":"完全不存在的词"}'),
+            _make_ctx(),
+        )
+        assert r_miss.is_error is False
+        miss_out = json.loads(r_miss.output)
+        assert miss_out["fallback_unfiltered"] is True
+        assert miss_out["has_collage_image"] is True
+        assert len(miss_out["items"]) >= 2
+        assert "emoji_id" in miss_out["note"]
+
+        # 5. send_emoji accepts 8-char collage prefix and gives helpful hint on descriptive text.
+        r_short = await registry.execute(
+            LLMToolCall(id="em_3", name="send_emoji", arguments=json.dumps({"emoji_id": e_relax["emoji_id"][:8]})),
+            _make_ctx(outbound_enabled=True),
+        )
+        assert r_short.is_error is False and r_short.is_terminal is True
+        assert r_short.payload["emoji_id"] == e_relax["emoji_id"]
+
+        r_bad = await registry.execute(
+            LLMToolCall(id="em_4", name="send_emoji", arguments='{"emoji_id":"轻松 猫猫 抱头 打滚"}'),
+            _make_ctx(outbound_enabled=True),
+        )
+        assert r_bad.is_error is True
+        bad_out = json.loads(r_bad.output)
+        assert bad_out["error"] == "emoji_not_found"
+        assert "show_emoji_list" in bad_out["message"]
+
+
+@pytest.mark.asyncio
+async def test_generate_image_acl_in_batch_reason_and_cancel_cleanup(tmp_path: Path) -> None:
+    cfg = _make_config(tmp_path, outbound_enabled=True)
+    with HarnessDB(tmp_path / "draw_fix.db") as db:
+        emoji_store = EmojiStore(db, tmp_path / "emojis")
+        tr_store = ToolResultStore(db)
+        mem = MemoryEngine(db)
+
+        async def cancel_gen(prompt: str) -> bytes:
+            del prompt
+            raise asyncio.CancelledError()
+
+        registry = build_default_tool_registry(
+            config=cfg,
+            db=db,
+            memory_engine=mem,
+            emoji_store=emoji_store,
+            tool_result_store=tr_store,
+            image_generator=cancel_gen,
+            media_cache_dir=tmp_path / "media",
+        )
+
+        # Non-owner human in group WITH @bot and authentic in-batch reference_msg_id
+        # must immediately report drawing_acl_denied_owner_or_at_bot_required (not missing ref).
+        ctx_human = _make_ctx(
+            inbound=[_inbound(msg_id="m_h_draw", sender_id=HUMAN_A, sender_role="human", text="@FishBot 画一个鹈鹕", mentions_bot=True)],
+            outbound_enabled=True,
+        )
+        r_human = await registry.execute(
+            LLMToolCall(id="d1", name="generate_image", arguments='{"prompt":"pelican on bike","reference_msg_id":"m_h_draw"}'),
+            ctx_human,
+        )
+        assert r_human.is_error is True
+        human_body = json.loads(r_human.output)
+        assert human_body["error"] == "drawing_acl_denied"
+        assert human_body["reason"] == "drawing_acl_denied_owner_or_at_bot_required"
+
+        # Forged/absent reference_msg_id still reports reference_msg_not_authorized_in_current_batch.
+        r_stale = await registry.execute(
+            LLMToolCall(id="d2", name="generate_image", arguments='{"prompt":"pelican on bike","reference_msg_id":"stale_999"}'),
+            ctx_human,
+        )
+        assert r_stale.is_error is True
+        assert json.loads(r_stale.output)["reason"] == "reference_msg_not_authorized_in_current_batch"
+
+        # Cancellation mid-generation propagates CancelledError and marks ledger failed (never stuck pending).
+        ctx_owner = _make_ctx(
+            inbound=[_inbound(msg_id="m_o_draw", sender_id=OWNER_QQ, sender_role="owner", text="@FishBot 画一只猫", mentions_bot=True)],
+            outbound_enabled=True,
+        )
+        with pytest.raises(asyncio.CancelledError):
+            await registry.execute(
+                LLMToolCall(id="d3", name="generate_image", arguments='{"prompt":"cute blue cat","reference_msg_id":"m_o_draw"}'),
+                ctx_owner,
+            )
+        rows = db.connect().execute("SELECT status, error FROM image_request_ledger").fetchall()
+        assert len(rows) == 1
+        assert rows[0]["status"] == "failed"
+        assert rows[0]["error"] == "cancelled"

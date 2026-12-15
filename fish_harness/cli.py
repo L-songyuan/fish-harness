@@ -6,21 +6,131 @@ import argparse
 import asyncio
 import json
 import logging
+import logging.handlers
+import os
 import signal
 import sys
 from pathlib import Path
-from typing import Sequence
+from typing import Any, Sequence
 
 from fish_harness.config import HarnessConfig
 
 
-def _configure_logging(verbose: bool = False) -> None:
-    level = logging.DEBUG if verbose else logging.INFO
+def _configure_environment() -> None:
+    """Ensure UTF-8 output on Windows and keep loopback addresses off inherited proxies."""
+    os.environ.setdefault("PYTHONUTF8", "1")
+    existing_no_proxy = os.environ.get("NO_PROXY", "")
+    parts = [p.strip() for p in existing_no_proxy.split(",") if p.strip()]
+    for host in ("127.0.0.1", "localhost"):
+        if host not in parts:
+            parts.append(host)
+    os.environ["NO_PROXY"] = ",".join(parts)
+
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            try:
+                reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
+
+class _HandlerStreamProxy:
+    """Route headless stdout/stderr writes through a single RotatingFileHandler stream."""
+
+    encoding = "utf-8"
+    errors = "replace"
+
+    def __init__(self, handler: logging.handlers.RotatingFileHandler) -> None:
+        self._handler = handler
+
+    def write(self, data: str) -> int:
+        if not data:
+            return 0
+        self._handler.acquire()
+        try:
+            stream = self._handler.stream
+            if stream is None or getattr(stream, "closed", False):
+                return 0
+            written = stream.write(data)
+            stream.flush()
+            return written
+        except ValueError:
+            return 0
+        finally:
+            self._handler.release()
+
+    def flush(self) -> None:
+        self._handler.acquire()
+        try:
+            stream = self._handler.stream
+            if stream is not None and not getattr(stream, "closed", False):
+                stream.flush()
+        except ValueError:
+            pass
+        finally:
+            self._handler.release()
+
+    def isatty(self) -> bool:
+        return False
+
+
+def _configure_logging(
+    level_name: str = "INFO",
+    *,
+    verbose: bool = False,
+    log_file: str = "",
+    default_headless_log: Path | None = None,
+) -> None:
+    level = logging.DEBUG if verbose else getattr(logging, str(level_name or "INFO").upper(), logging.INFO)
+    headless = sys.stdout is None or sys.stderr is None
+    handlers: list[logging.Handler] = []
+    target_log: Path | None = None
+    if str(log_file or "").strip():
+        target_log = Path(str(log_file).strip())
+    elif headless:
+        target_log = default_headless_log or (Path.cwd() / "data" / "harness.log")
+
+    if target_log is not None:
+        target_log.parent.mkdir(parents=True, exist_ok=True)
+        rotating_handler = logging.handlers.RotatingFileHandler(
+            target_log,
+            maxBytes=10 * 1024 * 1024,
+            backupCount=5,
+            encoding="utf-8",
+        )
+        handlers.append(rotating_handler)
+        if headless:
+            proxy = _HandlerStreamProxy(rotating_handler)
+            if sys.stdout is None:
+                sys.stdout = proxy  # type: ignore[assignment]
+            if sys.stderr is None:
+                sys.stderr = proxy  # type: ignore[assignment]
+
+    if not headless and sys.stderr is not None:
+        handlers.append(logging.StreamHandler(sys.stderr))
+
     logging.basicConfig(
         level=level,
         format="%(asctime)s | %(levelname)-7s | %(name)s | %(message)s",
         datefmt="%H:%M:%S",
+        handlers=handlers or None,
+        force=True,
     )
+    # Keep verbose HTTP/MCP client debug/info traces from cluttering logs or risking header leakage.
+    for noisy in ("httpx", "httpcore", "mcp", "mcp.client", "mcp.client.streamable_http"):
+        logging.getLogger(noisy).setLevel(logging.WARNING)
+
+    def _excepthook(exc_type: type[BaseException], exc_value: BaseException, exc_tb: Any) -> None:
+        if issubclass(exc_type, KeyboardInterrupt):
+            sys.__excepthook__(exc_type, exc_value, exc_tb)
+            return
+        logging.getLogger("fish_harness.cli").critical(
+            "Uncaught top-level exception",
+            exc_info=(exc_type, exc_value, exc_tb),
+        )
+
+    sys.excepthook = _excepthook
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -29,6 +139,17 @@ def build_parser() -> argparse.ArgumentParser:
         description="FishHarness — single-brain QQ / OneBot v11 AI agent harness",
     )
     parser.add_argument("-v", "--verbose", action="store_true", help="Enable debug logging")
+    parser.add_argument(
+        "--log-level",
+        default="INFO",
+        choices=("DEBUG", "INFO", "WARNING", "ERROR"),
+        help="Logging verbosity (default: INFO)",
+    )
+    parser.add_argument(
+        "--log-file",
+        default="",
+        help="Optional UTF-8 rotating log file path (auto-used when running headless via pythonw)",
+    )
     sub = parser.add_subparsers(dest="command", required=True)
 
     # 1. run
@@ -41,6 +162,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--no-sleep-time", action="store_true", help="Disable background Sleep-Time consolidation")
     p_run.add_argument("--host", type=str, default=None, help="Override GUI bind host (default: 127.0.0.1)")
     p_run.add_argument("--port", type=int, default=None, help="Override GUI bind port (default: 18002)")
+    p_run.add_argument(
+        "--log-level",
+        default=argparse.SUPPRESS,
+        choices=("DEBUG", "INFO", "WARNING", "ERROR"),
+        help="Logging verbosity override for run subcommand",
+    )
+    p_run.add_argument(
+        "--log-file",
+        default=argparse.SUPPRESS,
+        help="Optional UTF-8 rotating log file path override for run subcommand",
+    )
 
     # 2. init
     p_init = sub.add_parser("init", help="Generate a starter config.toml template")
@@ -174,24 +306,41 @@ async def _serve_app(args: argparse.Namespace) -> int:
     stop_event = asyncio.Event()
     loop = asyncio.get_running_loop()
 
+    def _asyncio_exception_handler(
+        _loop: asyncio.AbstractEventLoop,
+        context: dict[str, Any],
+    ) -> None:
+        exc = context.get("exception")
+        msg = context.get("message") or "Unhandled asyncio exception"
+        logging.getLogger("fish_harness.cli").error(
+            "Asyncio loop error: %s",
+            msg,
+            exc_info=exc if isinstance(exc, BaseException) else None,
+        )
+
+    loop.set_exception_handler(_asyncio_exception_handler)
+
     def _request_stop(*_sig: object) -> None:
-        stop_event.set()
+        if not stop_event.is_set():
+            logging.getLogger("fish_harness.cli").info("Shutdown signal received; stopping FishHarness cleanly...")
+            stop_event.set()
 
     for sig in (signal.SIGINT, signal.SIGTERM):
         try:
             loop.add_signal_handler(sig, _request_stop)
         except (NotImplementedError, RuntimeError):
             try:
-                signal.signal(sig, lambda _s, _f: loop.call_soon_threadsafe(stop_event.set))
+                signal.signal(sig, lambda _s, _f: loop.call_soon_threadsafe(_request_stop))
             except Exception:
                 pass
 
     logging.getLogger("fish_harness.cli").info(
-        "FishHarness Web GUI listening on http://%s:%d (mode=%s, onebot=%s)",
+        "FishHarness Web GUI listening on http://%s:%d (mode=%s, onebot=%s, concurrency=%d)",
         cfg.gui_host,
         cfg.gui_port,
         "live" if cfg.outbound_enabled else "shadow",
         not args.no_onebot,
+        cfg.effective_max_concurrency,
     )
     try:
         await app.serve_forever(stop_event=stop_event)
@@ -201,9 +350,14 @@ async def _serve_app(args: argparse.Namespace) -> int:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    _configure_environment()
     parser = build_parser()
     args = parser.parse_args(argv)
-    _configure_logging(verbose=bool(getattr(args, "verbose", False)))
+    _configure_logging(
+        level_name=str(getattr(args, "log_level", "INFO")),
+        verbose=bool(getattr(args, "verbose", False)),
+        log_file=str(getattr(args, "log_file", "")),
+    )
 
     if args.command == "init":
         return _cmd_init(args)

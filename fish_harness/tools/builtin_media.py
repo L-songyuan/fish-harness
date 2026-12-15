@@ -199,6 +199,7 @@ def verify_drawing_batch_proof(
         return False, "peer_bot_reference_forbidden", None
 
     owner_qq = str(ctx.owner_qq or "").strip()
+    ref_in_batch = bool(reference_msg_id and any(ev.msg_id == reference_msg_id for ev in ctx.inbound_batch))
     candidates: list[InboundEvent] = []
     for ev in ctx.inbound_batch:
         if ev.sender_role == "peer_bot" or ctx.is_peer_bot_user(ev.sender_id):
@@ -215,7 +216,7 @@ def verify_drawing_batch_proof(
         candidates.append(ev)
 
     if not candidates:
-        if reference_msg_id:
+        if reference_msg_id and not ref_in_batch:
             return False, "reference_msg_not_authorized_in_current_batch", None
         return False, "drawing_acl_denied_owner_or_at_bot_required", None
 
@@ -301,6 +302,27 @@ def register_media_tools(
                 page=page,
                 page_size=page_size,
             )
+        # If filtered query still returned 0 total hits, fall back to browsing top emojis cleanly.
+        fallback_unfiltered = False
+        if not collage["items"] and query and int(collage.get("total") or 0) == 0:
+            fb_collage = await asyncio.to_thread(
+                emoji_store.render_emoji_catalog_collage,
+                query="",
+                registered_only=registered_only,
+                page=1,
+                page_size=page_size,
+            )
+            if not fb_collage["items"] and registered_only:
+                fb_collage = await asyncio.to_thread(
+                    emoji_store.render_emoji_catalog_collage,
+                    query="",
+                    registered_only=False,
+                    page=1,
+                    page_size=page_size,
+                )
+            if fb_collage["items"]:
+                collage = fb_collage
+                fallback_unfiltered = True
 
         compact_items = [
             {
@@ -318,30 +340,36 @@ def register_media_tools(
         if collage.get("image_b64"):
             attachments.append(
                 MediaAttachment(
-                    media_id=f"emoji_collage_p{page}",
+                    media_id=f"emoji_collage_p{collage['page']}",
                     kind="image",
                     mime_type="image/png",
                     data_b64=collage["image_b64"],
                     width=collage["width"],
                     height=collage["height"],
-                    caption=f"表情包网格图第{page}页（共{len(compact_items)}张）",
+                    caption=f"表情包网格图第{collage['page']}页（共{len(compact_items)}张）",
                 )
             )
+        result_payload: dict[str, Any] = {
+            "ok": True,
+            "query": query,
+            "page": collage["page"],
+            "total": collage["total"],
+            "total_pages": collage["total_pages"],
+            "has_collage_image": bool(attachments),
+            "items": compact_items,
+        }
+        if fallback_unfiltered:
+            result_payload["fallback_unfiltered"] = True
+            result_payload["note"] = (
+                f"未找到与 '{query}' 匹配的表情包，已自动返回热门可用表情列表。"
+                "请从 items 中挑选合适的 emoji_id 调用 send_emoji（切勿把描述文字当作 emoji_id），或改用单个关键词重试。"
+            )
+        elif not compact_items:
+            result_payload["note"] = "当前表情包库暂无可用条目，可改用其他关键词/留空 query 重试，或直接用 emit_reply 回复。"
         return ToolExecutionResult(
             tool_call_id="",
             name="show_emoji_list",
-            output=json.dumps(
-                {
-                    "ok": True,
-                    "query": query,
-                    "page": collage["page"],
-                    "total": collage["total"],
-                    "total_pages": collage["total_pages"],
-                    "has_collage_image": bool(attachments),
-                    "items": compact_items,
-                },
-                ensure_ascii=False,
-            ),
+            output=json.dumps(result_payload, ensure_ascii=False),
             is_error=False,
             image_attachments=attachments,
         )
@@ -349,12 +377,16 @@ def register_media_tools(
     registry.register(
         LLMToolSpec(
             name="show_emoji_list",
-            description="查看表情包库目录并返回带编号的拼图网格，供你直接挑选合适的 emoji_id 后调用 send_emoji。",
+            description="查看表情包库目录并返回带编号的拼图网格，供你从 items 中挑选精确的 emoji_id 后调用 send_emoji。",
             parameters={
                 "type": "object",
                 "properties": {
-                    "query": {"type": "string", "description": "可选：按情绪或标签关键词筛选（如 '开心'、'无语'、'猫猫'）"},
+                    "query": {
+                        "type": "string",
+                        "description": "可选：按情绪或标签关键词筛选（建议单个词或空格分隔，如 '开心'、'无语'、'猫猫'；留空浏览热门全部）",
+                    },
                     "page": {"type": "integer", "minimum": 1, "description": "页码（默认1）"},
+                    "page_size": {"type": "integer", "minimum": 1, "maximum": 25, "description": "每页返回数量（1~25，默认25）"},
                     "registered_only": {"type": "boolean", "description": "是否仅显示已审核注册的表情（默认true）"},
                 },
             },
@@ -612,6 +644,9 @@ def register_media_tools(
                     png_bytes = await _run_generation()
             else:
                 png_bytes = await _run_generation()
+        except asyncio.CancelledError:
+            db.finish_image_request(request_key, "failed", error="cancelled")
+            raise
         except ImageGenerationError as exc:
             if str(exc) == "rate_limited" and scheduler is not None and hasattr(scheduler, "record_429"):
                 scheduler.record_429(provider_key=scheduler_provider_key)
@@ -646,6 +681,9 @@ def register_media_tools(
         if send_image_fn is not None:
             try:
                 receipt = await send_image_fn(ctx, out_path, proof_ev.msg_id)
+            except asyncio.CancelledError:
+                db.finish_image_request(request_key, "failed", result_path=str(out_path), error="cancelled")
+                raise
             except Exception as exc:
                 db.finish_image_request(request_key, "failed", result_path=str(out_path), error=f"send_failed:{exc}")
                 return ToolExecutionResult(
@@ -741,7 +779,8 @@ def register_media_tools(
             name="generate_image",
             description=(
                 "使用配置的 OpenAI 兼容生图模型（/images/generations）生成高质量图片（直接编写画面描述 prompt）。"
-                "受宿主当前轮画图请求权限、并发调度器与防重复账本保护；"
+                "受宿主当前轮画图请求权限、并发调度器与防重复账本保护"
+                "（默认群聊仅主人真实@我可触发，私聊仅主人本人；若返回 drawing_acl_denied 请勿重复重试，直接自然说明权限限制即可）；"
                 "当返回 delivered=true 时图片已直接发送给对方，请勿在 emit_reply 中再次附带 image_path（只需简短文字回应或 stay_silent）；"
                 "仅当 delivered=false 时才可在 emit_reply 中附带 image_path。"
             ),

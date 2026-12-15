@@ -1371,3 +1371,212 @@ async def test_d3_group_chat_paused_allows_owner_at_bot_and_drops_others(tmp_pat
         True,
     )
     assert reply_receipt.status == "sent"
+
+
+# ---------------------------------------------------------------------------
+# 10. Media Vision Bounds, Malformed GIF Duration Guard & Per-Session Ordering
+# ---------------------------------------------------------------------------
+
+
+def test_vision_downscaling_and_compression_preserves_small_static_images() -> None:
+    from fish_harness.onebot.media import MAX_VISION_BYTES, MAX_VISION_SIDE
+
+    small_png = _make_png_bytes((20, 140, 210), (64, 64))
+    small_norm = normalize_image_for_storage(small_png)
+    assert small_norm.vision_bytes == small_png
+    assert small_norm.vision_width == 64
+    assert small_norm.vision_height == 64
+
+    # High-entropy 1800x1200 image exceeds both MAX_VISION_SIDE and MAX_VISION_BYTES as PNG.
+    noise = Image.effect_noise((1800, 1200), 64.0).convert("RGB")
+    buf = BytesIO()
+    noise.save(buf, format="PNG")
+    large_png = buf.getvalue()
+    assert len(large_png) > MAX_VISION_BYTES
+
+    large_norm = normalize_image_for_storage(large_png)
+    assert large_norm.width == 1800
+    assert large_norm.height == 1200
+    assert max(large_norm.vision_width, large_norm.vision_height) <= MAX_VISION_SIDE
+    assert len(large_norm.vision_bytes) <= MAX_VISION_BYTES
+    with Image.open(BytesIO(large_norm.vision_bytes)) as check_img:
+        assert check_img.size == (large_norm.vision_width, large_norm.vision_height)
+
+
+def test_animation_storyboard_guards_invalid_and_none_duration(monkeypatch: pytest.MonkeyPatch) -> None:
+    import fish_harness.onebot.media as media_mod
+
+    gif_bytes = _make_animated_gif_bytes(frame_count=4, size=(48, 48))
+    real_open = media_mod.Image.open
+
+    class _PoisonedDurationImage:
+        def __init__(self, inner: Image.Image) -> None:
+            self._inner = inner
+            self._idx = 0
+
+        def seek(self, idx: int) -> None:
+            self._idx = idx
+            self._inner.seek(idx)
+            # Simulate GIF/WebP decoders emitting missing or malformed durations.
+            self._inner.info["duration"] = None if idx == 0 else "bad-ms"
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self._inner, name)
+
+        def __enter__(self) -> "_PoisonedDurationImage":
+            self._inner.__enter__()
+            return self
+
+        def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> Any:
+            return self._inner.__exit__(exc_type, exc, tb)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(media_mod.Image, "open", lambda fp: _PoisonedDurationImage(real_open(fp)))
+        sb = build_animation_storyboard(gif_bytes)
+    assert sb is not None
+    assert sb.source_frame_count == 4
+    assert has_animation_provenance(sb.png_bytes) is True
+    with Image.open(BytesIO(sb.png_bytes)) as sb_img:
+        assert sb_img.size[0] > 0 and sb_img.size[1] > 0
+
+
+@pytest.mark.asyncio
+async def test_animated_inbound_storyboard_persisted_in_local_path_for_followup_turns(tmp_path: Path) -> None:
+    from fish_harness.engine.surface import SurfaceBuilder
+    from fish_harness.types import SessionEvent
+
+    cfg = _make_test_config(tmp_path)
+    gif_bytes = _make_animated_gif_bytes(frame_count=4, size=(40, 40))
+    stub = _StubTransport()
+    stub.handlers["get_image"] = lambda _p: {
+        "status": "ok",
+        "retcode": 0,
+        "data": {"base64": base64.b64encode(gif_bytes).decode("ascii")},
+    }
+    actions = OneBotActions(stub, outbound_enabled=False)
+    codec = OneBotInboundCodec(cfg, actions)
+
+    ev = await codec.decode_message_event(
+        {
+            "post_type": "message",
+            "message_type": "group",
+            "group_id": int(GROUP_ID),
+            "user_id": int(HUMAN_A),
+            "message_id": 9901,
+            "sender": {"user_id": int(HUMAN_A), "nickname": "群友"},
+            "message": [{"type": "image", "data": {"file": "anim9901.gif"}}],
+        }
+    )
+    assert ev is not None
+    assert len(ev.attachments) == 1
+    att = ev.attachments[0]
+    assert att.animated is True
+    assert att.local_path is not None
+    assert Path(att.local_path).exists()
+    assert has_animation_provenance(Path(att.local_path).read_bytes()) is True
+    assert att.extra.get("storage_path") is not None
+    assert att.extra["storage_path"] != att.local_path
+    assert Path(att.extra["storage_path"]).exists()
+
+    # After Turn 1 strips data_b64, Turn 2 SurfaceBuilder must rehydrate storyboard (not Frame 0).
+    stripped = att.model_copy(update={"data_b64": None})
+    ev_turn2 = ev.model_copy(update={"attachments": [stripped]})
+    se = SessionEvent(
+        session_key=ev.session_key,
+        kind="inbound_batch",
+        timestamp=ev.timestamp,
+        payload={"events": [ev_turn2.model_dump()]},
+    )
+    msgs = SurfaceBuilder(cfg).build([se])
+    image_urls = [
+        part["image_url"]["url"]
+        for m in msgs
+        if isinstance(m.content, list)
+        for part in m.content
+        if part.get("type") == "image_url"
+    ]
+    assert len(image_urls) == 1
+    b64_part = image_urls[0].split(",", 1)[1]
+    rehydrated = base64.b64decode(b64_part)
+    assert has_animation_provenance(rehydrated) is True
+    assert rehydrated == Path(att.local_path).read_bytes()
+
+
+@pytest.mark.asyncio
+async def test_onebot_gateway_per_session_decode_preserves_arrival_order(tmp_path: Path) -> None:
+    group_b = "300002"
+    cfg = _make_test_config(tmp_path).with_overrides(allowed_group_ids=[GROUP_ID, group_b])
+
+    emitted: List[tuple[str, str]] = []
+    img_started = asyncio.Event()
+    release_img = asyncio.Event()
+
+    async def on_inbound(ev: Any) -> None:
+        emitted.append((ev.session_key.canonical, ev.msg_id))
+
+    gw = OneBotGateway(cfg, on_inbound_event=on_inbound)
+    stub = _StubTransport()
+    png_b64 = base64.b64encode(_make_png_bytes((90, 90, 220), (32, 32))).decode("ascii")
+
+    async def slow_get_image(_params: Mapping[str, Any]) -> Dict[str, Any]:
+        img_started.set()
+        await asyncio.wait_for(release_img.wait(), timeout=2.0)
+        return {"status": "ok", "retcode": 0, "data": {"base64": png_b64}}
+
+    stub.handlers["get_image"] = slow_get_image
+    gw.transport = stub  # type: ignore[assignment]
+    gw.actions = OneBotActions(stub, outbound_enabled=False)
+    gw.inbound = OneBotInboundCodec(cfg, gw.actions, quote_cache=gw.quote_cache)
+
+    t_img = asyncio.create_task(
+        gw._handle_raw_payload(
+            {
+                "post_type": "message",
+                "message_type": "group",
+                "group_id": int(GROUP_ID),
+                "user_id": int(HUMAN_A),
+                "message_id": 1001,
+                "sender": {"user_id": int(HUMAN_A), "nickname": "群友"},
+                "message": [{"type": "image", "data": {"file": "slow1001.png"}}],
+            }
+        )
+    )
+    await asyncio.wait_for(img_started.wait(), timeout=2.0)
+
+    t_txt_same = asyncio.create_task(
+        gw._handle_raw_payload(
+            {
+                "post_type": "message",
+                "message_type": "group",
+                "group_id": int(GROUP_ID),
+                "user_id": int(HUMAN_A),
+                "message_id": 1002,
+                "sender": {"user_id": int(HUMAN_A), "nickname": "群友"},
+                "message": [{"type": "text", "data": {"text": "这张图咋样"}}],
+            }
+        )
+    )
+    t_txt_other = asyncio.create_task(
+        gw._handle_raw_payload(
+            {
+                "post_type": "message",
+                "message_type": "group",
+                "group_id": int(group_b),
+                "user_id": int(HUMAN_A),
+                "message_id": 2001,
+                "sender": {"user_id": int(HUMAN_A), "nickname": "群友"},
+                "message": [{"type": "text", "data": {"text": "另一个群消息"}}],
+            }
+        )
+    )
+
+    await asyncio.sleep(0.05)
+    # Different session proceeds immediately while same session waits behind image decode.
+    assert (f"group:{group_b}", "2001") in emitted
+    assert (f"group:{GROUP_ID}", "1002") not in emitted
+
+    release_img.set()
+    await asyncio.gather(t_img, t_txt_same, t_txt_other)
+
+    g1_msgs = [mid for sk, mid in emitted if sk == f"group:{GROUP_ID}"]
+    assert g1_msgs == ["1001", "1002"]

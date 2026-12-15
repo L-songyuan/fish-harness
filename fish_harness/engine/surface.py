@@ -74,7 +74,10 @@ def estimate_messages_tokens(messages: Sequence[LLMMessage]) -> int:
                 if part.get("type") == "text":
                     total += estimate_text_tokens(str(part.get("text") or ""))
                 elif part.get("type") == "image_url":
-                    total += 350
+                    url_obj = part.get("image_url")
+                    url_str = str(url_obj.get("url") or "") if isinstance(url_obj, dict) else ""
+                    # Multimodal vision prefill consumes ~1000-1500 tokens per image.
+                    total += min(1500, 1000 + len(url_str) // 1200)
         if msg.tool_calls:
             for tc in msg.tool_calls:
                 total += 12 + estimate_text_tokens(tc.name) + estimate_text_tokens(tc.arguments)
@@ -363,6 +366,73 @@ class SurfaceBuilder:
     def invalidate_system_prompt(self) -> None:
         self._frozen_system_prompt = None
 
+    def compute_image_cutoff_seq(
+        self,
+        events: Sequence[SessionEvent],
+        *,
+        compactions: Sequence[SurfaceCompaction] = (),
+        recent_image_turns_keep: int | None = None,
+        min_cutoff_seq: int = 0,
+    ) -> int:
+        """Compute a monotonic turn-aligned seq cutoff retaining only recent visual attachments."""
+        compaction_cutoff = max((c.end_seq for c in compactions), default=0)
+        cutoff = max(int(min_cutoff_seq or 0), compaction_cutoff)
+        keep_turns = (
+            self.config.recent_image_turns_keep
+            if recent_image_turns_keep is None
+            else int(recent_image_turns_keep)
+        )
+        if keep_turns <= 0:
+            return cutoff
+
+        ordered = sorted(events, key=lambda e: e.seq)
+        inbound_seqs = [ev.seq for ev in ordered if ev.kind == "inbound_batch"]
+        if not inbound_seqs:
+            return cutoff
+
+        newest_inbound_seq = inbound_seqs[-1]
+        if len(inbound_seqs) > keep_turns:
+            oldest_kept_seq = inbound_seqs[-keep_turns]
+            cutoff = max(cutoff, min(newest_inbound_seq - 1, oldest_kept_seq - 1))
+
+        # Also bound total historical images within the kept window so multi-image bursts
+        # cannot accumulate beyond `keep_turns` images (never pruning the newest turn itself).
+        window_starts = [s for s in inbound_seqs if s > cutoff]
+        if len(window_starts) > 1:
+            turn_image_counts: list[tuple[int, int]] = []
+            for idx, start_seq in enumerate(window_starts):
+                end_seq = window_starts[idx + 1] if idx + 1 < len(window_starts) else None
+                img_cnt = 0
+                for ev in ordered:
+                    if ev.seq < start_seq:
+                        continue
+                    if end_seq is not None and ev.seq >= end_seq:
+                        break
+                    if ev.kind == "inbound_batch":
+                        for raw_ev in ev.payload.get("events") or []:
+                            atts = (
+                                raw_ev.attachments
+                                if isinstance(raw_ev, InboundEvent)
+                                else (raw_ev.get("attachments") or [] if isinstance(raw_ev, dict) else [])
+                            )
+                            for att in atts:
+                                kind = att.kind if isinstance(att, MediaAttachment) else str((att or {}).get("kind") or "")
+                                if kind in ("image", "sticker", "gif_storyboard"):
+                                    img_cnt += 1
+                    elif ev.kind == "tool_result":
+                        img_cnt += len(ev.payload.get("image_attachments") or [])
+                turn_image_counts.append((start_seq, img_cnt))
+
+            total_kept = turn_image_counts[-1][1]
+            for idx in range(len(turn_image_counts) - 2, -1, -1):
+                _, cnt = turn_image_counts[idx]
+                if cnt > 0 and total_kept + cnt > keep_turns:
+                    cutoff = max(cutoff, turn_image_counts[idx + 1][0] - 1)
+                    break
+                total_kept += cnt
+
+        return cutoff
+
     def build(
         self,
         events: Sequence[SessionEvent],
@@ -381,9 +451,15 @@ class SurfaceBuilder:
         sorted_compactions = sorted(compactions, key=lambda c: (c.start_seq, c.end_seq))
         emitted_compactions: set[str] = set()
 
-        effective_image_cutoff = image_cutoff_seq
-        if effective_image_cutoff is None:
-            effective_image_cutoff = max((c.end_seq for c in sorted_compactions), default=0)
+        # Image binaries are ONLY pruned at or before the compaction/recent-turn boundary,
+        # NEVER mutating active mid-prefix turns!
+        if image_cutoff_seq is None:
+            effective_image_cutoff = self.compute_image_cutoff_seq(
+                events,
+                compactions=sorted_compactions,
+            )
+        else:
+            effective_image_cutoff = image_cutoff_seq
 
         pending_tool_img_parts: list[dict[str, Any]] = []
 

@@ -712,7 +712,15 @@ class OneBotInboundCodec:
         else:
             kind = "image"
 
-        local_path = await self._maybe_cache_media(norm.storage_bytes, norm.sha256, norm.mime_type)
+        storage_local_path = await self._maybe_cache_media(norm.storage_bytes, norm.sha256, norm.mime_type)
+        if norm.vision_bytes == norm.storage_bytes and norm.vision_mime_type == norm.mime_type:
+            vision_local_path = storage_local_path
+        else:
+            vision_local_path = await self._maybe_cache_media(
+                norm.vision_bytes,
+                f"{norm.sha256}_vision",
+                norm.vision_mime_type,
+            )
         vision_b64 = base64.b64encode(norm.vision_bytes).decode("ascii")
 
         caption = summary if (summary and summary != "[图片]") else None
@@ -722,6 +730,8 @@ class OneBotInboundCodec:
             "is_sticker": is_sticker,
             "storage_mime_type": norm.mime_type,
         }
+        if storage_local_path and storage_local_path != vision_local_path:
+            extra["storage_path"] = storage_local_path
         if norm.storyboard is not None:
             extra["storyboard_frames"] = list(norm.storyboard.frame_indices)
             extra["storyboard_timestamps_ms"] = list(norm.storyboard.timestamps_ms)
@@ -732,13 +742,13 @@ class OneBotInboundCodec:
                 media_id=f"{msg_id}_img_{seg_index}_{norm.sha256[:8]}",
                 kind=kind,
                 mime_type=norm.vision_mime_type,
-                local_path=local_path,
+                local_path=vision_local_path,
                 data_b64=vision_b64,
                 animated=norm.animated,
                 frame_count=norm.frame_count,
                 caption=caption,
-                width=norm.width,
-                height=norm.height,
+                width=norm.vision_width or norm.width,
+                height=norm.vision_height or norm.height,
                 sha256=norm.sha256,
                 url=url,
                 extra=extra,
@@ -778,30 +788,42 @@ class OneBotInboundCodec:
             return None, fallback_label
 
         kind: MediaKind = "gif_storyboard" if (norm.animated and norm.storyboard is not None) else "sticker"
-        local_path = await self._maybe_cache_media(norm.storage_bytes, norm.sha256, norm.mime_type)
+        storage_local_path = await self._maybe_cache_media(norm.storage_bytes, norm.sha256, norm.mime_type)
+        if norm.vision_bytes == norm.storage_bytes and norm.vision_mime_type == norm.mime_type:
+            vision_local_path = storage_local_path
+        else:
+            vision_local_path = await self._maybe_cache_media(
+                norm.vision_bytes,
+                f"{norm.sha256}_vision",
+                norm.vision_mime_type,
+            )
         vision_b64 = base64.b64encode(norm.vision_bytes).decode("ascii")
+
+        mface_extra: Dict[str, Any] = {
+            "source": "mface",
+            "emoji_id": emoji_id,
+            "emoji_package_id": package_id,
+            "source_format": norm.source_format,
+            "is_sticker": True,
+        }
+        if storage_local_path and storage_local_path != vision_local_path:
+            mface_extra["storage_path"] = storage_local_path
 
         return (
             MediaAttachment(
                 media_id=f"{msg_id}_mface_{seg_index}_{norm.sha256[:8]}",
                 kind=kind,
                 mime_type=norm.vision_mime_type,
-                local_path=local_path,
+                local_path=vision_local_path,
                 data_b64=vision_b64,
                 animated=norm.animated,
                 frame_count=norm.frame_count,
                 caption=summary or fallback_label,
-                width=norm.width,
-                height=norm.height,
+                width=norm.vision_width or norm.width,
+                height=norm.vision_height or norm.height,
                 sha256=norm.sha256,
                 url=url or None,
-                extra={
-                    "source": "mface",
-                    "emoji_id": emoji_id,
-                    "emoji_package_id": package_id,
-                    "source_format": norm.source_format,
-                    "is_sticker": True,
-                },
+                extra=mface_extra,
             ),
             fallback_label,
         )
@@ -1058,7 +1080,9 @@ class OneBotInboundCodec:
         def _write() -> str:
             target.parent.mkdir(parents=True, exist_ok=True)
             if not target.exists():
-                target.write_bytes(data)
+                tmp = target.with_name(f".tmp_{uuid4().hex[:8]}_{target.name}")
+                tmp.write_bytes(data)
+                tmp.replace(target)
             return str(target)
 
         try:

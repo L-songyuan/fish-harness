@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
+import random
 import time
 from typing import Any, Awaitable, Callable, Mapping, Sequence
 
@@ -21,6 +23,8 @@ from fish_harness.types import (
     ReasoningEffort,
 )
 
+logger = logging.getLogger("fish_harness.llm.provider")
+
 
 class LLMProviderError(RuntimeError):
     """Non-retriable or exhausted LLM wire error (never contains raw credentials)."""
@@ -28,6 +32,10 @@ class LLMProviderError(RuntimeError):
     def __init__(self, message: str, *, status_code: int | None = None) -> None:
         super().__init__(message)
         self.status_code = status_code
+
+
+class _TransientProviderError(LLMProviderError):
+    """Pre-first-chunk transport or 502/503/504 error safe for short jittered retry."""
 
 
 class RateLimitError(LLMProviderError):
@@ -40,6 +48,18 @@ class RateLimitError(LLMProviderError):
 
 class StreamCancelledError(asyncio.CancelledError):
     """Raised when an in-flight LLM stream is preempted by Codex live steering."""
+
+
+async def _await_cancelled_child(task: asyncio.Task[Any]) -> None:
+    """Await a cancelled child task while preserving any outer task cancellation."""
+    try:
+        await task
+    except asyncio.CancelledError:
+        cur = asyncio.current_task()
+        if cur is not None and cur.cancelling():
+            raise
+    except Exception:
+        pass
 
 
 def normalize_effort(
@@ -181,6 +201,8 @@ class _SSEAccumulator:
             return
 
         r_delta = delta.get("reasoning_content")
+        if not (isinstance(r_delta, str) and r_delta):
+            r_delta = delta.get("reasoning")
         if isinstance(r_delta, str) and r_delta:
             self._mark_ttft()
             self.reasoning_parts.append(r_delta)
@@ -258,10 +280,11 @@ class DeepSeekProvider:
         scheduler: ProviderConcurrencyScheduler,
         *,
         provider_key: str | None = None,
-        first_chunk_timeout_s: float = 120.0,
-        high_effort_first_chunk_timeout_s: float = 180.0,
-        total_timeout_s: float = 300.0,
+        first_chunk_timeout_s: float | None = None,
+        high_effort_first_chunk_timeout_s: float | None = None,
+        total_timeout_s: float = 360.0,
         max_retries: int = 3,
+        max_transient_retries: int = 2,
         http_client: httpx.AsyncClient | None = None,
     ) -> None:
         self.endpoint = endpoint
@@ -273,13 +296,25 @@ class DeepSeekProvider:
         self._send_reasoning_effort: bool = (
             endpoint.send_reasoning_effort if isinstance(endpoint, ChatProviderConfig) else True
         )
-        self.first_chunk_timeout_s = max(45.0, float(first_chunk_timeout_s))
+        ep_timeout = float(getattr(endpoint, "timeout_s", 0.0) or 0.0)
+        base_idle = (
+            (ep_timeout if ep_timeout > 0 else 240.0)
+            if first_chunk_timeout_s is None
+            else float(first_chunk_timeout_s)
+        )
+        self.first_chunk_timeout_s = max(45.0, base_idle)
+        high_idle = (
+            max(self.first_chunk_timeout_s, 300.0)
+            if high_effort_first_chunk_timeout_s is None
+            else float(high_effort_first_chunk_timeout_s)
+        )
         self.high_effort_first_chunk_timeout_s = max(
             self.first_chunk_timeout_s,
-            float(high_effort_first_chunk_timeout_s),
+            high_idle,
         )
         self.total_timeout_s = max(self.high_effort_first_chunk_timeout_s, float(total_timeout_s))
         self.max_retries = max_retries
+        self.max_transient_retries = max(0, int(max_transient_retries))
         self._owns_client = http_client is None
         self._client = http_client or httpx.AsyncClient(
             trust_env=not endpoint.bypass_proxy,
@@ -292,7 +327,7 @@ class DeepSeekProvider:
         )
 
     def effective_idle_timeout_s(self, effort: ReasoningEffort = "low") -> float:
-        """Return SSE idle timeout for the given effort (180s for high/max, 120s default)."""
+        """Return SSE idle timeout for the given effort (300s default for high/max, 240s default)."""
         norm = normalize_effort(effort, effort_map=self._effort_map)
         if norm in ("high", "max"):
             return max(self.first_chunk_timeout_s, self.high_effort_first_chunk_timeout_s)
@@ -374,14 +409,105 @@ class DeepSeekProvider:
                 return exc.retry_after if exc.retry_after is not None else 0.0
             return None
 
-        return await self.scheduler.run_with_retry(
-            _once,
-            lane=lane,
-            provider_key=self.provider_key,
-            max_retries=self.max_retries,
-            is_rate_limit=_check_429,
-            cancel_event=cancel_event,
+        def _check_transient(exc: BaseException) -> float | None:
+            if isinstance(exc, _TransientProviderError):
+                return random.uniform(0.5, 1.5)
+            return None
+
+        try:
+            resp = await self.scheduler.run_with_retry(
+                _once,
+                lane=lane,
+                provider_key=self.provider_key,
+                max_retries=self.max_retries,
+                is_rate_limit=_check_429,
+                is_transient_error=_check_transient,
+                max_transient_retries=self.max_transient_retries,
+                cancel_event=cancel_event,
+            )
+        except StreamCancelledError:
+            logger.info(
+                "LLM stream cancelled: provider=%s model=%s effort=%s lane=%s",
+                self.provider_key,
+                body.get("model", ""),
+                body.get("reasoning_effort", ""),
+                lane,
+            )
+            raise
+        except LLMProviderError as exc:
+            logger.error(
+                "LLM request failed: provider=%s model=%s effort=%s lane=%s error=%s",
+                self.provider_key,
+                body.get("model", ""),
+                body.get("reasoning_effort", ""),
+                lane,
+                exc,
+            )
+            raise
+
+        logger.info(
+            "LLM stream completed: provider=%s model=%s effort=%s lane=%s ttft_ms=%.1f total_ms=%.1f prompt=%d cached=%d completion=%d reasoning=%d tools=%d finish=%s",
+            self.provider_key,
+            resp.model,
+            body.get("reasoning_effort", ""),
+            lane,
+            resp.ttft_ms,
+            resp.total_ms,
+            resp.usage.prompt_tokens,
+            resp.usage.cached_tokens,
+            resp.usage.completion_tokens,
+            resp.usage.reasoning_tokens,
+            len(resp.tool_calls),
+            resp.finish_reason or "none",
         )
+        return resp
+
+    async def _enter_stream_interruptible(
+        self,
+        stream_cm: Any,
+        cancel_event: asyncio.Event | None,
+    ) -> httpx.Response:
+        if cancel_event is None:
+            return await stream_cm.__aenter__()
+        if cancel_event.is_set():
+            raise StreamCancelledError("Cancelled before HTTP request")
+
+        enter_task = asyncio.create_task(stream_cm.__aenter__())
+        cancel_task = asyncio.create_task(cancel_event.wait())
+        entered_resp: httpx.Response | None = None
+        try:
+            done, _ = await asyncio.wait(
+                {enter_task, cancel_task},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if cancel_task in done and cancel_event.is_set():
+                if enter_task.done() and not enter_task.cancelled() and enter_task.exception() is None:
+                    entered_resp = enter_task.result()
+                    await stream_cm.__aexit__(None, None, None)
+                    entered_resp = None
+                elif not enter_task.done():
+                    enter_task.cancel()
+                    await _await_cancelled_child(enter_task)
+                raise StreamCancelledError("Stream preempted while awaiting HTTP headers")
+
+            cancel_task.cancel()
+            await _await_cancelled_child(cancel_task)
+            entered_resp = enter_task.result()
+            return entered_resp
+        except BaseException:
+            if not enter_task.done():
+                enter_task.cancel()
+                await _await_cancelled_child(enter_task)
+            elif entered_resp is None and not enter_task.cancelled() and enter_task.exception() is None:
+                try:
+                    _ = enter_task.result()
+                    await stream_cm.__aexit__(None, None, None)
+                except BaseException:
+                    pass
+            if not cancel_task.done():
+                cancel_task.cancel()
+                await _await_cancelled_child(cancel_task)
+            raise
 
     async def _stream_once(
         self,
@@ -407,15 +533,23 @@ class DeepSeekProvider:
         acc = _SSEAccumulator(model=str(body.get("model", "")), start_monotonic=start)
         eff_total_timeout_s = max(self.total_timeout_s, idle_timeout_s + 60.0)
         req_timeout = httpx.Timeout(connect=15.0, read=idle_timeout_s, write=30.0, pool=15.0)
+        received_any_chunk = False
 
         try:
             async with asyncio.timeout(eff_total_timeout_s):
-                async with self._client.stream("POST", url, headers=headers, json=body, timeout=req_timeout) as resp:
+                stream_cm = self._client.stream("POST", url, headers=headers, json=body, timeout=req_timeout)
+                resp = await self._enter_stream_interruptible(stream_cm, cancel_event)
+                try:
                     if resp.status_code == 429:
                         retry_after = _parse_retry_after(resp.headers.get("Retry-After"))
                         raise RateLimitError("Provider returned HTTP 429", retry_after=retry_after)
                     if resp.status_code >= 400:
                         raw_err = (await resp.aread()).decode("utf-8", errors="replace")[:500]
+                        if resp.status_code in (502, 503, 504):
+                            raise _TransientProviderError(
+                                f"Provider HTTP {resp.status_code}: {raw_err}",
+                                status_code=resp.status_code,
+                            )
                         raise LLMProviderError(
                             f"Provider HTTP {resp.status_code}: {raw_err}",
                             status_code=resp.status_code,
@@ -441,10 +575,7 @@ class DeepSeekProvider:
                                     )
                                     for p in pending:
                                         p.cancel()
-                                        try:
-                                            await p
-                                        except BaseException:
-                                            pass
+                                        await _await_cancelled_child(p)
                                     if not done:
                                         raise asyncio.TimeoutError("SSE chunk idle timeout")
                                     if cancel_task in done and cancel_event.is_set():
@@ -454,10 +585,7 @@ class DeepSeekProvider:
                                     for t in (line_task, cancel_task):
                                         if not t.done():
                                             t.cancel()
-                                            try:
-                                                await t
-                                            except BaseException:
-                                                pass
+                                            await _await_cancelled_child(t)
                         except StopAsyncIteration:
                             break
                         except asyncio.TimeoutError as exc:
@@ -480,6 +608,7 @@ class DeepSeekProvider:
                         except json.JSONDecodeError:
                             continue
                         if isinstance(chunk, dict):
+                            received_any_chunk = True
                             if chunk.get("error"):
                                 err_obj = chunk["error"]
                                 msg = err_obj.get("message", str(err_obj)) if isinstance(err_obj, dict) else str(err_obj)
@@ -496,11 +625,22 @@ class DeepSeekProvider:
                                     res = on_delta("content", acc.content_parts[-1])
                                     if asyncio.iscoroutine(res):
                                         await res
+                except BaseException as exc:
+                    await stream_cm.__aexit__(type(exc), exc, exc.__traceback__)
+                    raise
+                else:
+                    await stream_cm.__aexit__(None, None, None)
         except asyncio.TimeoutError as exc:
             raise LLMProviderError(f"LLM total stream timeout after {eff_total_timeout_s:.1f}s") from exc
         except httpx.TimeoutException as exc:
+            if not received_any_chunk and isinstance(exc, (httpx.ConnectTimeout, httpx.PoolTimeout)):
+                raise _TransientProviderError(f"HTTP connect/pool timeout: {type(exc).__name__}: {exc}") from exc
             raise LLMProviderError(f"HTTP stream timeout after {idle_timeout_s:.1f}s") from exc
         except httpx.HTTPError as exc:
+            if not received_any_chunk and isinstance(
+                exc, (httpx.ConnectError, httpx.RemoteProtocolError, httpx.ReadError, httpx.WriteError)
+            ):
+                raise _TransientProviderError(f"HTTP transport error: {type(exc).__name__}: {exc}") from exc
             raise LLMProviderError(f"HTTP transport error: {type(exc).__name__}: {exc}") from exc
 
         return acc.finalize()
