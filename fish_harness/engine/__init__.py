@@ -1,0 +1,49 @@
+"""Unified Codex/DeepSeek-Harness agent engine: Surface, AgentLoop, SQ/EQ Actor, SleepTime."""
+
+from __future__ import annotations
+
+from fish_harness.engine.loop import (
+    AgentLoop,
+    InMemoryEventStore,
+    TraceBus,
+    TurnOutcome,
+)
+from fish_harness.engine.sleep_time import (
+    ConsolidationPayload,
+    SleepTimeDaemon,
+)
+from fish_harness.engine.sq_eq import (
+    OutboundDeliveryWorker,
+    SessionActor,
+    SessionManager,
+    evaluate_pre_gate,
+)
+from fish_harness.engine.surface import (
+    CompactionManager,
+    SurfaceBuilder,
+    build_frozen_system_prompt,
+    estimate_messages_tokens,
+    estimate_text_tokens,
+    format_pinned_memory_block,
+    validate_and_repair_surface_messages,
+)
+
+__all__ = [
+    "AgentLoop",
+    "CompactionManager",
+    "ConsolidationPayload",
+    "InMemoryEventStore",
+    "OutboundDeliveryWorker",
+    "SessionActor",
+    "SessionManager",
+    "SleepTimeDaemon",
+    "SurfaceBuilder",
+    "TraceBus",
+    "TurnOutcome",
+    "build_frozen_system_prompt",
+    "estimate_messages_tokens",
+    "estimate_text_tokens",
+    "evaluate_pre_gate",
+    "format_pinned_memory_block",
+    "validate_and_repair_surface_messages",
+]

@@ -1,0 +1,428 @@
+"""OneBot v11 outbound bubble encoder, structural tag sanitizer, and HARD peer-bot target guard.
+
+Invariants enforced (Contracts C1, C2, C7, C8):
+- **Structural outbound tag sanitizer**: strips ``<event>``, ``<sender>``, ``<message>``,
+  ``<turn_context>``, ``<pinned_memory>``, ``<system_note>``, ``<quote>``, ``<media>``,
+  ``<tool_context>`` (including truncated unclosed leading/trailing tag fragments).
+  Fail-closed when nothing remains — NEVER emits placeholder filler text.
+- **HARD Peer-Bot outbound target guard**: rejects ANY ``quote_msg_id`` belonging to a peer bot
+  and ANY ``at_user_ids`` entry targeting a peer bot. Text-mention auto-conversion also excludes
+  peer bots.
+- **Exact-byte emoji & image encoding**: ``emoji`` sends ``sub_type=1, summary="[动画表情]"``,
+  ``image`` sends ``sub_type=0``, ``voice`` sends ``record`` with ``base64://``.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Set
+import base64
+import logging
+import re
+import time
+
+from fish_harness.types import BubbleSpec, DeliveryReceipt, SessionKey, strip_internal_tags
+from fish_harness.onebot.actions import OneBotActions, OutboundBlockedError
+from fish_harness.onebot.inbound import QuotePreviewCache
+from fish_harness.onebot.qq_face_map import find_qq_face_id_by_name
+
+
+logger = logging.getLogger("fish_harness.onebot.outbound")
+
+_VALID_NUMERIC_ID_RE = re.compile(r"^-?[1-9][0-9]{0,19}$")
+_UNCLOSED_TAG_FRAGMENT_RE = re.compile(
+    r"</?(?:event|sender|message|turn_context|pinned_memory|system_note|quote|media|tool_context)\b[^<>]*$",
+    re.IGNORECASE,
+)
+_SLASH_FACE_RE = re.compile(r"/([\u4e00-\u9fffA-Za-z0-9_+!]{1,8})")
+
+
+class PeerBotTargetError(ValueError):
+    """Raised when an outbound bubble attempts to @mention or quote/reply to a peer bot."""
+
+
+def sanitize_outbound_text(text: str) -> str:
+    """Structurally strip all leaked internal metadata tags from outbound text.
+
+    Fail-closed: returns ``""`` when no user-facing content remains.
+    Never substitutes fallback filler text.
+    """
+    if not text or not isinstance(text, str):
+        return ""
+    cleaned = strip_internal_tags(text)
+    if cleaned:
+        cleaned = _UNCLOSED_TAG_FRAGMENT_RE.sub("", cleaned).strip()
+    lines = [re.sub(r"[ \t]{2,}", " ", line).strip() for line in cleaned.splitlines()]
+    return "\n".join(line for line in lines if line).strip()
+
+
+def _is_valid_qq_message_id(msg_id: Optional[str]) -> bool:
+    s = str(msg_id or "").strip()
+    if not s or s == "0" or s.startswith(("qq-", "dryrun-", "evt-")):
+        return False
+    return bool(_VALID_NUMERIC_ID_RE.fullmatch(s))
+
+
+def _is_valid_qq_user_id(user_id: Optional[str]) -> bool:
+    s = str(user_id or "").strip()
+    return s.isascii() and s.isdecimal() and int(s) > 0
+
+
+def build_member_aliases(
+    members: Sequence[Mapping[str, Any]],
+    *,
+    exclude_user_ids: Optional[Set[str]] = None,
+) -> Dict[str, str]:
+    """Map unambiguous group card/nickname/QQ aliases -> user_id, excluding peer bots."""
+    excluded = {str(uid).strip() for uid in (exclude_user_ids or set()) if str(uid).strip()}
+    candidates: Dict[str, Set[str]] = {}
+    for member in members:
+        uid = str(member.get("user_id") or "").strip()
+        if not _is_valid_qq_user_id(uid) or uid in excluded:
+            continue
+        for alias in (uid, member.get("card"), member.get("nickname")):
+            if isinstance(alias, str) and alias.strip():
+                candidates.setdefault(alias.strip(), set()).add(uid)
+    return {name: next(iter(ids)) for name, ids in candidates.items() if len(ids) == 1}
+
+
+def convert_text_mentions(
+    segments: List[Dict[str, Any]],
+    aliases: Mapping[str, str],
+    *,
+    forbidden_user_ids: Optional[Set[str]] = None,
+) -> List[Dict[str, Any]]:
+    """Convert unambiguous ``@name`` text spans into OneBot ``at`` segments, skipping peer bots."""
+    forbidden = {str(uid).strip() for uid in (forbidden_user_ids or set()) if str(uid).strip()}
+    safe_aliases = {
+        name: uid
+        for name, uid in aliases.items()
+        if name and uid and str(uid).strip() not in forbidden
+    }
+    if not safe_aliases:
+        return segments
+
+    pattern = re.compile(
+        r"@(" + "|".join(re.escape(name) for name in sorted(safe_aliases, key=len, reverse=True)) + r")(?!\w)"
+    )
+    result: List[Dict[str, Any]] = []
+    for segment in segments:
+        if segment.get("type") != "text":
+            result.append(segment)
+            continue
+        value = str((segment.get("data") or {}).get("text") or "")
+        cursor = 0
+        for match in pattern.finditer(value):
+            if match.start() > 0 and match.start() != cursor:
+                previous = value[match.start() - 1]
+                if previous.isalnum() or previous in "_@./\\":
+                    continue
+            if match.start() > cursor:
+                result.append({"type": "text", "data": {"text": value[cursor : match.start()]}})
+            result.append({"type": "at", "data": {"qq": safe_aliases[match.group(1)]}})
+            cursor = match.end()
+        if cursor < len(value) or cursor == 0:
+            result.append({"type": "text", "data": {"text": value[cursor:]}})
+    return result
+
+
+def merge_adjacent_mentions(segments: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Deduplicate adjacent ``at`` segments for the same QQ target."""
+    result: List[Dict[str, Any]] = []
+    last_target = ""
+    for segment in segments:
+        seg_type = segment.get("type")
+        if seg_type == "at":
+            target = str((segment.get("data") or {}).get("qq") or "").strip()
+            if target and target == last_target:
+                while result and result[-1].get("type") == "text":
+                    result.pop()
+                continue
+            last_target = target
+        elif seg_type != "text" or str((segment.get("data") or {}).get("text") or "").strip(" \t"):
+            last_target = ""
+        result.append(segment)
+    return result
+
+
+def _split_text_and_slash_faces(text: str) -> List[Dict[str, Any]]:
+    """Optionally split ``/表情名`` tokens into OneBot ``face`` segments when recognized."""
+    segments: List[Dict[str, Any]] = []
+    cursor = 0
+    for match in _SLASH_FACE_RE.finditer(text):
+        face_id = find_qq_face_id_by_name(match.group(1))
+        if face_id is None:
+            continue
+        if match.start() > 0 and text[match.start() - 1] not in (" ", "\t", "\n", "，", "。", "！", "？"):
+            continue
+        if match.start() > cursor:
+            segments.append({"type": "text", "data": {"text": text[cursor : match.start()]}})
+        segments.append({"type": "face", "data": {"id": face_id}})
+        cursor = match.end()
+    if cursor < len(text) or not segments:
+        tail = text[cursor:]
+        if tail:
+            segments.append({"type": "text", "data": {"text": tail}})
+    return segments
+
+
+def validate_outbound_targets(
+    bubble: BubbleSpec,
+    *,
+    peer_bot_ids: Iterable[str] = (),
+    peer_bot_msg_ids: Iterable[str] = (),
+    session_key: Optional[SessionKey] = None,
+    quote_cache: Optional[QuotePreviewCache] = None,
+) -> None:
+    """HARD Peer-Bot outbound target guard (Contract C2).
+
+    Raises :class:`PeerBotTargetError` if ``bubble.at_user_ids`` targets any peer bot
+    OR ``bubble.quote_msg_id`` references a message authored by a peer bot.
+    """
+    peer_bots = {str(uid).strip() for uid in peer_bot_ids if str(uid).strip()}
+    peer_msgs = {str(mid).strip() for mid in peer_bot_msg_ids if str(mid).strip()}
+
+    for uid in bubble.at_user_ids:
+        cleaned_uid = str(uid or "").strip()
+        if cleaned_uid and cleaned_uid in peer_bots:
+            raise PeerBotTargetError(f"Outbound @mention targeting peer bot {cleaned_uid} is forbidden")
+
+    quote_id = str(bubble.quote_msg_id or "").strip()
+    if quote_id:
+        if quote_id in peer_msgs:
+            raise PeerBotTargetError(f"Outbound quote/reply targeting peer bot message {quote_id} is forbidden")
+        if quote_cache is not None and session_key is not None:
+            if quote_cache.is_peer_bot_message(session_key, quote_id):
+                raise PeerBotTargetError(
+                    f"Outbound quote/reply targeting cached peer bot message {quote_id} is forbidden"
+                )
+
+
+class OneBotOutboundCodec:
+    """Encode :class:`BubbleSpec` into OneBot v11 segments and deliver via :class:`OneBotActions`."""
+
+    def __init__(
+        self,
+        actions: OneBotActions,
+        *,
+        quote_cache: Optional[QuotePreviewCache] = None,
+        emoji_path_resolver: Optional[Callable[[str], Optional[Path]]] = None,
+        convert_face_slash: bool = False,
+        log: Optional[logging.Logger] = None,
+    ) -> None:
+        self._actions = actions
+        self._quote_cache = quote_cache
+        self._emoji_path_resolver = emoji_path_resolver
+        self._convert_face_slash = bool(convert_face_slash)
+        self._logger = log or logger
+
+    def encode_bubble(
+        self,
+        bubble: BubbleSpec,
+        *,
+        session_key: Optional[SessionKey] = None,
+        peer_bot_ids: Iterable[str] = (),
+        peer_bot_msg_ids: Iterable[str] = (),
+        member_aliases: Optional[Mapping[str, str]] = None,
+        emoji_path_resolver: Optional[Callable[[str], Optional[Path]]] = None,
+    ) -> List[Dict[str, Any]]:
+        """Encode a ``BubbleSpec`` into validated OneBot v11 message segments."""
+        peer_bot_set = {str(uid).strip() for uid in peer_bot_ids if str(uid).strip()}
+        validate_outbound_targets(
+            bubble,
+            peer_bot_ids=peer_bot_set,
+            peer_bot_msg_ids=peer_bot_msg_ids,
+            session_key=session_key,
+            quote_cache=self._quote_cache,
+        )
+
+        voice_bytes = self._load_voice_bytes(bubble)
+        if voice_bytes is not None:
+            b64_voice = base64.b64encode(voice_bytes).decode("ascii")
+            return [{"type": "record", "data": {"file": f"base64://{b64_voice}"}}]
+
+        segments: List[Dict[str, Any]] = []
+
+        if _is_valid_qq_message_id(bubble.quote_msg_id):
+            segments.append({"type": "reply", "data": {"id": str(bubble.quote_msg_id).strip()}})
+
+        for uid in bubble.at_user_ids:
+            cleaned_uid = str(uid or "").strip()
+            if cleaned_uid == "all":
+                segments.append({"type": "at", "data": {"qq": "all"}})
+            elif _is_valid_qq_user_id(cleaned_uid):
+                segments.append({"type": "at", "data": {"qq": cleaned_uid}})
+
+        sanitized_text = sanitize_outbound_text(bubble.text)
+        if sanitized_text:
+            if segments and segments[-1].get("type") == "at":
+                segments.append({"type": "text", "data": {"text": " "}})
+            if self._convert_face_slash:
+                segments.extend(_split_text_and_slash_faces(sanitized_text))
+            else:
+                segments.append({"type": "text", "data": {"text": sanitized_text}})
+
+        if bubble.emoji_id:
+            resolver = emoji_path_resolver or self._emoji_path_resolver
+            emoji_bytes = self._load_emoji_bytes(bubble.emoji_id, resolver)
+            if emoji_bytes is not None:
+                b64_emoji = base64.b64encode(emoji_bytes).decode("ascii")
+                segments.append(
+                    {
+                        "type": "image",
+                        "data": {
+                            "file": f"base64://{b64_emoji}",
+                            "sub_type": 1,
+                            "summary": "[动画表情]",
+                        },
+                    }
+                )
+
+        if bubble.image_path:
+            img_bytes = self._read_file_bytes(Path(bubble.image_path))
+            if img_bytes is not None:
+                b64_img = base64.b64encode(img_bytes).decode("ascii")
+                segments.append(
+                    {
+                        "type": "image",
+                        "data": {
+                            "file": f"base64://{b64_img}",
+                            "sub_type": 0,
+                        },
+                    }
+                )
+
+        if member_aliases and segments:
+            segments = convert_text_mentions(
+                segments,
+                member_aliases,
+                forbidden_user_ids=peer_bot_set,
+            )
+
+        segments = merge_adjacent_mentions(segments)
+
+        has_payload_content = any(
+            seg.get("type") in {"text", "image", "record", "face", "video", "file"}
+            and (seg.get("type") != "text" or bool(str((seg.get("data") or {}).get("text") or "").strip()))
+            for seg in segments
+        )
+        if not has_payload_content:
+            return []
+
+        return segments
+
+    async def send_bubble(
+        self,
+        session_key: SessionKey,
+        bubble: BubbleSpec,
+        *,
+        bubble_index: int = 0,
+        peer_bot_ids: Iterable[str] = (),
+        peer_bot_msg_ids: Iterable[str] = (),
+        member_aliases: Optional[Mapping[str, str]] = None,
+        emoji_path_resolver: Optional[Callable[[str], Optional[Path]]] = None,
+    ) -> DeliveryReceipt:
+        """Encode and send a single bubble, returning a committed :class:`DeliveryReceipt`."""
+        now = time.time()
+        sanitized_preview = sanitize_outbound_text(bubble.text)[:120]
+        if not sanitized_preview:
+            if bubble.emoji_id:
+                sanitized_preview = f"[emoji:{bubble.emoji_id}]"
+            elif bubble.image_path:
+                sanitized_preview = "[image]"
+            elif bubble.voice_bytes or bubble.voice_path:
+                sanitized_preview = "[voice]"
+
+        try:
+            segments = self.encode_bubble(
+                bubble,
+                session_key=session_key,
+                peer_bot_ids=peer_bot_ids,
+                peer_bot_msg_ids=peer_bot_msg_ids,
+                member_aliases=member_aliases,
+                emoji_path_resolver=emoji_path_resolver,
+            )
+        except PeerBotTargetError as exc:
+            self._logger.warning("Blocked outbound bubble #%d: %s", bubble_index, exc)
+            return DeliveryReceipt(
+                bubble_index=bubble_index,
+                status="blocked",
+                text_preview=sanitized_preview,
+                error=str(exc),
+                timestamp=now,
+            )
+
+        if not segments:
+            return DeliveryReceipt(
+                bubble_index=bubble_index,
+                status="aborted",
+                text_preview="",
+                error="empty_after_sanitization",
+                timestamp=now,
+            )
+
+        try:
+            if session_key.is_group:
+                response = await self._actions.send_group_msg(session_key.chat_id, segments)
+            else:
+                response = await self._actions.send_private_msg(session_key.chat_id, segments)
+        except OutboundBlockedError as exc:
+            return DeliveryReceipt(
+                bubble_index=bubble_index,
+                status="blocked",
+                text_preview=sanitized_preview,
+                error=str(exc),
+                timestamp=time.time(),
+            )
+        except Exception as exc:
+            return DeliveryReceipt(
+                bubble_index=bubble_index,
+                status="failed",
+                text_preview=sanitized_preview,
+                error=str(exc),
+                timestamp=time.time(),
+            )
+
+        data = response.get("data") if isinstance(response.get("data"), Mapping) else {}
+        sent_msg_id = str(data.get("message_id") or "").strip() or None
+        status = "dry_run" if response.get("dry_run") is True else "sent"
+        return DeliveryReceipt(
+            bubble_index=bubble_index,
+            status=status,
+            msg_id=sent_msg_id,
+            text_preview=sanitized_preview,
+            timestamp=time.time(),
+        )
+
+    @staticmethod
+    def _read_file_bytes(path: Path) -> Optional[bytes]:
+        try:
+            if path.is_file():
+                data = path.read_bytes()
+                return data if data else None
+        except OSError:
+            return None
+        return None
+
+    def _load_voice_bytes(self, bubble: BubbleSpec) -> Optional[bytes]:
+        if bubble.voice_bytes:
+            return bubble.voice_bytes
+        if bubble.voice_path:
+            return self._read_file_bytes(Path(bubble.voice_path))
+        return None
+
+    def _load_emoji_bytes(
+        self,
+        emoji_id: str,
+        resolver: Optional[Callable[[str], Optional[Path]]],
+    ) -> Optional[bytes]:
+        path: Optional[Path] = None
+        if resolver is not None:
+            path = resolver(emoji_id)
+        if path is None:
+            candidate = Path(emoji_id)
+            if candidate.is_file():
+                path = candidate
+        if path is None:
+            return None
+        return self._read_file_bytes(path)

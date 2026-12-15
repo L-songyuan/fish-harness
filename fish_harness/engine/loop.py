@@ -1,0 +1,797 @@
+"""Unified Single-Brain Turn Loop (AgentLoop) with parallel read-only tool dispatch & TraceBus."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import hashlib
+import json
+import time
+import uuid
+from collections import deque
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Awaitable, Callable, Protocol, Sequence, runtime_checkable
+
+from fish_harness.config import HarnessConfig
+from fish_harness.engine.surface import (
+    SurfaceBuilder,
+    estimate_text_tokens,
+    format_turn_context,
+)
+from fish_harness.llm.provider import DeepSeekProvider, LLMProviderError, StreamCancelledError
+from fish_harness.types import (
+    BubbleSpec,
+    InboundEvent,
+    LLMToolCall,
+    LLMToolSpec,
+    MediaAttachment,
+    PersonProfileSummary,
+    PinnedFact,
+    SessionEvent,
+    SessionKey,
+    SurfaceCompaction,
+    ToolContext,
+    ToolExecutionResult,
+    TurnTrace,
+    strip_internal_tags,
+)
+
+
+@runtime_checkable
+class EventStoreProtocol(Protocol):
+    """Minimal append-only session event store interface implemented by store/events.py."""
+
+    def append(self, event: SessionEvent) -> SessionEvent: ...
+    def list_events(self, session_key: SessionKey) -> list[SessionEvent]: ...
+    def list_compactions(self, session_key: SessionKey) -> list[SurfaceCompaction]: ...
+
+
+@runtime_checkable
+class ToolRegistryProtocol(Protocol):
+    """Minimal static tool registry interface implemented by tools/registry.py."""
+
+    def specs(self) -> list[LLMToolSpec]: ...
+
+    async def execute_batch(
+        self,
+        tool_calls: Sequence[LLMToolCall],
+        ctx: ToolContext,
+    ) -> list[ToolExecutionResult]: ...
+
+
+class InMemoryEventStore:
+    """Thread/async-safe in-memory EventStore fallback for sandbox & unit testing."""
+
+    def __init__(self) -> None:
+        self._events: dict[str, list[SessionEvent]] = {}
+        self._compactions: dict[str, list[SurfaceCompaction]] = {}
+        self._seq: dict[str, int] = {}
+
+    def append(self, event: SessionEvent) -> SessionEvent:
+        key = event.session_key.canonical
+        next_seq = self._seq.get(key, 0) + 1
+        self._seq[key] = next_seq
+        stored = event.model_copy(update={"seq": next_seq})
+        self._events.setdefault(key, []).append(stored)
+        return stored
+
+    def list_events(self, session_key: SessionKey) -> list[SessionEvent]:
+        return list(self._events.get(session_key.canonical, []))
+
+    def add_compaction(self, compaction: SurfaceCompaction) -> None:
+        key = compaction.session_key.canonical
+        self._compactions.setdefault(key, []).append(compaction)
+
+    def list_compactions(self, session_key: SessionKey) -> list[SurfaceCompaction]:
+        return list(self._compactions.get(session_key.canonical, []))
+
+
+class TraceBus:
+    """Async pub/sub telemetry bus feeding GUI SSE `/api/traces/stream` and metrics."""
+
+    def __init__(self, *, max_history: int = 200) -> None:
+        self._subscribers: set[asyncio.Queue[dict[str, Any]]] = set()
+        self._traces: deque[TurnTrace] = deque(maxlen=max_history)
+
+    def subscribe(self, *, maxsize: int = 128) -> asyncio.Queue[dict[str, Any]]:
+        q: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=maxsize)
+        self._subscribers.add(q)
+        return q
+
+    def unsubscribe(self, q: asyncio.Queue[dict[str, Any]]) -> None:
+        self._subscribers.discard(q)
+
+    def publish(self, event_type: str, data: dict[str, Any]) -> None:
+        envelope = {
+            "type": event_type,
+            "timestamp": time.time(),
+            "data": data,
+        }
+        for q in list(self._subscribers):
+            if q.full():
+                try:
+                    q.get_nowait()
+                except asyncio.QueueEmpty:
+                    pass
+            try:
+                q.put_nowait(envelope)
+            except asyncio.QueueFull:
+                pass
+
+    def record_trace(self, trace: TurnTrace) -> None:
+        self._traces.append(trace)
+        self.publish("turn_completed", trace.model_dump())
+
+    def recent_traces(
+        self,
+        *,
+        session_key: str | None = None,
+        limit: int = 50,
+    ) -> list[TurnTrace]:
+        items = list(self._traces)
+        if session_key:
+            items = [t for t in items if t.session_key == session_key]
+        return list(reversed(items[-max(1, limit) :]))
+
+
+@dataclass
+class TurnOutcome:
+    """Final result of one AgentLoop turn (delivery happens asynchronously on EQ)."""
+
+    trace: TurnTrace
+    bubbles: list[BubbleSpec] = field(default_factory=list)
+    action_taken: str = ""
+    preempted: bool = False
+    terminal_payload: dict[str, Any] | None = None
+
+
+_MIME_TO_EXT = {
+    "image/png": ".png",
+    "image/jpeg": ".jpg",
+    "image/jpg": ".jpg",
+    "image/gif": ".gif",
+    "image/webp": ".webp",
+    "audio/wav": ".wav",
+    "audio/x-wav": ".wav",
+    "audio/mpeg": ".mp3",
+}
+
+
+def externalize_media_attachment(
+    att: MediaAttachment,
+    media_cache_dir: Path | None,
+) -> tuple[MediaAttachment, MediaAttachment]:
+    """Persist inline base64 media to disk and return `(in_memory_att, persisted_att_without_b64)`."""
+    if not att.data_b64:
+        return att, att
+
+    if att.local_path:
+        try:
+            if Path(att.local_path).is_file():
+                return att, att.model_copy(update={"data_b64": None})
+        except OSError:
+            pass
+
+    if media_cache_dir is None:
+        return att, att
+
+    raw_b64 = att.data_b64.strip()
+    mime = att.mime_type or "application/octet-stream"
+    if raw_b64.startswith("data:"):
+        header, _, payload_part = raw_b64.partition(",")
+        if ":" in header:
+            mime = header.split(":", 1)[1].split(";", 1)[0].strip() or mime
+        raw_b64 = payload_part.strip()
+
+    try:
+        raw_bytes = base64.b64decode(raw_b64, validate=False)
+    except Exception:
+        return att, att
+    if not raw_bytes:
+        return att, att
+
+    digest = att.sha256 or hashlib.sha256(raw_bytes).hexdigest()
+    ext = _MIME_TO_EXT.get(mime.lower(), ".bin")
+    try:
+        media_cache_dir.mkdir(parents=True, exist_ok=True)
+        target = media_cache_dir / f"{digest[:24]}{ext}"
+        if not target.exists():
+            tmp = media_cache_dir / f".tmp_{digest[:16]}_{uuid.uuid4().hex[:6]}{ext}"
+            tmp.write_bytes(raw_bytes)
+            tmp.replace(target)
+    except OSError:
+        return att, att
+
+    in_mem = att.model_copy(update={"local_path": str(target), "sha256": digest, "mime_type": mime})
+    persisted = in_mem.model_copy(update={"data_b64": None})
+    return in_mem, persisted
+
+
+def _externalize_inbound_batch(
+    batch: Sequence[InboundEvent],
+    media_cache_dir: Path | None,
+) -> tuple[list[InboundEvent], list[dict[str, Any]]]:
+    in_mem_events: list[InboundEvent] = []
+    persisted_dicts: list[dict[str, Any]] = []
+    for ev in batch:
+        if not ev.attachments:
+            in_mem_events.append(ev)
+            persisted_dicts.append(ev.model_dump())
+            continue
+        mem_atts: list[MediaAttachment] = []
+        persisted_atts: list[MediaAttachment] = []
+        for att in ev.attachments:
+            m_att, p_att = externalize_media_attachment(att, media_cache_dir)
+            mem_atts.append(m_att)
+            persisted_atts.append(p_att)
+        in_mem_events.append(ev.model_copy(update={"attachments": mem_atts}))
+        persisted_dicts.append(ev.model_copy(update={"attachments": persisted_atts}).model_dump())
+    return in_mem_events, persisted_dicts
+
+
+def _split_fallback_bubbles(cleaned: str, *, max_bubbles: int = 3) -> list[BubbleSpec]:
+    """Split plain-text fallback output on paragraph/newline breaks into 1-3 concise bubbles."""
+    if not cleaned:
+        return []
+    if "```" in cleaned:
+        return [BubbleSpec(text=cleaned)]
+    paragraphs = [p.strip() for p in cleaned.split("\n\n") if p.strip()]
+    parts = paragraphs if len(paragraphs) > 1 else [ln.strip() for ln in cleaned.splitlines() if ln.strip()]
+    if not parts:
+        return []
+    if len(parts) > max_bubbles:
+        parts = [*parts[: max_bubbles - 1], "\n".join(parts[max_bubbles - 1 :])]
+    return [BubbleSpec(text=p) for p in parts if p]
+
+
+def _bubbles_from_terminal_result(
+    result: ToolExecutionResult,
+    *,
+    outbound_enabled: bool = True,
+) -> list[BubbleSpec]:
+    """Extract normalized BubbleSpec list from a terminal tool result payload."""
+    payload = result.payload or {}
+    bubbles: list[BubbleSpec] = []
+
+    raw_bubbles = payload.get("bubbles")
+    if isinstance(raw_bubbles, list):
+        for item in raw_bubbles:
+            if isinstance(item, BubbleSpec):
+                spec = item
+            elif isinstance(item, dict):
+                spec = BubbleSpec(**item)
+            else:
+                continue
+            cleaned_text = strip_internal_tags(spec.text)
+            if cleaned_text or spec.emoji_id or spec.image_path or spec.voice_bytes or spec.voice_path:
+                bubbles.append(spec.model_copy(update={"text": cleaned_text}))
+        return bubbles
+
+    if result.terminal_action == "send_emoji" and payload.get("emoji_id"):
+        bubbles.append(
+            BubbleSpec(
+                text="",
+                emoji_id=str(payload["emoji_id"]),
+                quote_msg_id=payload.get("quote_msg_id"),
+            )
+        )
+    elif result.terminal_action == "send_voice":
+        cleaned_voice_text = strip_internal_tags(
+            str(payload.get("text_preview") or payload.get("text") or "")
+        )
+        if payload.get("voice_bytes") or payload.get("voice_path"):
+            bubbles.append(
+                BubbleSpec(
+                    text=cleaned_voice_text,
+                    voice_bytes=payload.get("voice_bytes"),
+                    voice_path=payload.get("voice_path"),
+                    quote_msg_id=payload.get("quote_msg_id") or payload.get("reference_msg_id"),
+                )
+            )
+        elif not outbound_enabled or payload.get("dry_run"):
+            preview = f"[语音预览] {cleaned_voice_text}" if cleaned_voice_text else "[语音预览]"
+            bubbles.append(
+                BubbleSpec(
+                    text=preview,
+                    quote_msg_id=payload.get("quote_msg_id") or payload.get("reference_msg_id"),
+                )
+            )
+    return bubbles
+
+
+class AgentLoop:
+    """Unified Single-Brain Turn Loop running with frozen effort & static tools."""
+
+    def __init__(
+        self,
+        config: HarnessConfig,
+        provider: DeepSeekProvider,
+        tool_registry: ToolRegistryProtocol,
+        event_store: EventStoreProtocol | None = None,
+        *,
+        surface_builder: SurfaceBuilder | None = None,
+        trace_bus: TraceBus | None = None,
+        pinned_facts_loader: Callable[[SessionKey], Awaitable[list[PinnedFact]] | list[PinnedFact]] | None = None,
+        profile_loader: Callable[[SessionKey, list[str]], Awaitable[list[PersonProfileSummary]] | list[PersonProfileSummary]] | None = None,
+        alias_hit_loader: Callable[[SessionKey, list[InboundEvent]], Awaitable[list[str]] | list[str]] | None = None,
+        on_trace_persisted: Callable[[TurnTrace], Awaitable[None] | None] | None = None,
+        enrichment_deadline_s: float = 1.5,
+    ) -> None:
+        self.config = config
+        self.provider = provider
+        self.tool_registry = tool_registry
+        self.event_store: EventStoreProtocol = event_store or InMemoryEventStore()
+        self.surface_builder = surface_builder or SurfaceBuilder(config)
+        self.trace_bus = trace_bus or TraceBus()
+        self._pinned_facts_loader = pinned_facts_loader
+        self._profile_loader = profile_loader
+        self._alias_hit_loader = alias_hit_loader
+        self._on_trace_persisted = on_trace_persisted
+        self.enrichment_deadline_s = max(0.1, float(enrichment_deadline_s))
+
+    async def _maybe_await(self, value: Any) -> Any:
+        if asyncio.iscoroutine(value) or isinstance(value, asyncio.Future):
+            return await value
+        return value
+
+    async def _load_enrichment_bounded(
+        self,
+        session_key: SessionKey,
+        inbound_batch: Sequence[InboundEvent],
+    ) -> tuple[list[PinnedFact], list[PersonProfileSummary], list[str]]:
+        """Load pinned memory, speaker profiles, and exact alias hits under a hard 1.5s deadline."""
+        pinned: list[PinnedFact] = []
+        profiles: list[PersonProfileSummary] = []
+        alias_hits: list[str] = []
+
+        speaker_ids = sorted(
+            {
+                ev.sender_id
+                for ev in inbound_batch
+                if ev.sender_id and ev.sender_role != "self"
+            }
+        )
+
+        async def _fetch_pinned() -> None:
+            nonlocal pinned
+            if self._pinned_facts_loader is not None:
+                res = await self._maybe_await(self._pinned_facts_loader(session_key))
+                if res:
+                    pinned = list(res)
+
+        async def _fetch_profiles() -> None:
+            nonlocal profiles
+            if self._profile_loader is not None and speaker_ids:
+                res = await self._maybe_await(self._profile_loader(session_key, speaker_ids))
+                if res:
+                    profiles = list(res)
+
+        async def _fetch_aliases() -> None:
+            nonlocal alias_hits
+            if self._alias_hit_loader is not None and inbound_batch:
+                res = await self._maybe_await(self._alias_hit_loader(session_key, list(inbound_batch)))
+                if res:
+                    alias_hits = list(res)
+
+        tasks = [
+            asyncio.create_task(_fetch_pinned()),
+            asyncio.create_task(_fetch_profiles()),
+            asyncio.create_task(_fetch_aliases()),
+        ]
+        _, pending = await asyncio.wait(tasks, timeout=self.enrichment_deadline_s)
+        for p in pending:
+            p.cancel()
+            try:
+                await p
+            except BaseException:
+                pass
+        for done_t in tasks:
+            if done_t.done() and not done_t.cancelled():
+                _ = done_t.exception()
+
+        return pinned, profiles, alias_hits
+
+    async def _dispatch_tools(
+        self,
+        tool_calls: Sequence[LLMToolCall],
+        ctx: ToolContext,
+        specs_by_name: dict[str, LLMToolSpec],
+    ) -> list[ToolExecutionResult]:
+        if hasattr(self.tool_registry, "execute_batch"):
+            return await self.tool_registry.execute_batch(tool_calls, ctx)
+
+        execute_one = getattr(self.tool_registry, "execute")
+        read_indices: list[int] = []
+        write_indices: list[int] = []
+        for idx, tc in enumerate(tool_calls):
+            spec = specs_by_name.get(tc.name)
+            if spec and spec.read_only and not spec.is_terminal:
+                read_indices.append(idx)
+            else:
+                write_indices.append(idx)
+
+        results: dict[int, ToolExecutionResult] = {}
+        if read_indices:
+            read_res = await asyncio.gather(
+                *(execute_one(tool_calls[i], ctx) for i in read_indices),
+                return_exceptions=False,
+            )
+            for idx, r in zip(read_indices, read_res):
+                results[idx] = r
+
+        for idx in write_indices:
+            results[idx] = await execute_one(tool_calls[idx], ctx)
+
+        return [results[i] for i in range(len(tool_calls))]
+
+    async def run_turn(
+        self,
+        session_key: SessionKey,
+        inbound_batch: Sequence[InboundEvent],
+        *,
+        trigger_reason: str = "inbound",
+        cancel_event: asyncio.Event | None = None,
+        outbound_enabled: bool | None = None,
+        peer_bot_msg_ids: set[str] | None = None,
+        dry_run: bool = False,
+        record_inbound_event: bool = True,
+    ) -> TurnOutcome:
+        """Execute a complete single-brain turn and return bubbles for async EQ delivery."""
+        started_at = time.time()
+        start_mono = time.monotonic()
+        turn_id = f"turn_{uuid.uuid4().hex[:12]}"
+        trace_id = f"tr_{uuid.uuid4().hex[:12]}"
+        effective_outbound = (
+            False
+            if dry_run
+            else (self.config.outbound_enabled if outbound_enabled is None else outbound_enabled)
+        )
+
+        peer_ids = (
+            self.config.peer_bot_ids_for_group(session_key.chat_id)
+            if session_key.is_group
+            else set()
+        )
+        known_peer_msgs = set(peer_bot_msg_ids or ())
+        for ev in inbound_batch:
+            if ev.sender_role == "peer_bot" or ev.sender_id in peer_ids:
+                known_peer_msgs.add(ev.msg_id)
+            if ev.quote and (ev.quote.sender_role == "peer_bot" or ev.quote.sender_id in peer_ids):
+                known_peer_msgs.add(ev.quote.msg_id)
+
+        trace = TurnTrace(
+            trace_id=trace_id,
+            session_key=session_key.canonical,
+            started_at=started_at,
+            trigger_reason=trigger_reason,
+            inbound_msg_ids=[ev.msg_id for ev in inbound_batch],
+            inbound_summary=[
+                {
+                    "msg_id": ev.msg_id,
+                    "sender_id": ev.sender_id,
+                    "sender_name": ev.display_name,
+                    "sender_role": ev.sender_role,
+                    "text": ev.text[:200],
+                    "attachments": len(ev.attachments),
+                    "mentions_bot": ev.mentions_bot,
+                }
+                for ev in inbound_batch
+            ],
+            model=self.config.active_chat_provider.model,
+            effort=self.config.main_reasoning_effort,
+            shadow_mode=not effective_outbound,
+        )
+        self.trace_bus.publish(
+            "turn_started",
+            {
+                "trace_id": trace_id,
+                "session_key": session_key.canonical,
+                "trigger_reason": trigger_reason,
+                "inbound_count": len(inbound_batch),
+                "shadow_mode": trace.shadow_mode,
+            },
+        )
+
+        pinned_facts, speaker_profiles, alias_hits = await self._load_enrichment_bounded(
+            session_key, inbound_batch
+        )
+
+        in_mem_batch, persisted_batch_dicts = _externalize_inbound_batch(
+            inbound_batch,
+            self.config.media_cache_dir,
+        )
+
+        pending_inbound_event: SessionEvent | None = None
+        if record_inbound_event and persisted_batch_dicts:
+            turn_ctx_text = format_turn_context(
+                session_key=session_key,
+                now_ts=started_at,
+                profiles=speaker_profiles,
+                exact_alias_hits=alias_hits,
+            )
+            inbound_payload = {
+                "turn_id": turn_id,
+                "events": persisted_batch_dicts,
+                "turn_context": turn_ctx_text,
+            }
+            pending_inbound_event = SessionEvent(
+                session_key=session_key,
+                kind="inbound_batch",
+                timestamp=started_at,
+                payload=inbound_payload,
+                token_estimate=estimate_text_tokens(turn_ctx_text)
+                + sum(estimate_text_tokens(ev.text) + 12 for ev in in_mem_batch),
+            )
+
+        static_tools = list(self.tool_registry.specs())
+        specs_by_name = {spec.name: spec for spec in static_tools}
+        tool_ctx = ToolContext(
+            session_key=session_key,
+            turn_id=turn_id,
+            inbound_batch=in_mem_batch,
+            owner_qq=self.config.owner_qq,
+            bot_qq=self.config.bot_qq,
+            peer_bot_ids=peer_ids,
+            outbound_enabled=effective_outbound,
+            trace_id=trace_id,
+            peer_bot_msg_ids=known_peer_msgs,
+        )
+
+        bubbles: list[BubbleSpec] = []
+        action_taken = ""
+        terminal_payload: dict[str, Any] | None = None
+        first_ttft_recorded = False
+        inbound_committed = False
+
+        def _commit_pending_inbound() -> None:
+            nonlocal inbound_committed
+            if pending_inbound_event is not None and not inbound_committed:
+                self.event_store.append(pending_inbound_event)
+                inbound_committed = True
+
+        try:
+            for round_idx in range(1, self.config.max_tool_rounds + 1):
+                if cancel_event is not None and cancel_event.is_set():
+                    raise StreamCancelledError("Turn preempted before LLM round")
+
+                events = self.event_store.list_events(session_key)
+                if pending_inbound_event is not None and not inbound_committed:
+                    next_seq = (events[-1].seq + 1) if events else 1
+                    events = [*events, pending_inbound_event.model_copy(update={"seq": next_seq})]
+                compactions = self.event_store.list_compactions(session_key)
+                messages = self.surface_builder.build(
+                    events,
+                    compactions=compactions,
+                    pinned_facts=pinned_facts,
+                )
+
+                resp = await self.provider.chat(
+                    messages,
+                    tools=static_tools,
+                    effort=self.config.main_reasoning_effort,
+                    max_tokens=self.config.max_tokens_main,
+                    lane="foreground",
+                    cancel_event=cancel_event,
+                )
+
+                trace.rounds = round_idx
+                trace.llm_calls += 1
+                trace.model = resp.model or trace.model
+                trace.prompt_tokens += resp.usage.prompt_tokens
+                trace.cached_tokens += resp.usage.cached_tokens
+                trace.completion_tokens += resp.usage.completion_tokens
+                trace.reasoning_tokens += resp.usage.reasoning_tokens
+                if not first_ttft_recorded:
+                    trace.ttft_ms = resp.ttft_ms
+                    first_ttft_recorded = True
+                if resp.reasoning_content:
+                    trace.reasoning_steps.append(resp.reasoning_content)
+
+                self.trace_bus.publish(
+                    "llm_round_completed",
+                    {
+                        "trace_id": trace_id,
+                        "session_key": session_key.canonical,
+                        "round": round_idx,
+                        "ttft_ms": resp.ttft_ms,
+                        "total_ms": resp.total_ms,
+                        "usage": resp.usage.model_dump(),
+                        "tool_calls": [tc.name for tc in resp.tool_calls],
+                        "has_reasoning": bool(resp.reasoning_content),
+                    },
+                )
+
+                if resp.tool_calls:
+                    tool_results = await self._dispatch_tools(resp.tool_calls, tool_ctx, specs_by_name)
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise StreamCancelledError("Turn preempted after tool execution")
+
+                    _commit_pending_inbound()
+                    self.event_store.append(
+                        SessionEvent(
+                            session_key=session_key,
+                            kind="assistant_turn",
+                            timestamp=time.time(),
+                            payload={
+                                "turn_id": turn_id,
+                                "round": round_idx,
+                                "content": resp.content,
+                                "reasoning_content": resp.reasoning_content,
+                                "tool_calls": [tc.model_dump() for tc in resp.tool_calls],
+                            },
+                            token_estimate=estimate_text_tokens(resp.reasoning_content)
+                            + estimate_text_tokens(resp.content)
+                            + 32 * len(resp.tool_calls),
+                        )
+                    )
+
+                    terminal_hit: ToolExecutionResult | None = None
+                    for tc, tr in zip(resp.tool_calls, tool_results):
+                        persisted_tool_imgs = [
+                            externalize_media_attachment(att, self.config.media_cache_dir)[1].model_dump()
+                            for att in tr.image_attachments
+                        ]
+                        self.event_store.append(
+                            SessionEvent(
+                                session_key=session_key,
+                                kind="tool_result",
+                                timestamp=time.time(),
+                                payload={
+                                    "turn_id": turn_id,
+                                    "tool_call_id": tr.tool_call_id,
+                                    "name": tr.name,
+                                    "output": tr.output,
+                                    "is_error": tr.is_error,
+                                    "is_terminal": tr.is_terminal,
+                                    "terminal_action": tr.terminal_action,
+                                    "image_attachments": persisted_tool_imgs,
+                                },
+                                token_estimate=estimate_text_tokens(tr.output) + 12,
+                            )
+                        )
+                        trace.tool_calls_log.append(
+                            {
+                                "round": round_idx,
+                                "tool_call_id": tr.tool_call_id,
+                                "name": tr.name,
+                                "arguments": tc.arguments[:500],
+                                "output_preview": tr.output[:500],
+                                "is_error": tr.is_error,
+                                "is_terminal": tr.is_terminal,
+                                "duration_ms": round(tr.duration_ms, 2),
+                            }
+                        )
+                        self.trace_bus.publish(
+                            "tool_completed",
+                            {
+                                "trace_id": trace_id,
+                                "name": tr.name,
+                                "is_error": tr.is_error,
+                                "is_terminal": tr.is_terminal,
+                                "duration_ms": tr.duration_ms,
+                            },
+                        )
+                        if tr.is_terminal and not tr.is_error and terminal_hit is None:
+                            terminal_hit = tr
+
+                    if terminal_hit is not None:
+                        action_taken = terminal_hit.terminal_action or terminal_hit.name
+                        terminal_payload = terminal_hit.payload
+                        bubbles = _bubbles_from_terminal_result(
+                            terminal_hit,
+                            outbound_enabled=effective_outbound,
+                        )
+                        bubbles = self._filter_peer_bot_targets(bubbles, tool_ctx)
+                        break
+
+                    continue
+
+                _commit_pending_inbound()
+                self.event_store.append(
+                    SessionEvent(
+                        session_key=session_key,
+                        kind="assistant_turn",
+                        timestamp=time.time(),
+                        payload={
+                            "turn_id": turn_id,
+                            "round": round_idx,
+                            "content": resp.content,
+                            "reasoning_content": resp.reasoning_content,
+                            "tool_calls": [],
+                        },
+                        token_estimate=estimate_text_tokens(resp.reasoning_content)
+                        + estimate_text_tokens(resp.content),
+                    )
+                )
+
+                cleaned = strip_internal_tags(resp.content)
+                if cleaned:
+                    action_taken = "emit_reply_fallback"
+                    bubbles = _split_fallback_bubbles(cleaned)
+                else:
+                    action_taken = "stay_silent_empty"
+                    bubbles = []
+                break
+            else:
+                action_taken = "max_rounds_stopped"
+                bubbles = []
+
+        except (StreamCancelledError, asyncio.CancelledError):
+            trace.action_taken = "preempted"
+            trace.ended_at = time.time()
+            trace.total_ms = round((time.monotonic() - start_mono) * 1000.0, 2)
+            self.trace_bus.record_trace(trace)
+            if self._on_trace_persisted is not None:
+                try:
+                    await self._maybe_await(self._on_trace_persisted(trace))
+                except Exception:
+                    pass
+            return TurnOutcome(trace=trace, bubbles=[], action_taken="preempted", preempted=True)
+        except LLMProviderError as exc:
+            trace.error = f"{type(exc).__name__}: {exc}"
+            trace.action_taken = "error"
+            trace.ended_at = time.time()
+            trace.total_ms = round((time.monotonic() - start_mono) * 1000.0, 2)
+            self.trace_bus.record_trace(trace)
+            if self._on_trace_persisted is not None:
+                try:
+                    await self._maybe_await(self._on_trace_persisted(trace))
+                except Exception:
+                    pass
+            return TurnOutcome(trace=trace, bubbles=[], action_taken="error", preempted=False)
+        except Exception as exc:
+            trace.error = f"{type(exc).__name__}: {exc}"
+            trace.action_taken = "error"
+            trace.ended_at = time.time()
+            trace.total_ms = round((time.monotonic() - start_mono) * 1000.0, 2)
+            self.trace_bus.record_trace(trace)
+            if self._on_trace_persisted is not None:
+                try:
+                    await self._maybe_await(self._on_trace_persisted(trace))
+                except Exception:
+                    pass
+            raise
+
+        trace.action_taken = action_taken
+        trace.bubbles_emitted = [b.to_trace_dict() for b in bubbles]
+        trace.ended_at = time.time()
+        trace.total_ms = round((time.monotonic() - start_mono) * 1000.0, 2)
+
+        self.trace_bus.record_trace(trace)
+        if self._on_trace_persisted is not None:
+            try:
+                await self._maybe_await(self._on_trace_persisted(trace))
+            except Exception:
+                pass
+
+        return TurnOutcome(
+            trace=trace,
+            bubbles=bubbles,
+            action_taken=action_taken,
+            preempted=False,
+            terminal_payload=terminal_payload,
+        )
+
+    def _filter_peer_bot_targets(
+        self,
+        bubbles: list[BubbleSpec],
+        ctx: ToolContext,
+    ) -> list[BubbleSpec]:
+        """Host defense-in-depth: strip any @peer_bot or quote of a peer-bot message."""
+        sanitized: list[BubbleSpec] = []
+        for b in bubbles:
+            clean_at = [uid for uid in b.at_user_ids if not ctx.is_peer_bot_user(uid)]
+            quote_id = None if ctx.is_peer_bot_msg(b.quote_msg_id) else b.quote_msg_id
+            clean_text = strip_internal_tags(b.text)
+            if clean_text or b.emoji_id or b.image_path or b.voice_bytes or b.voice_path:
+                sanitized.append(
+                    b.model_copy(
+                        update={
+                            "text": clean_text,
+                            "at_user_ids": clean_at,
+                            "quote_msg_id": quote_id,
+                        }
+                    )
+                )
+        return sanitized

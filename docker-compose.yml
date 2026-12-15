@@ -1,0 +1,29 @@
+services:
+  fish-harness:
+    build: .
+    image: fish-harness:latest
+    container_name: fish-harness
+    restart: unless-stopped
+    # Expose the Web GUI strictly on host loopback for safety.
+    ports:
+      - "127.0.0.1:18002:18002"
+    environment:
+      FISH_HARNESS_CONFIG: /app/config.toml
+      DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      EMBEDDING_API_KEY: ${EMBEDDING_API_KEY:-}
+      ONEBOT_ACCESS_TOKEN: ${ONEBOT_ACCESS_TOKEN:-}
+      IMAGE_GEN_API_KEY: ${IMAGE_GEN_API_KEY:-}
+      TTS_API_KEY: ${TTS_API_KEY:-}
+      ASR_API_KEY: ${ASR_API_KEY:-}
+      TAVILY_API_KEY: ${TAVILY_API_KEY:-}
+      EXA_API_KEY: ${EXA_API_KEY:-}
+      SEARXNG_URL: ${SEARXNG_URL:-}
+    volumes:
+      - ./config.toml:/app/config.toml:ro
+      - ./data:/app/data
+    extra_hosts:
+      # Reach NapCat OneBot v11 running on the host via ws://host.docker.internal:3001
+      - "host.docker.internal:host-gateway"
+    # Safe --shadow default (never sends outbound QQ messages). Switch to --live after verifying in Web GUI.
+    command: ["run", "--config", "/app/config.toml", "--host", "0.0.0.0", "--port", "18002", "--shadow"]

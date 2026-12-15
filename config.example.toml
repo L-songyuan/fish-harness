@@ -1,0 +1,159 @@
+# =============================================================================
+# FishHarness Example Configuration
+# =============================================================================
+# Copy this file to `config.toml` (or run `fish-harness init --output config.toml`)
+# and store sensitive API keys / tokens in `.env` or environment variables.
+#
+# Config lookup order:
+#   1. `--config <path>` CLI argument
+#   2. `FISH_HARNESS_CONFIG` environment variable
+#   3. `./config.toml` in the current working directory
+#
+# Supported environment variable overlays (when key fields below are omitted/blank):
+#   DEEPSEEK_API_KEY / OPENAI_API_KEY -> chat.api_key
+#   EMBEDDING_API_KEY                 -> embedding.api_key (auto-enables embedding)
+#   ONEBOT_ACCESS_TOKEN               -> onebot.access_token
+#   IMAGE_GEN_API_KEY                 -> image_gen.api_key
+#   TTS_API_KEY                       -> tts.api_key
+#   ASR_API_KEY                       -> asr.api_key
+#   TAVILY_API_KEY                    -> web_search.tavily_api_key
+#   EXA_API_KEY                       -> web_search.exa_api_key
+#   SEARXNG_URL                       -> web_search.searxng_url
+# =============================================================================
+
+[bot]
+bot_qq = "100001"
+owner_qq = "200001"
+nickname = "FishBot"
+alias_names = ["FishBot"]
+allowed_group_ids = ["300001"]
+allowed_private_user_ids = []
+persona_core = "你叫FishBot，是一位友好、好奇、自然随和的AI聊天伙伴。你喜欢和大家轻松讨论技术、日常趣事、游戏、音乐和美食；聊天风格简洁自然、真诚有主见，会认真倾听并给出清晰有用的回答，不使用冗长的AI套话。"
+
+# Optional: register confirmed peer bots in shared groups so FishHarness
+# isolates them at the zero-LLM Pre-Gate and never triggers bot-to-bot loops.
+# [[bot.peer_bots]]
+# group_id = "300001"
+# qq = "400001"
+# nickname = "PeerBot"
+# owner_qq = "500001"
+# owner_name = "PeerOwner"
+
+[onebot]
+ws_url = "ws://127.0.0.1:3001"
+http_url = "http://127.0.0.1:3000"
+# access_token = ""  # Recommended: set ONEBOT_ACCESS_TOKEN in .env
+outbound_enabled = false  # Safe Shadow Mode by default; enable via `--live` or Web GUI
+action_timeout_s = 20.0
+reconnect_delay_s = 3.0
+heartbeat_interval_s = 30.0
+
+[storage]
+data_dir = "./data"
+
+[gui]
+host = "127.0.0.1"
+port = 18002
+
+[chat]
+name = "DeepSeek"
+base_url = "https://api.deepseek.com/v1"
+# api_key = ""  # Recommended: set DEEPSEEK_API_KEY or OPENAI_API_KEY in .env
+model = "deepseek-chat"
+timeout_s = 240.0
+max_concurrency = 3
+shadow_max_concurrency = 1
+direct_no_proxy = false
+no_proxy_hosts = []
+send_reasoning_effort = true
+main_reasoning_effort = "low"
+subagent_reasoning_effort = "high"
+utility_reasoning_effort = "none"
+max_tokens_main = 4096
+max_tokens_subagent = 8192
+max_tokens_utility = 4096
+first_chunk_timeout_s = 120.0
+high_effort_first_chunk_timeout_s = 180.0
+total_timeout_s = 300.0
+
+[chat.effort_map]
+off = "none"
+none = "none"
+minimal = "low"
+low = "low"
+medium = "high"
+high = "high"
+xhigh = "max"
+max = "max"
+
+[embedding]
+# When disabled or no API key is configured, MemoryEngine gracefully runs on SQLite FTS5.
+enabled = false
+name = "Embedding"
+base_url = "https://api.openai.com/v1"
+# api_key = ""  # Recommended: set EMBEDDING_API_KEY in .env
+model = "text-embedding-3-small"
+dimension = 1536
+batch_size = 16
+timeout_s = 60.0
+
+[image_gen]
+enabled = false
+name = "ImageGen"
+base_url = "https://api.openai.com/v1"
+endpoint_path = "/images/generations"
+# api_key = ""  # Recommended: set IMAGE_GEN_API_KEY in .env
+model = "gpt-image-1"
+size = "1024x1024"
+timeout_s = 90.0
+allow_group_humans = false
+
+[tts]
+enabled = false
+provider = "openai"  # "openai" | "mimo"
+name = "TTS"
+base_url = "https://api.openai.com/v1"
+# api_key = ""  # Recommended: set TTS_API_KEY in .env
+model = "gpt-4o-mini-tts"
+voice = "alloy"
+style = ""
+timeout_s = 30.0
+
+[asr]
+enabled = false
+name = "ASR"
+base_url = "https://api.openai.com/v1"
+# api_key = ""  # Recommended: set ASR_API_KEY in .env
+model = "whisper-1"
+allowed_models = []
+timeout_s = 20.0
+
+[web_search]
+enabled = true
+provider = "auto"  # "auto" | "tavily" | "exa" | "searxng" | "duckduckgo"
+# tavily_api_key = ""  # Recommended: set TAVILY_API_KEY in .env
+# exa_api_key = ""     # Recommended: set EXA_API_KEY in .env
+searxng_url = ""       # Or set SEARXNG_URL in .env
+proxy = ""
+timeout_s = 15.0
+max_per_host = 2
+
+[engine]
+compaction_trigger_tokens = 48000
+compaction_keep_tokens = 16000
+max_tool_rounds = 8
+recent_image_turns_keep = 6
+group_talk_value = 0.7
+group_image_auto_analyze = true
+group_chat_paused = false
+debounce_group_seconds = 1.2
+debounce_private_seconds = 1.8
+debounce_bare_image_seconds = 3.5
+debounce_at_bot_seconds = 0.8
+debounce_max_batch_seconds = 7.0
+stale_message_cutoff_seconds = 60.0
+ambient_rate_window_seconds = 60.0
+ambient_rate_max_turns = 4
+bubble_delay_min_s = 0.6
+bubble_delay_max_s = 2.2
+sleep_time_idle_seconds = 300.0

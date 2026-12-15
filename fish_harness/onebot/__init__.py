@@ -1,0 +1,314 @@
+"""OneBot v11 Gateway & Media/ASR Layer for FishHarness."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any, Awaitable, Callable, Dict, Iterable, Mapping, Optional
+from urllib.parse import urlsplit
+import logging
+import time
+
+from fish_harness.config import HarnessConfig
+from fish_harness.types import BubbleSpec, DeliveryReceipt, InboundEvent, SessionKey
+
+from fish_harness.onebot.actions import (
+    MUTATING_OUTBOUND_ACTIONS,
+    DryRunReceipt,
+    OneBotActionError,
+    OneBotActions,
+    OutboundBlockedError,
+)
+from fish_harness.onebot.asr import (
+    ASRClient,
+    ASRError,
+    ASRPolicyError,
+    DEFAULT_ASR_BASE_URL,
+    DEFAULT_ASR_MODEL,
+    OpenAIASRClient,
+    validate_asr_policy,
+)
+from fish_harness.onebot.inbound import OneBotInboundCodec, QuotePreviewCache
+from fish_harness.onebot.media import (
+    AnimationStoryboard,
+    MediaResolver,
+    NormalizedImage,
+    build_animation_storyboard,
+    detect_image_mime,
+    has_animation_provenance,
+    normalize_image_for_storage,
+)
+from fish_harness.onebot.outbound import (
+    OneBotOutboundCodec,
+    PeerBotTargetError,
+    build_member_aliases,
+    convert_text_mentions,
+    merge_adjacent_mentions,
+    sanitize_outbound_text,
+    validate_outbound_targets,
+)
+from fish_harness.onebot.qq_face_map import (
+    QQ_FACE_DESCRIPTIONS,
+    describe_qq_face,
+    find_qq_face_id_by_name,
+)
+from fish_harness.onebot.transport import (
+    OneBotConnectionConfig,
+    QQHeartbeatMonitor,
+    QQTransportClient,
+)
+
+
+logger = logging.getLogger("fish_harness.onebot.gateway")
+
+
+def connection_config_from_harness(config: HarnessConfig) -> OneBotConnectionConfig:
+    """Build :class:`OneBotConnectionConfig` cleanly from :class:`HarnessConfig`."""
+    parsed = urlsplit(config.onebot.ws_url)
+    host = parsed.hostname or "127.0.0.1"
+    port = parsed.port or 3001
+    return OneBotConnectionConfig(
+        host=host,
+        port=port,
+        token=config.get_onebot_token(),
+        bot_qq=config.bot_qq,
+        action_timeout_sec=config.onebot.action_timeout_s,
+        reconnect_delay_sec=config.onebot.reconnect_delay_s,
+        heartbeat_interval_sec=config.onebot.heartbeat_interval_s,
+    )
+
+
+class OneBotGateway:
+    """High-level OneBot v11 facade wiring transport, actions, ASR, media, inbound & outbound."""
+
+    def __init__(
+        self,
+        config: HarnessConfig,
+        *,
+        on_inbound_event: Optional[Callable[[InboundEvent], Awaitable[None]]] = None,
+        on_identity_mismatch: Optional[Callable[[str, str, str], Awaitable[None]]] = None,
+        emoji_path_resolver: Optional[Callable[[str], Optional[Path]]] = None,
+        ws_connector: Optional[Callable[[str, Dict[str, str], Optional[float]], Any]] = None,
+        log: Optional[logging.Logger] = None,
+    ) -> None:
+        self._config = config
+        self._logger = log or logger
+        self._on_inbound_event = on_inbound_event
+
+        conn_cfg = connection_config_from_harness(config)
+        self.transport = QQTransportClient(
+            conn_cfg,
+            on_payload=self._handle_raw_payload,
+            on_identity_mismatch=on_identity_mismatch,
+            ws_connector=ws_connector,
+            log=self._logger,
+        )
+        self.actions = OneBotActions(
+            self.transport,
+            outbound_enabled=config.outbound_enabled,
+            log=self._logger,
+        )
+        self.media_resolver = MediaResolver(
+            get_image_fn=self.actions.get_image,
+            log=self._logger,
+        )
+
+        # Configure optional OpenAI-compatible ASR when active in config.
+        self.asr: Optional[OpenAIASRClient] = None
+        if config.asr.is_active:
+            try:
+                self.asr = OpenAIASRClient(
+                    api_key=config.asr.get_api_key(),
+                    model=config.asr.model or DEFAULT_ASR_MODEL,
+                    base_url=config.asr.base_url or DEFAULT_ASR_BASE_URL,
+                    allowed_models=config.asr.allowed_models or None,
+                    allowed_base_urls=config.asr.allowed_base_urls or None,
+                    timeout_sec=config.asr.timeout_s,
+                    enabled=True,
+                    bypass_proxy=config.asr.bypass_proxy,
+                    log=self._logger,
+                )
+            except ASRPolicyError as exc:
+                self._logger.error("Disabling ASR due to policy violation: %s", exc)
+                self.asr = None
+
+        self.quote_cache = QuotePreviewCache()
+        self.inbound = OneBotInboundCodec(
+            config,
+            self.actions,
+            media_resolver=self.media_resolver,
+            asr=self.asr,
+            quote_cache=self.quote_cache,
+            media_cache_dir=config.media_cache_dir,
+            log=self._logger,
+        )
+        self.outbound = OneBotOutboundCodec(
+            self.actions,
+            quote_cache=self.quote_cache,
+            emoji_path_resolver=emoji_path_resolver,
+            log=self._logger,
+        )
+
+    @property
+    def outbound_enabled(self) -> bool:
+        return self.actions.outbound_enabled
+
+    @outbound_enabled.setter
+    def outbound_enabled(self, value: bool) -> None:
+        self.actions.outbound_enabled = bool(value)
+
+    async def start(self) -> None:
+        await self.transport.start()
+
+    async def stop(self) -> None:
+        await self.transport.stop()
+
+    def status_snapshot(self) -> Dict[str, Any]:
+        snap = self.transport.status_snapshot()
+        snap["outbound_enabled"] = self.actions.outbound_enabled
+        snap["dry_run_count"] = len(self.actions.dry_run_log)
+        snap["quote_cache_size"] = len(self.quote_cache)
+        snap["asr_enabled"] = bool(self.asr and self.asr.enabled)
+        return snap
+
+    def is_allowed_outbound_session(self, session_key: SessionKey) -> bool:
+        """Defense-in-depth allowlist check for outbound delivery targets (D2)."""
+        return self.inbound.is_allowed_session(session_key, for_outbound=True)
+
+    async def send_bubble(
+        self,
+        session_key: SessionKey,
+        bubble: BubbleSpec,
+        *,
+        bubble_index: int = 0,
+        peer_bot_ids: Optional[Iterable[str]] = None,
+        peer_bot_msg_ids: Iterable[str] = (),
+        member_aliases: Optional[Mapping[str, str]] = None,
+        emoji_path_resolver: Optional[Callable[[str], Optional[Path]]] = None,
+    ) -> DeliveryReceipt:
+        if not self.is_allowed_outbound_session(session_key):
+            self._logger.warning(
+                "Blocked outbound bubble to unapproved session %s",
+                session_key.canonical,
+            )
+            return DeliveryReceipt(
+                bubble_index=bubble_index,
+                status="blocked",
+                text_preview=sanitize_outbound_text(bubble.text)[:120],
+                error="session_not_allowed",
+                timestamp=time.time(),
+            )
+        effective_peer_bots = (
+            set(peer_bot_ids)
+            if peer_bot_ids is not None
+            else (
+                self._config.peer_bot_ids_for_group(session_key.chat_id)
+                if session_key.is_group
+                else self._config.all_peer_bot_ids()
+            )
+        )
+        return await self.outbound.send_bubble(
+            session_key,
+            bubble,
+            bubble_index=bubble_index,
+            peer_bot_ids=effective_peer_bots,
+            peer_bot_msg_ids=peer_bot_msg_ids,
+            member_aliases=member_aliases,
+            emoji_path_resolver=emoji_path_resolver,
+        )
+
+    async def deliver_bubble(
+        self,
+        session_key: SessionKey,
+        bubble: BubbleSpec,
+        outbound_enabled: bool,
+    ) -> DeliveryReceipt:
+        """BubbleSenderFn-compatible adapter for ``engine.sq_eq.OutboundDeliveryWorker``."""
+        if not self.is_allowed_outbound_session(session_key):
+            self._logger.warning(
+                "Blocked outbound deliver_bubble to unapproved session %s",
+                session_key.canonical,
+            )
+            return DeliveryReceipt(
+                bubble_index=0,
+                status="blocked",
+                text_preview=sanitize_outbound_text(bubble.text)[:120],
+                error="session_not_allowed",
+                timestamp=time.time(),
+            )
+        if not outbound_enabled and self.actions.outbound_enabled:
+            dry_actions = OneBotActions(self.transport, outbound_enabled=False, log=self._logger)
+            dry_outbound = OneBotOutboundCodec(
+                dry_actions,
+                quote_cache=self.quote_cache,
+                emoji_path_resolver=self.outbound._emoji_path_resolver,
+                log=self._logger,
+            )
+            effective_peer_bots = (
+                self._config.peer_bot_ids_for_group(session_key.chat_id)
+                if session_key.is_group
+                else self._config.all_peer_bot_ids()
+            )
+            return await dry_outbound.send_bubble(
+                session_key,
+                bubble,
+                peer_bot_ids=effective_peer_bots,
+            )
+        return await self.send_bubble(session_key, bubble)
+
+    async def _handle_raw_payload(self, payload: Dict[str, Any]) -> None:
+        if payload.get("post_type") != "message":
+            return
+        if not self.inbound.is_allowed_raw_payload(payload):
+            return
+        event = await self.inbound.decode_message_event(payload)
+        if event is None:
+            return
+        if not self.inbound.is_allowed_session(
+            event.session_key,
+            event.sender_id,
+            mentions_bot=event.mentions_bot,
+            for_outbound=False,
+        ):
+            return
+        if self._on_inbound_event is not None:
+            await self._on_inbound_event(event)
+
+
+__all__ = [
+    "ASRClient",
+    "ASRError",
+    "ASRPolicyError",
+    "AnimationStoryboard",
+    "DEFAULT_ASR_BASE_URL",
+    "DEFAULT_ASR_MODEL",
+    "DryRunReceipt",
+    "MUTATING_OUTBOUND_ACTIONS",
+    "MediaResolver",
+    "NormalizedImage",
+    "OneBotActionError",
+    "OneBotActions",
+    "OneBotConnectionConfig",
+    "OneBotGateway",
+    "OneBotInboundCodec",
+    "OneBotOutboundCodec",
+    "OpenAIASRClient",
+    "OutboundBlockedError",
+    "PeerBotTargetError",
+    "QQHeartbeatMonitor",
+    "QQTransportClient",
+    "QQ_FACE_DESCRIPTIONS",
+    "QuotePreviewCache",
+    "build_animation_storyboard",
+    "build_member_aliases",
+    "connection_config_from_harness",
+    "convert_text_mentions",
+    "describe_qq_face",
+    "detect_image_mime",
+    "find_qq_face_id_by_name",
+    "has_animation_provenance",
+    "merge_adjacent_mentions",
+    "normalize_image_for_storage",
+    "sanitize_outbound_text",
+    "validate_asr_policy",
+    "validate_outbound_targets",
+]
