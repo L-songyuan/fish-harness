@@ -13,10 +13,12 @@ from fish_harness.engine.sleep_time import (
     SleepTimeDaemon,
 )
 from fish_harness.engine.sq_eq import (
+    ForwardSenderFn,
     OutboundDeliveryWorker,
     SessionActor,
     SessionManager,
     evaluate_pre_gate,
+    should_deliver_as_forward,
 )
 from fish_harness.engine.surface import (
     CompactionManager,
@@ -32,6 +34,7 @@ __all__ = [
     "AgentLoop",
     "CompactionManager",
     "ConsolidationPayload",
+    "ForwardSenderFn",
     "InMemoryEventStore",
     "OutboundDeliveryWorker",
     "SessionActor",
@@ -45,5 +48,6 @@ __all__ = [
     "estimate_text_tokens",
     "evaluate_pre_gate",
     "format_pinned_memory_block",
+    "should_deliver_as_forward",
     "validate_and_repair_surface_messages",
 ]

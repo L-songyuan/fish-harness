@@ -19,6 +19,7 @@ from fish_harness.types import (
     InboundEvent,
     SessionEvent,
     SessionKey,
+    strip_internal_tags,
 )
 
 logger = logging.getLogger("fish_harness.engine.sq_eq")
@@ -63,6 +64,56 @@ BubbleSenderFn = Callable[
     [SessionKey, BubbleSpec, bool],
     Awaitable[DeliveryReceipt],
 ]
+
+ForwardSenderFn = Callable[
+    [SessionKey, Sequence[BubbleSpec], str | None, bool],
+    Awaitable[DeliveryReceipt],
+]
+
+
+def _is_voice_bubble(bubble: BubbleSpec) -> bool:
+    return bool(bubble.voice_bytes or bubble.voice_path)
+
+
+def should_deliver_as_forward(
+    bubbles: Sequence[BubbleSpec],
+    config: HarnessConfig,
+) -> bool:
+    """Return True when bubbles should be packed into ONE merged QQ forward card."""
+    if not getattr(config, "long_reply_forward_enabled", True):
+        return False
+
+    eligible: list[tuple[BubbleSpec, str]] = []
+    for bubble in bubbles:
+        if _is_voice_bubble(bubble):
+            continue
+        cleaned = strip_internal_tags(bubble.text)
+        if cleaned or bubble.image_path or bubble.emoji_id:
+            eligible.append((bubble, cleaned))
+
+    if not eligible:
+        return False
+
+    if any(b.as_forward for b, _ in eligible):
+        return True
+
+    total_chars = sum(len(cleaned) for _, cleaned in eligible)
+    text_bubble_count = sum(1 for _, cleaned in eligible if cleaned)
+    total_lines = sum(
+        len([ln for ln in cleaned.splitlines() if ln.strip()])
+        for _, cleaned in eligible
+        if cleaned
+    )
+
+    char_threshold = max(1, int(getattr(config, "long_reply_forward_char_threshold", 360)))
+    bubble_threshold = max(1, int(getattr(config, "long_reply_forward_bubble_threshold", 5)))
+    line_threshold = max(1, int(getattr(config, "long_reply_forward_line_threshold", 10)))
+
+    return (
+        total_chars >= char_threshold
+        or text_bubble_count >= bubble_threshold
+        or total_lines >= line_threshold
+    )
 
 
 @dataclass(frozen=True)
@@ -180,6 +231,26 @@ async def _default_shadow_sender(
     )
 
 
+async def _default_shadow_forward_sender(
+    session_key: SessionKey,
+    bubbles: Sequence[BubbleSpec],
+    title: str | None,
+    outbound_enabled: bool,
+) -> DeliveryReceipt:
+    """Safe default merged-forward sender when no OneBot gateway is attached."""
+    del session_key
+    eff_title = title or next((b.forward_title for b in bubbles if b.forward_title), None) or "详细回复"
+    return DeliveryReceipt(
+        bubble_index=0,
+        status="dry_run" if not outbound_enabled else "sent",
+        msg_id=None,
+        text_preview=f"[合并转发:{eff_title}]"[:120],
+        timestamp=time.time(),
+        mode="forward",
+        node_count=len(bubbles),
+    )
+
+
 @dataclass
 class DeliveryOutcome:
     """Exact committed result of an EQ outbound delivery job."""
@@ -197,11 +268,18 @@ class OutboundDeliveryWorker:
         config: HarnessConfig,
         sender: BubbleSenderFn | None = None,
         *,
+        forward_sender: ForwardSenderFn | None = None,
         sleep_fn: Callable[[float], Awaitable[None]] | None = None,
         pre_first_bubble_delay_s: float = 0.0,
     ) -> None:
         self.config = config
         self.sender: BubbleSenderFn = sender or _default_shadow_sender
+        if forward_sender is not None:
+            self.forward_sender: ForwardSenderFn | None = forward_sender
+        elif sender is None:
+            self.forward_sender = _default_shadow_forward_sender
+        else:
+            self.forward_sender = None
         self._sleep_fn = sleep_fn or asyncio.sleep
         self.pre_first_bubble_delay_s = max(0.0, float(pre_first_bubble_delay_s))
 
@@ -237,6 +315,80 @@ class OutboundDeliveryWorker:
                     except BaseException:
                         pass
 
+    def _inter_bubble_delay_s(self) -> float:
+        return random.uniform(
+            min(self.config.bubble_delay_min_s, self.config.bubble_delay_max_s),
+            max(self.config.bubble_delay_min_s, self.config.bubble_delay_max_s),
+        )
+
+    async def _deliver_bubbles_normally(
+        self,
+        session_key: SessionKey,
+        bubbles: Sequence[BubbleSpec],
+        *,
+        outbound_enabled: bool,
+        abort_event: asyncio.Event,
+        on_first_shipped: Callable[[], None] | None = None,
+        start_index: int = 0,
+        skip_first_delay: bool = False,
+        use_inter_bubble_delay_on_first: bool = False,
+    ) -> tuple[list[DeliveryReceipt], bool, bool]:
+        receipts: list[DeliveryReceipt] = []
+        first_shipped = False
+        aborted = False
+
+        for offset, bubble in enumerate(bubbles):
+            bubble_idx = start_index + offset
+            if offset == 0:
+                if skip_first_delay:
+                    delay_s = 0.0
+                elif use_inter_bubble_delay_on_first:
+                    delay_s = self._inter_bubble_delay_s()
+                else:
+                    delay_s = self.pre_first_bubble_delay_s
+            else:
+                delay_s = self._inter_bubble_delay_s()
+
+            if await self._interruptible_delay(delay_s, abort_event):
+                aborted = True
+                for rem_offset in range(offset, len(bubbles)):
+                    receipts.append(
+                        DeliveryReceipt(
+                            bubble_index=start_index + rem_offset,
+                            status="aborted",
+                            text_preview=bubbles[rem_offset].text[:120],
+                            timestamp=time.time(),
+                        )
+                    )
+                break
+
+            if offset == 0 and on_first_shipped is not None:
+                on_first_shipped()
+
+            try:
+                raw_receipt = await self.sender(session_key, bubble, outbound_enabled)
+                receipt = raw_receipt.model_copy(
+                    update={
+                        "bubble_index": bubble_idx,
+                        "text_preview": raw_receipt.text_preview or bubble.text[:120],
+                        "timestamp": raw_receipt.timestamp or time.time(),
+                    }
+                )
+            except Exception as exc:
+                receipt = DeliveryReceipt(
+                    bubble_index=bubble_idx,
+                    status="failed",
+                    text_preview=bubble.text[:120],
+                    error=f"{type(exc).__name__}: {exc}",
+                    timestamp=time.time(),
+                )
+
+            receipts.append(receipt)
+            if offset == 0 and receipt.status in ("sent", "dry_run"):
+                first_shipped = True
+
+        return receipts, first_shipped, aborted
+
     async def deliver(
         self,
         session_key: SessionKey,
@@ -246,65 +398,145 @@ class OutboundDeliveryWorker:
         abort_event: asyncio.Event,
         on_first_shipped: Callable[[], None] | None = None,
     ) -> DeliveryOutcome:
-        """Deliver bubbles with natural human pacing, supporting pre/post-bubble-0 abort."""
-        receipts: list[DeliveryReceipt] = []
-        first_shipped = False
-        aborted = False
-
+        """Deliver bubbles with natural human pacing or ONE merged forward card for long replies."""
         if not bubbles:
             return DeliveryOutcome(receipts=[], first_bubble_shipped=False, aborted=False)
 
-        for idx, bubble in enumerate(bubbles):
-            delay_s = (
-                self.pre_first_bubble_delay_s
-                if idx == 0
-                else random.uniform(
-                    min(self.config.bubble_delay_min_s, self.config.bubble_delay_max_s),
-                    max(self.config.bubble_delay_min_s, self.config.bubble_delay_max_s),
-                )
-            )
-            if await self._interruptible_delay(delay_s, abort_event):
-                aborted = True
-                for rem_idx in range(idx, len(bubbles)):
-                    receipts.append(
-                        DeliveryReceipt(
-                            bubble_index=rem_idx,
-                            status="aborted",
-                            text_preview=bubbles[rem_idx].text[:120],
-                            timestamp=time.time(),
-                        )
-                    )
-                break
+        if self.forward_sender is not None and should_deliver_as_forward(bubbles, self.config):
+            eligible_bubbles = [b for b in bubbles if not _is_voice_bubble(b)]
+            voice_bubbles = [b for b in bubbles if _is_voice_bubble(b)]
 
-            if idx == 0 and on_first_shipped is not None:
+            if await self._interruptible_delay(self.pre_first_bubble_delay_s, abort_event):
+                aborted_receipts = [
+                    DeliveryReceipt(
+                        bubble_index=idx,
+                        status="aborted",
+                        text_preview=b.text[:120],
+                        timestamp=time.time(),
+                    )
+                    for idx, b in enumerate(bubbles)
+                ]
+                return DeliveryOutcome(
+                    receipts=aborted_receipts,
+                    first_bubble_shipped=False,
+                    aborted=True,
+                )
+
+            if on_first_shipped is not None:
                 on_first_shipped()
 
+            forward_title = next((b.forward_title for b in eligible_bubbles if b.forward_title), None)
             try:
-                raw_receipt = await self.sender(session_key, bubble, outbound_enabled)
-                receipt = raw_receipt.model_copy(
-                    update={
-                        "bubble_index": idx,
-                        "text_preview": raw_receipt.text_preview or bubble.text[:120],
-                        "timestamp": raw_receipt.timestamp or time.time(),
-                    }
+                raw_fwd = await self.forward_sender(
+                    session_key,
+                    eligible_bubbles,
+                    forward_title,
+                    outbound_enabled,
                 )
             except Exception as exc:
-                receipt = DeliveryReceipt(
-                    bubble_index=idx,
+                raw_fwd = DeliveryReceipt(
+                    bubble_index=0,
                     status="failed",
-                    text_preview=bubble.text[:120],
+                    text_preview=(forward_title or (eligible_bubbles[0].text if eligible_bubbles else ""))[:120],
                     error=f"{type(exc).__name__}: {exc}",
                     timestamp=time.time(),
+                    mode="forward",
+                    node_count=0,
                 )
 
-            receipts.append(receipt)
-            if idx == 0 and receipt.status in ("sent", "dry_run"):
-                first_shipped = True
+            # Automatic graceful fallback if forward RPC failed — never drop the user's answer.
+            if raw_fwd.status == "failed":
+                logger.warning(
+                    "Merged forward delivery failed for %s (%s); falling back to normal bubble delivery",
+                    session_key.canonical,
+                    raw_fwd.error or "unknown",
+                )
+                fb_receipts, fb_first_shipped, fb_aborted = await self._deliver_bubbles_normally(
+                    session_key,
+                    bubbles,
+                    outbound_enabled=outbound_enabled,
+                    abort_event=abort_event,
+                    on_first_shipped=None,
+                    start_index=0,
+                    skip_first_delay=True,
+                )
+                return DeliveryOutcome(
+                    receipts=fb_receipts,
+                    first_bubble_shipped=fb_first_shipped,
+                    aborted=fb_aborted,
+                )
 
+            fwd_receipt = raw_fwd.model_copy(
+                update={
+                    "bubble_index": 0,
+                    "mode": "forward",
+                    "timestamp": raw_fwd.timestamp or time.time(),
+                }
+            )
+            receipts: list[DeliveryReceipt] = [fwd_receipt]
+            first_shipped = fwd_receipt.status in ("sent", "dry_run")
+            aborted = False
+
+            # Hard safety blocks (peer-bot target, wrong-account lock, unapproved session) fail closed.
+            if fwd_receipt.status == "blocked":
+                return DeliveryOutcome(
+                    receipts=receipts,
+                    first_bubble_shipped=False,
+                    aborted=False,
+                )
+
+            if voice_bubbles:
+                voice_receipts, voice_shipped, voice_aborted = await self._deliver_bubbles_normally(
+                    session_key,
+                    voice_bubbles,
+                    outbound_enabled=outbound_enabled,
+                    abort_event=abort_event,
+                    on_first_shipped=None,
+                    start_index=len(receipts),
+                    skip_first_delay=False,
+                    use_inter_bubble_delay_on_first=True,
+                )
+                receipts.extend(voice_receipts)
+                first_shipped = first_shipped or voice_shipped
+                aborted = voice_aborted
+
+            return DeliveryOutcome(
+                receipts=receipts,
+                first_bubble_shipped=first_shipped,
+                aborted=aborted,
+            )
+
+        receipts, first_shipped, aborted = await self._deliver_bubbles_normally(
+            session_key,
+            bubbles,
+            outbound_enabled=outbound_enabled,
+            abort_event=abort_event,
+            on_first_shipped=on_first_shipped,
+            start_index=0,
+            skip_first_delay=False,
+        )
         return DeliveryOutcome(
             receipts=receipts,
             first_bubble_shipped=first_shipped,
             aborted=aborted,
+        )
+
+    async def enqueue_and_deliver(
+        self,
+        session_key: SessionKey,
+        bubbles: Sequence[BubbleSpec],
+        *,
+        outbound_enabled: bool,
+        abort_event: asyncio.Event | None = None,
+        on_first_shipped: Callable[[], None] | None = None,
+    ) -> DeliveryOutcome:
+        """Convenience wrapper around :meth:`deliver` for direct EQ delivery calls."""
+        return await self.deliver(
+            session_key,
+            bubbles,
+            outbound_enabled=outbound_enabled,
+            abort_event=abort_event if abort_event is not None else asyncio.Event(),
+            on_first_shipped=on_first_shipped,
         )
 
 

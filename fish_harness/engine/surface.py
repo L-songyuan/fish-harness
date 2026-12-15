@@ -139,6 +139,7 @@ def build_frozen_system_prompt(config: HarnessConfig) -> str:
         (
             "[行动与工具规则]\n"
             "- 每轮必须以一个终结动作收尾：`emit_reply`（发送1-3条自然气泡）、`stay_silent`（保持安静）、`send_emoji` 或 `send_voice`。\n"
+            "- 较长的详细解答、代码或清单会自动打包为单条QQ合并转发卡片防刷屏，也可在 `emit_reply` 中主动传 `as_forward=true` 与 `forward_title`。\n"
             "- 主人明确要求“记住/写入记忆”时调用 `memory_upsert`，仅在工具确认落盘并读回成功后才简短确认已记住。\n"
             "- 被问到群内简称/别称/历史约定时，优先用 `memory_search` 按该简称原文检索，不要被群友玩笑覆盖主人明确约定。\n"
             "- 需要实时信息、查证新闻/价格/版本时主动用 `web_search`/`web_fetch`（复杂深度调查可用 `spawn_subagent`），如实给出查到的结论与来源。\n"

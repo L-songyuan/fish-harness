@@ -458,6 +458,11 @@ class EngineConfig(BaseModel):
     bubble_delay_min_s: float = 0.6
     bubble_delay_max_s: float = 2.2
     sleep_time_idle_seconds: float = 300.0
+    long_reply_forward_enabled: bool = True
+    long_reply_forward_char_threshold: int = 360
+    long_reply_forward_bubble_threshold: int = 5
+    long_reply_forward_line_threshold: int = 10
+    long_reply_forward_node_max_chars: int = 500
 
 
 # Mapping of legacy/convenience flat constructor kwargs -> (section_name, field_name)
@@ -518,6 +523,11 @@ _FLAT_FIELD_MAP: dict[str, tuple[str, str]] = {
     "bubble_delay_min_s": ("engine", "bubble_delay_min_s"),
     "bubble_delay_max_s": ("engine", "bubble_delay_max_s"),
     "sleep_time_idle_seconds": ("engine", "sleep_time_idle_seconds"),
+    "long_reply_forward_enabled": ("engine", "long_reply_forward_enabled"),
+    "long_reply_forward_char_threshold": ("engine", "long_reply_forward_char_threshold"),
+    "long_reply_forward_bubble_threshold": ("engine", "long_reply_forward_bubble_threshold"),
+    "long_reply_forward_line_threshold": ("engine", "long_reply_forward_line_threshold"),
+    "long_reply_forward_node_max_chars": ("engine", "long_reply_forward_node_max_chars"),
     # ASR shortcut
     "asr_enabled": ("asr", "enabled"),
     "asr_model": ("asr", "model"),
@@ -822,6 +832,26 @@ class HarnessConfig(BaseModel):
     @property
     def sleep_time_idle_seconds(self) -> float:
         return self.engine.sleep_time_idle_seconds
+
+    @property
+    def long_reply_forward_enabled(self) -> bool:
+        return self.engine.long_reply_forward_enabled
+
+    @property
+    def long_reply_forward_char_threshold(self) -> int:
+        return self.engine.long_reply_forward_char_threshold
+
+    @property
+    def long_reply_forward_bubble_threshold(self) -> int:
+        return self.engine.long_reply_forward_bubble_threshold
+
+    @property
+    def long_reply_forward_line_threshold(self) -> int:
+        return self.engine.long_reply_forward_line_threshold
+
+    @property
+    def long_reply_forward_node_max_chars(self) -> int:
+        return self.engine.long_reply_forward_node_max_chars
 
     def get_onebot_token(self) -> str:
         return self.onebot.get_access_token()
@@ -1174,4 +1204,9 @@ ambient_rate_max_turns = 4
 bubble_delay_min_s = 0.6
 bubble_delay_max_s = 2.2
 sleep_time_idle_seconds = 300.0
+long_reply_forward_enabled = true
+long_reply_forward_char_threshold = 360
+long_reply_forward_bubble_threshold = 5
+long_reply_forward_line_threshold = 10
+long_reply_forward_node_max_chars = 500
 """

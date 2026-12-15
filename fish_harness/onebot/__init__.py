@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, Awaitable, Callable, Dict, Iterable, Mapping, Optional
+from typing import Any, Awaitable, Callable, Dict, Iterable, Mapping, Optional, Sequence
 from urllib.parse import urlsplit
 import asyncio
 import logging
@@ -43,8 +43,10 @@ from fish_harness.onebot.outbound import (
     PeerBotTargetError,
     build_member_aliases,
     convert_text_mentions,
+    encode_forward_nodes,
     merge_adjacent_mentions,
     sanitize_outbound_text,
+    split_text_for_forward_nodes,
     validate_outbound_targets,
 )
 from fish_harness.onebot.qq_face_map import (
@@ -258,6 +260,70 @@ class OneBotGateway:
             )
         return await self.send_bubble(session_key, bubble)
 
+    async def deliver_forward_bubbles(
+        self,
+        session_key: SessionKey,
+        bubbles: Sequence[BubbleSpec],
+        *,
+        title: Optional[str] = None,
+        outbound_enabled: Optional[bool] = None,
+        peer_bot_ids: Optional[Iterable[str]] = None,
+        peer_bot_msg_ids: Iterable[str] = (),
+        member_aliases: Optional[Mapping[str, str]] = None,
+        emoji_path_resolver: Optional[Callable[[str], Optional[Path]]] = None,
+    ) -> DeliveryReceipt:
+        """Deliver eligible bubbles as ONE merged QQ forward card with triple safety gates."""
+        if not self.is_allowed_outbound_session(session_key):
+            self._logger.warning(
+                "Blocked outbound forward message to unapproved session %s",
+                session_key.canonical,
+            )
+            raw_preview = title or (bubbles[0].text if bubbles else "")
+            return DeliveryReceipt(
+                bubble_index=0,
+                status="blocked",
+                text_preview=sanitize_outbound_text(raw_preview)[:120],
+                error="session_not_allowed",
+                timestamp=time.time(),
+                mode="forward",
+                node_count=0,
+            )
+
+        effective_peer_bots = (
+            set(peer_bot_ids)
+            if peer_bot_ids is not None
+            else (
+                self._config.peer_bot_ids_for_group(session_key.chat_id)
+                if session_key.is_group
+                else self._config.all_peer_bot_ids()
+            )
+        )
+
+        # Dual shadow/live gate: caller can force dry-run even while gateway is live,
+        # while a shadow-mode gateway ALWAYS intercepts inside self.actions.
+        codec = self.outbound
+        if outbound_enabled is False and self.actions.outbound_enabled:
+            dry_actions = OneBotActions(self.transport, outbound_enabled=False, log=self._logger)
+            codec = OneBotOutboundCodec(
+                dry_actions,
+                quote_cache=self.quote_cache,
+                emoji_path_resolver=emoji_path_resolver or self.outbound._emoji_path_resolver,
+                log=self._logger,
+            )
+
+        return await codec.send_forward_bubbles(
+            session_key,
+            bubbles,
+            bot_qq=self._config.bot_qq,
+            nickname=self._config.nickname,
+            title=title,
+            node_max_chars=self._config.long_reply_forward_node_max_chars,
+            peer_bot_ids=effective_peer_bots,
+            peer_bot_msg_ids=peer_bot_msg_ids,
+            member_aliases=member_aliases,
+            emoji_path_resolver=emoji_path_resolver,
+        )
+
     @staticmethod
     def _raw_payload_session_key(payload: Mapping[str, Any]) -> Optional[str]:
         msg_type = str(payload.get("message_type") or "").strip().lower()
@@ -331,11 +397,13 @@ __all__ = [
     "convert_text_mentions",
     "describe_qq_face",
     "detect_image_mime",
+    "encode_forward_nodes",
     "find_qq_face_id_by_name",
     "has_animation_provenance",
     "merge_adjacent_mentions",
     "normalize_image_for_storage",
     "sanitize_outbound_text",
+    "split_text_for_forward_nodes",
     "validate_asr_policy",
     "validate_outbound_targets",
 ]

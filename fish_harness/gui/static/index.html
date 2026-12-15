@@ -1767,21 +1767,31 @@
         html += `<div class="chat-bubble-silent">保持沉默 (${esc(t.action_taken || 'stay_silent')}) — 未发送气泡</div>`;
       } else {
         const receipts = Array.isArray(t.delivery_receipts) ? t.delivery_receipts : [];
+        const forwardReceipt = receipts.find(r => r && r.mode === 'forward');
+        const hasForward = Boolean(forwardReceipt) || bubbles.some(b => b && b.as_forward);
         const deliveredCnt = Number(t.bubbles_delivered || 0);
-        const deliveryBadgeClass = deliveredCnt >= bubbles.length ? 'badge-emerald' : (deliveredCnt > 0 ? 'badge-amber' : 'badge-rose');
+        const forwardDelivered = Boolean(forwardReceipt && (forwardReceipt.status === 'sent' || forwardReceipt.status === 'dry_run'));
+        const deliveryBadgeClass = (forwardDelivered || deliveredCnt >= bubbles.length) ? 'badge-emerald' : (deliveredCnt > 0 ? 'badge-amber' : 'badge-rose');
+        const forwardNodeLabel = forwardReceipt && forwardReceipt.node_count ? `合并转发 · ${forwardReceipt.node_count}段` : '合并转发';
         html += `<div class="stack" style="gap:8px;">` + bubbles.map((b, i) => {
-          const rec = receipts.find(r => Number(r && r.bubble_index) === i);
+          const rec = receipts.find(r => Number(r && r.bubble_index) === i) || (i === 0 ? forwardReceipt : null);
+          const recIsForward = Boolean((rec && rec.mode === 'forward') || (i === 0 && hasForward));
           const recErr = (rec && rec.status && rec.status !== 'sent' && rec.status !== 'dry_run')
             ? `<span class="badge badge-rose">投递失败: ${esc(rec.status)}${rec.error ? ' · ' + esc(rec.error) : ''}</span>`
             : '';
+          const deliveryLabel = forwardDelivered
+            ? '已合并转发'
+            : `已投递 (${deliveredCnt}/${bubbles.length})`;
           return `
           <div class="bubble-chip">
             <div class="flex" style="margin-bottom:4px;">
               <span class="badge badge-cyan">气泡 ${i + 1}</span>
+              ${recIsForward ? `<span class="badge badge-violet">${esc(forwardNodeLabel)}</span>` : ''}
+              ${b.forward_title && i === 0 ? `<span class="badge badge-slate">${esc(b.forward_title)}</span>` : ''}
               ${b.quote_msg_id ? `<span class="badge badge-slate">引用 #${esc(b.quote_msg_id)}</span>` : ''}
               ${(b.at_user_ids && b.at_user_ids.length) ? `<span class="badge badge-amber">@${esc(b.at_user_ids.join(', @'))}</span>` : ''}
               ${b.emoji_id ? `<span class="badge badge-violet">表情 ${esc(b.emoji_id.slice(0, 10))}</span>` : ''}
-              ${t.shadow_mode ? '<span class="badge badge-amber">SHADOW DRY-RUN</span>' : `<span class="badge ${deliveryBadgeClass}">已投递 (${deliveredCnt}/${bubbles.length})</span>`}
+              ${t.shadow_mode ? '<span class="badge badge-amber">SHADOW DRY-RUN</span>' : `<span class="badge ${deliveryBadgeClass}">${deliveryLabel}</span>`}
               ${recErr}
             </div>
             <div>${esc(b.text || (b.emoji_id ? '[表情包]' : '[媒体消息]'))}</div>
@@ -1819,6 +1829,9 @@
           ? t.kv_cache_hit_rate
           : (t.prompt_tokens ? (t.cached_tokens || 0) / t.prompt_tokens : 0);
         const collapsed = idx > 2 ? 'collapsed' : '';
+        const traceReceipts = Array.isArray(t.delivery_receipts) ? t.delivery_receipts : [];
+        const traceFwd = traceReceipts.find(r => r && r.mode === 'forward');
+        const traceHasFwd = Boolean(traceFwd) || (Array.isArray(t.bubbles_emitted) && t.bubbles_emitted.some(b => b && b.as_forward));
         return `
           <article class="trace-card ${collapsed}" id="trace-${esc(t.trace_id)}">
             <div class="trace-head" onclick="this.parentElement.classList.toggle('collapsed')">
@@ -1826,6 +1839,7 @@
                 <span class="badge badge-cyan">${esc(t.session_key)}</span>
                 <span class="badge badge-slate">${esc(t.trigger_reason || 'inbound')}</span>
                 <span class="badge ${actionBadgeClass(t.action_taken)}">${esc(t.action_taken || 'done')}</span>
+                ${traceHasFwd ? `<span class="badge badge-violet">合并转发${traceFwd && traceFwd.node_count ? ` · ${traceFwd.node_count}段` : ''}</span>` : ''}
                 ${t.shadow_mode ? '<span class="badge badge-amber">SHADOW DRY-RUN</span>' : ''}
                 ${t.error ? '<span class="badge badge-rose">ERR</span>' : ''}
               </div>

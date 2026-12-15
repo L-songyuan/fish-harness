@@ -372,8 +372,15 @@ def register_action_tools(
             raw_bubbles = [{"text": args["text"]}]
         if not isinstance(raw_bubbles, list) or not raw_bubbles:
             return _err("emit_reply", "invalid_bubbles", "bubbles must be a non-empty list of bubble objects")
-        if len(raw_bubbles) > 6:
-            return _err("emit_reply", "too_many_bubbles", "emit_reply supports at most 6 bubbles per turn")
+        top_as_forward = bool(args.get("as_forward", False))
+        top_forward_title = strip_internal_tags(str(args.get("forward_title") or "")).strip()[:60] or None
+        max_bubbles_allowed = 12 if (top_as_forward or config.long_reply_forward_enabled) else 6
+        if len(raw_bubbles) > max_bubbles_allowed:
+            return _err(
+                "emit_reply",
+                "too_many_bubbles",
+                f"emit_reply supports at most {max_bubbles_allowed} bubbles per turn",
+            )
 
         validated: list[BubbleSpec] = []
         deduped_delivered_image = False
@@ -448,6 +455,10 @@ def register_action_tools(
             if not clean_text and not emoji_id and not image_path:
                 continue
 
+            b_as_forward = bool(item.get("as_forward", False)) or top_as_forward
+            raw_b_title = strip_internal_tags(str(item.get("forward_title") or "")).strip()[:60] or None
+            b_forward_title = raw_b_title or top_forward_title
+
             validated.append(
                 BubbleSpec(
                     text=clean_text,
@@ -455,6 +466,8 @@ def register_action_tools(
                     at_user_ids=at_ids,
                     emoji_id=emoji_id,
                     image_path=image_path,
+                    as_forward=b_as_forward,
+                    forward_title=b_forward_title,
                 )
             )
 
@@ -489,6 +502,8 @@ def register_action_tools(
                 "All bubbles were empty after stripping internal tags. Provide natural text or call stay_silent.",
             )
 
+        any_forward = any(b.as_forward for b in validated)
+        eff_title = top_forward_title or next((b.forward_title for b in validated if b.forward_title), None)
         return ToolExecutionResult(
             tool_call_id="",
             name="emit_reply",
@@ -496,6 +511,8 @@ def register_action_tools(
                 {
                     "ok": True,
                     "queued_bubbles": len(validated),
+                    "as_forward": any_forward,
+                    "forward_title": eff_title,
                     "outbound_enabled": ctx.outbound_enabled,
                     "dry_run": not ctx.outbound_enabled,
                 },
@@ -506,6 +523,8 @@ def register_action_tools(
             terminal_action="emit_reply",
             payload={
                 "bubbles": [b.model_dump() for b in validated],
+                "as_forward": any_forward,
+                "forward_title": eff_title,
                 "outbound_enabled": ctx.outbound_enabled,
                 "dry_run": not ctx.outbound_enabled,
             },
@@ -515,7 +534,8 @@ def register_action_tools(
         LLMToolSpec(
             name="emit_reply",
             description=(
-                "终结动作：发送1到3条自然简短的QQ聊天气泡（禁止包含内部XML标签，禁止@或引用其他机器人）。"
+                "终结动作：发送1到3条自然简短的QQ聊天气泡（禁止包含内部XML标签，禁止@或引用其他机器人）；"
+                "较长的教程、代码或清单可传 as_forward=true 打包为单条QQ合并转发卡片防刷屏。"
             ),
             parameters={
                 "type": "object",
@@ -542,7 +562,15 @@ def register_action_tools(
                             },
                             "required": ["text"],
                         },
-                    }
+                    },
+                    "as_forward": {
+                        "type": "boolean",
+                        "description": "可选：设为 true 时将本轮回复打包为单条QQ合并转发卡片（适合长说明、代码、分步教程防刷屏）",
+                    },
+                    "forward_title": {
+                        "type": "string",
+                        "description": "可选：合并转发卡片标题（如“Python异步用法说明”，不填则自动生成）",
+                    },
                 },
                 "required": ["bubbles"],
             },

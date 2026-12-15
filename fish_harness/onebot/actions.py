@@ -240,6 +240,56 @@ class OneBotActions:
             {"user_id": uid, "message": [dict(seg) for seg in message]},
         )
 
+    async def send_group_forward_msg(
+        self,
+        group_id: int | str,
+        messages: Sequence[Mapping[str, Any]],
+        *,
+        prompt: Optional[str] = None,
+        summary: Optional[str] = None,
+        source: Optional[str] = None,
+        news: Optional[Sequence[Mapping[str, Any]]] = None,
+    ) -> Dict[str, Any]:
+        gid = _coerce_int_id(group_id, "group_id")
+        params: Dict[str, Any] = {
+            "group_id": gid,
+            "messages": [dict(node) for node in messages],
+        }
+        if prompt is not None:
+            params["prompt"] = str(prompt)
+        if summary is not None:
+            params["summary"] = str(summary)
+        if source is not None:
+            params["source"] = str(source)
+        if news is not None:
+            params["news"] = [dict(item) for item in news]
+        return await self._call_mutating_action("send_group_forward_msg", params)
+
+    async def send_private_forward_msg(
+        self,
+        user_id: int | str,
+        messages: Sequence[Mapping[str, Any]],
+        *,
+        prompt: Optional[str] = None,
+        summary: Optional[str] = None,
+        source: Optional[str] = None,
+        news: Optional[Sequence[Mapping[str, Any]]] = None,
+    ) -> Dict[str, Any]:
+        uid = _coerce_int_id(user_id, "user_id")
+        params: Dict[str, Any] = {
+            "user_id": uid,
+            "messages": [dict(node) for node in messages],
+        }
+        if prompt is not None:
+            params["prompt"] = str(prompt)
+        if summary is not None:
+            params["summary"] = str(summary)
+        if source is not None:
+            params["source"] = str(source)
+        if news is not None:
+            params["news"] = [dict(item) for item in news]
+        return await self._call_mutating_action("send_private_forward_msg", params)
+
     async def delete_msg(self, message_id: int | str) -> Dict[str, Any]:
         mid = _coerce_int_id(message_id, "message_id")
         return await self.call_action("delete_msg", {"message_id": mid})

@@ -47,13 +47,32 @@ def strip_internal_tags(text: str) -> str:
 
     Returns an empty string (fail-closed) when nothing meaningful remains.
     Never replaces empty/tag-only output with placeholder slang.
+    Preserves paragraph breaks (``\\n\\n``) and fenced code block indentation.
     """
     if not text:
         return ""
     cleaned = _INTERNAL_TAG_RE.sub("", text)
-    lines = [re.sub(r"[ \t]{2,}", " ", line).strip() for line in cleaned.splitlines()]
-    cleaned = "\n".join(line for line in lines if line).strip()
-    return cleaned
+    out_lines: list[str] = []
+    in_fence = False
+    for raw_line in cleaned.splitlines():
+        fence_marker = raw_line.strip().startswith("```")
+        if in_fence or fence_marker:
+            out_lines.append(raw_line.rstrip())
+            if fence_marker:
+                in_fence = not in_fence
+            continue
+        stripped = re.sub(r"[ \t]{2,}", " ", raw_line).strip()
+        if not stripped:
+            # Keep at most one blank line between non-empty paragraphs.
+            if out_lines and out_lines[-1] != "":
+                out_lines.append("")
+            continue
+        out_lines.append(stripped)
+    while out_lines and out_lines[0] == "":
+        out_lines.pop(0)
+    while out_lines and out_lines[-1] == "":
+        out_lines.pop()
+    return "\n".join(out_lines)
 
 
 class SessionKey(BaseModel):
@@ -430,6 +449,8 @@ class BubbleSpec(BaseModel):
     image_path: str | None = None
     voice_bytes: bytes | None = None
     voice_path: str | None = None
+    as_forward: bool = False
+    forward_title: str | None = None
 
     def to_trace_dict(self) -> dict[str, Any]:
         return {
@@ -439,11 +460,13 @@ class BubbleSpec(BaseModel):
             "emoji_id": self.emoji_id,
             "image_path": self.image_path,
             "has_voice": bool(self.voice_bytes or self.voice_path),
+            "as_forward": self.as_forward,
+            "forward_title": self.forward_title,
         }
 
 
 class DeliveryReceipt(BaseModel):
-    """Committed outbound delivery outcome for a single bubble."""
+    """Committed outbound delivery outcome for a single bubble or merged forward card."""
 
     bubble_index: int
     status: Literal["sent", "dry_run", "aborted", "failed", "blocked"]
@@ -451,6 +474,8 @@ class DeliveryReceipt(BaseModel):
     text_preview: str = ""
     error: str | None = None
     timestamp: float = 0.0
+    mode: Literal["normal", "forward"] = "normal"
+    node_count: int = 0
 
 
 class PinnedFact(BaseModel):

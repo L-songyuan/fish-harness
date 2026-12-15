@@ -9,7 +9,7 @@ import logging
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Dict, Optional, Sequence
 
 import uvicorn
 
@@ -32,7 +32,7 @@ from fish_harness.importers.maibot import MigrationReport, migrate_from_maibot
 from fish_harness.llm.embeddings import OpenAIEmbeddingClient
 from fish_harness.llm.provider import DeepSeekProvider
 from fish_harness.llm.scheduler import ProviderConcurrencyScheduler
-from fish_harness.onebot import OneBotGateway
+from fish_harness.onebot import OneBotGateway, PeerBotTargetError, encode_forward_nodes
 from fish_harness.store.db import HarnessDB
 from fish_harness.store.emoji_store import EmojiStore
 from fish_harness.store.events import SessionEventStore
@@ -181,6 +181,7 @@ class FishHarnessApp:
         self.delivery_worker = OutboundDeliveryWorker(
             self.config,
             sender=self._deliver_bubble,
+            forward_sender=self._deliver_forward_bubbles,
         )
         self.session_manager = SessionManager(
             self.config,
@@ -358,6 +359,86 @@ class FishHarnessApp:
             msg_id=f"local-dryrun-{uuid.uuid4().hex[:8]}",
             text_preview=bubble.text[:120],
             timestamp=time.time(),
+        )
+
+    async def _deliver_forward_bubbles(
+        self,
+        session_key: SessionKey,
+        bubbles: Sequence[BubbleSpec],
+        title: str | None,
+        outbound_enabled: bool,
+    ) -> DeliveryReceipt:
+        effective = bool(outbound_enabled and self.config.outbound_enabled)
+        if effective and not self._is_allowed_outbound_session(session_key):
+            logger.warning("Blocked live outbound forward message to unapproved session %s", session_key.canonical)
+            preview = title or (bubbles[0].text if bubbles else "")
+            return DeliveryReceipt(
+                bubble_index=0,
+                status="blocked",
+                msg_id=None,
+                text_preview=preview[:120],
+                error="session_not_allowed",
+                timestamp=time.time(),
+                mode="forward",
+                node_count=0,
+            )
+        if self.onebot_gateway is not None:
+            return await self.onebot_gateway.deliver_forward_bubbles(
+                session_key,
+                bubbles,
+                title=title,
+                outbound_enabled=effective,
+            )
+        peer_bot_ids = (
+            self.config.peer_bot_ids_for_group(session_key.chat_id)
+            if session_key.is_group
+            else self.config.all_peer_bot_ids()
+        )
+        try:
+            nodes = encode_forward_nodes(
+                bubbles,
+                bot_qq=self.config.bot_qq,
+                nickname=self.config.nickname,
+                node_max_chars=self.config.long_reply_forward_node_max_chars,
+                session_key=session_key,
+                peer_bot_ids=peer_bot_ids,
+                emoji_path_resolver=self.emoji_store.get_file_path,
+            )
+        except PeerBotTargetError as exc:
+            return DeliveryReceipt(
+                bubble_index=0,
+                status="blocked",
+                msg_id=None,
+                text_preview=(title or (bubbles[0].text if bubbles else ""))[:120],
+                error=str(exc),
+                timestamp=time.time(),
+                mode="forward",
+                node_count=0,
+            )
+        if not nodes:
+            return DeliveryReceipt(
+                bubble_index=0,
+                status="aborted",
+                msg_id=None,
+                text_preview="",
+                error="empty_after_sanitization",
+                timestamp=time.time(),
+                mode="forward",
+                node_count=0,
+            )
+        eff_title = (
+            title
+            or next((b.forward_title for b in bubbles if b.forward_title), None)
+            or f"{self.config.nickname}的详细回复"
+        )
+        return DeliveryReceipt(
+            bubble_index=0,
+            status="dry_run" if not effective else "sent",
+            msg_id=f"local-fwd-{uuid.uuid4().hex[:8]}",
+            text_preview=f"[合并转发:{eff_title}]"[:120],
+            timestamp=time.time(),
+            mode="forward",
+            node_count=len(nodes),
         )
 
     async def _send_generated_image(

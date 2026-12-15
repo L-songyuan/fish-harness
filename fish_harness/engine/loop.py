@@ -267,7 +267,8 @@ def _split_fallback_bubbles(cleaned: str, *, max_bubbles: int = 3) -> list[Bubbl
     if not parts:
         return []
     if len(parts) > max_bubbles:
-        parts = [*parts[: max_bubbles - 1], "\n".join(parts[max_bubbles - 1 :])]
+        joiner = "\n\n" if len(paragraphs) > 1 else "\n"
+        parts = [*parts[: max_bubbles - 1], joiner.join(parts[max_bubbles - 1 :])]
     return [BubbleSpec(text=p) for p in parts if p]
 
 
@@ -281,6 +282,8 @@ def _bubbles_from_terminal_result(
     bubbles: list[BubbleSpec] = []
 
     raw_bubbles = payload.get("bubbles")
+    top_as_forward = bool(payload.get("as_forward", False))
+    top_forward_title = strip_internal_tags(str(payload.get("forward_title") or "")).strip()[:60] or None
     if isinstance(raw_bubbles, list):
         for item in raw_bubbles:
             if isinstance(item, BubbleSpec):
@@ -291,7 +294,15 @@ def _bubbles_from_terminal_result(
                 continue
             cleaned_text = strip_internal_tags(spec.text)
             if cleaned_text or spec.emoji_id or spec.image_path or spec.voice_bytes or spec.voice_path:
-                bubbles.append(spec.model_copy(update={"text": cleaned_text}))
+                bubbles.append(
+                    spec.model_copy(
+                        update={
+                            "text": cleaned_text,
+                            "as_forward": bool(spec.as_forward or top_as_forward),
+                            "forward_title": spec.forward_title or top_forward_title,
+                        }
+                    )
+                )
         return bubbles
 
     if result.terminal_action == "send_emoji" and payload.get("emoji_id"):

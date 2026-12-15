@@ -10,7 +10,7 @@
 > **English Quick Overview**
 >
 > **FishHarness** is an Apache-2.0, single-brain social agent runtime for **OneBot v11 / QQ**, built natively for modern reasoning + multimodal + tool-calling models (such as DeepSeek-V4.1 and OpenAI-compatible endpoints). Instead of chaining 6–12 fragmented micro-LLM calls (`Planner → Memory Judge → VLM Captioner → Replyer → Critic`), FishHarness replaces the entire foreground pipeline with:
-> - A **zero-LLM deterministic Pre-Gate** (`SQ`/`EQ` actor queues, adaptive debounce, preemption/steering, peer-bot loop isolation),
+> - A **zero-LLM deterministic Pre-Gate** (`SQ`/`EQ` actor queues, adaptive debounce, preemption/steering, peer-bot loop isolation, and **automatic anti-spam merged forward cards** for long replies),
 > - A **Token-0 frozen single-brain loop** with append-only `SessionEvent` logs, **85–92% warm KV-Cache hit rates**, native `reasoning_content` replay, and **<=8-frame MSE animated GIF/WebP/APNG storyboards**,
 > - **Frozen parallel read-only tools** (hybrid SQLite FTS5 + NumPy cosine memory, SSRF-safe web search & fetch, visual inspection, isolated high-effort subagent) and **0%-foreground-latency Sleep-Time memory consolidation**,
 > - A built-in **6-tab FastAPI Local Web GUI** (`http://127.0.0.1:18002`) featuring SSE live trace streaming, full reasoning inspection, Shadow/Live kill-switch, and a guaranteed dry-run Sandbox.
@@ -39,7 +39,7 @@ flowchart LR
     subgraph SQEQ["Codex-Style SQ / EQ Runtime"]
         PG["Zero-LLM Pre-Gate\n(Peer-Bot Isolation & Rate Budget)"]
         DB["Adaptive Debounce\n& Turn Preemption / Steering"]
-        EQ["Async EQ Delivery Worker\n(Human-Paced Bubble Sending)"]
+        EQ["Async EQ Delivery Worker\n(Human-Paced Bubbles & Long-Reply Forward Cards)"]
         PG --> DB
     end
 
@@ -81,6 +81,7 @@ flowchart LR
 | **多模态与动图理解** | 额外 VLM 转述一跳（丢细节） | **原生视觉 + `<=8` 帧 MSE 动图故事板** | 直接看清 GIF/WebP/APNG 动作与文字 |
 | **只读工具并发** | 串行逐个执行 | **`asyncio.gather` 并行派发**（写操作串行隔离） | 多查询/查记忆+看表情包单轮并行完成 |
 | **同群机器人防互聊** | 依赖 Prompt 软约束 | **确定性 0-LLM Pre-Gate + 宿主出站过滤** | `0` LLM 消耗、彻底杜绝循环互聊 |
+| **长回答防刷屏** | 多条长文本连续刷屏 | **自动合并转发卡片**（保留代码块缩进、支持主动 `as_forward`、失败自动降级普通气泡） | 长技术解答/清单折叠为单条精致卡片，不打断群聊 |
 | **长期记忆沉淀开销** | 前台阻塞抽取 | **`Sleep-Time` 空闲窗口后台整理** | **前台对话 `0%` 额外延迟** |
 
 ---
