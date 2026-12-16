@@ -888,6 +888,7 @@ class SessionActor:
                 self.session_key.canonical,
                 trigger_reason,
             )
+            self._reconsidering = False
             self._refund_ambient_ts()
             self._clear_turn_context()
             self._active_turn_speakers.clear()
@@ -913,7 +914,6 @@ class SessionActor:
             "superseded",
             "stay_silent",
             "stay_silent_empty",
-            "stay_silent_fallback_blocked",
         ):
             self._refund_ambient_ts()
 

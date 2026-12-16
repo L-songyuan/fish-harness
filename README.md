@@ -150,7 +150,7 @@ outbound_enabled = false        # 默认 Shadow 模式，绝不误发消息
 | `"off"` | 所有会话都要求显式回复工具 |
 | `"all"` | 群聊和私聊，适用于依赖纯文本的模型。无标记的草稿也可能被发送 |
 
-开启兜底时，含内部上下文或思考标签的正文、明确被截断或过滤的正文都会整条拦截。Traces 中的 `stay_silent_fallback_blocked` 会显示原因，不会重试或消耗群聊自主发言额度。建议先在 Sandbox 检查模型能否调用 `emit_reply`。
+开启兜底时，含内部上下文或思考标签的正文、明确被截断或过滤的正文都会整条拦截。Traces 中的 `stay_silent_fallback_blocked` 会显示原因，不会重试，并计入群聊自主发言频控额度以防不调用工具的模型反复空转。建议先在 Sandbox 检查模型能否调用 `emit_reply`。
 
 ### 3. 配置 NapCat OneBot v11（正向 WebSocket）
 

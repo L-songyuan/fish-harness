@@ -934,7 +934,7 @@ class AgentLoop:
                     break
                 if contains_internal_markup(resp.content):
                     trace.fallback_block_reason = "internal_markup"
-                elif resp.finish_reason not in ("", "stop"):
+                elif (resp.finish_reason or "").strip().lower() not in ("", "stop"):
                     trace.fallback_block_reason = "incomplete"
                 elif mode == "off" or (mode == "private" and session_key.is_group):
                     trace.fallback_block_reason = "policy"

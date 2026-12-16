@@ -111,12 +111,12 @@ async def test_reject_entire_fallback_before_stripping_even_when_enabled(config,
     assert [ev.kind for ev in loop.event_store.list_events(GROUP)] == ["inbound_batch"]
 
 
-async def test_group_defaults_to_tools_and_refunds_budget(config):
+async def test_group_defaults_to_tools_while_explicit_tool_reply_succeeds(config):
     reply = call("emit_reply", bubbles=["八点半"])
     reply.content = "未选择的草稿<event>原文</event>"
     reply.reasoning_content = "单独的推理"
     provider = Script(LLMResponse(content="可以先开个玩笑"), reply)
-    loop = agent(config.with_overrides(ambient_rate_max_turns=1), provider)
+    loop = agent(config.with_overrides(ambient_rate_max_turns=2), provider)
     actor = SessionActor(GROUP, loop.config, loop)
     try:
         actor.enqueue(message("m1", "加班好累"))
@@ -139,6 +139,7 @@ async def test_group_defaults_to_tools_and_refunds_budget(config):
     "mode,session,finish,expected",
     [
         ("private", PRIVATE, "stop", None),
+        ("private", PRIVATE, " STOP ", None),
         ("off", PRIVATE, "stop", "policy"),
         ("all", GROUP, "stop", None),
         ("all", GROUP, "length", "incomplete"),
@@ -354,3 +355,60 @@ async def test_delivery_requires_live_mode_both_when_thinking_and_sending(config
     trace = loop.trace_bus.recent_traces()[0]
     assert trace.shadow_mode == (not initial)
     assert trace.bubbles_delivered[0]["status"] == ("sent" if initial and final else "dry_run")
+
+
+async def test_fallback_blocked_does_not_refund_ambient_budget(config):
+    provider = Script(LLMResponse(content="未调用工具的纯文本草稿"))
+    loop = agent(config.with_overrides(ambient_rate_max_turns=1), provider)
+    actor = SessionActor(GROUP, loop.config, loop)
+    try:
+        actor.enqueue(message("m1", "今天好累"))
+        await actor.wait_idle(timeout=2)
+        first = loop.trace_bus.recent_traces()[0]
+        assert first.action_taken == "stay_silent_fallback_blocked"
+        assert first.fallback_block_reason == "policy"
+        assert len(actor._ambient_turn_times) == 1
+
+        decision = actor.enqueue(message("m2", "明天吃啥", "500002"))
+        assert decision.action == "passive_buffer"
+        assert decision.reason == "ambient_rate_limited"
+        await actor.wait_idle(timeout=2)
+        assert len(provider.calls) == 1
+    finally:
+        await actor.close()
+
+
+async def test_unhandled_turn_crash_resets_reconsidering_flag(config):
+    class CrashOnSecondThenYield(Script):
+        async def chat(self, messages, **kwargs):
+            idx = len(self.calls)
+            if idx == 0:
+                actor.enqueue(message("m2", "我来答", "500002"))
+                self.calls.append(messages)
+                return call("emit_reply", bubbles=["旧草稿1"])
+            if idx == 1:
+                self.calls.append(messages)
+                raise RuntimeError("simulated unexpected turn crash")
+            if idx == 2:
+                actor.enqueue(message("m4", "我又答了", "500003"))
+                self.calls.append(messages)
+                return call("emit_reply", bubbles=["旧草稿2"])
+            self.calls.append(messages)
+            return call("stay_silent", reason="已回答")
+
+    provider = CrashOnSecondThenYield()
+    loop = agent(config, provider)
+    actor = SessionActor(GROUP, config, loop)
+    try:
+        actor.enqueue(message("m1", "第一问"))
+        await actor.wait_idle(timeout=2)
+        assert actor._reconsidering is False
+
+        actor.enqueue(message("m3", "第二问"))
+        await actor.wait_idle(timeout=2)
+        assert actor._reconsidering is False
+    finally:
+        await actor.close()
+
+    actions = [t.action_taken for t in reversed(loop.trace_bus.recent_traces())]
+    assert actions == ["superseded", "error", "superseded", "stay_silent"]
