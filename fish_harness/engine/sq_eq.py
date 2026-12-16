@@ -955,7 +955,8 @@ class SessionActor:
             delivery = await self.delivery_worker.deliver(
                 self.session_key,
                 outcome.bubbles,
-                outbound_enabled=self.config.outbound_enabled,
+                # A later switch to Live must not promote an in-flight Shadow draft.
+                outbound_enabled=self.config.outbound_enabled and not outcome.trace.shadow_mode,
                 abort_event=abort_event,
                 on_first_shipped=_mark_first_shipped,
             )

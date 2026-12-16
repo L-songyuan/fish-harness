@@ -288,3 +288,25 @@ async def test_direct_questions_still_get_answers_and_background_cannot_force_re
         await actor.close()
     assert len(provider.calls) == (2 if case == "direct" else 1)
     assert loop.trace_bus.recent_traces()[-1].action_taken == "emit_reply"
+
+
+@pytest.mark.parametrize("initial,final", [(False, True), (True, False), (True, True)])
+async def test_delivery_requires_live_mode_both_when_thinking_and_sending(config, initial, final):
+    class Toggle(Script):
+        async def chat(self, messages, **kwargs):
+            config.outbound_enabled = final
+            return await super().chat(messages, **kwargs)
+
+    config.outbound_enabled = initial
+    # The default in-memory sender returns receipts only. No gateway is connected.
+    loop = agent(config, Toggle(call("emit_reply", bubbles=["收到"])))
+    actor = SessionActor(GROUP, config, loop)
+    try:
+        actor.enqueue(message("start", "你好"))
+        await actor.wait_idle(timeout=2)
+    finally:
+        await actor.close()
+
+    trace = loop.trace_bus.recent_traces()[0]
+    assert trace.shadow_mode == (not initial)
+    assert trace.bubbles_delivered[0]["status"] == ("sent" if initial and final else "dry_run")

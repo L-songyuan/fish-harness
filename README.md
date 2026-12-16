@@ -177,6 +177,8 @@ fish-harness run --config config.toml --shadow --no-onebot
 - 在命令行以 `--live` 启动：`fish-harness run --config config.toml --live`
 - 或在 Web GUI 侧边栏点击 **Shadow / Live** 切换开关（带二次确认保护）
 
+切换到 Live 后，已经在 Shadow 下开始推理的回合仍只生成预览。
+
 ### Docker 部署（可选）
 
 ```bash
