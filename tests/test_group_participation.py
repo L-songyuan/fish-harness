@@ -158,9 +158,11 @@ async def test_plain_text_modes_and_incomplete_responses(config, mode, session, 
 async def test_background_is_visible_but_cannot_authorize_tools(config, stale):
     registry = ToolRegistry()
     checks = []
+    background_media = []
 
     async def check(args: dict, ctx: ToolContext) -> ToolExecutionResult:
         checks.append((MemoryEngine.verify_owner_memory_acl(ctx)[0], verify_drawing_batch_proof(ctx)[0]))
+        background_media.extend(att.media_id for att in ctx.extra["recent_media_attachments"])
         return ToolExecutionResult(tool_call_id="", name="check", output="ok")
 
     registry.register(LLMToolSpec(name="check", description="check", parameters={}, read_only=True), check)
@@ -174,6 +176,7 @@ async def test_background_is_visible_but_cannot_authorize_tools(config, stale):
             config.owner_qq,
             sender_role="owner",
             mentions_bot=True,
+            attachments=[MediaAttachment(media_id="tile1", kind="image")],
             timestamp=time.time() - (120 if stale else 0),
         )
         actor.enqueue(owner)
@@ -183,6 +186,7 @@ async def test_background_is_visible_but_cannot_authorize_tools(config, stale):
         await actor.close()
 
     assert checks == [(not stale, not stale)]
+    assert background_media == (["tile1"] if stale else [])
     user = str(provider.calls[0][-1].content)
     assert 'id="owner"' in user and "画一只猫" in user
     assert ('context_only="true"' in user) == stale

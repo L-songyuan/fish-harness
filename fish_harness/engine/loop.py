@@ -745,10 +745,11 @@ class AgentLoop:
                 )
 
             base_events = self.event_store.list_events(session_key)
-            tool_ctx.extra["recent_media_attachments"] = _collect_recent_media_attachments(
-                base_events,
-                max_batches=25,
-            )
+            # Background images are still readable by crop_zoom, even though
+            # their messages cannot authorize writes or a new drawing request.
+            tool_ctx.extra["recent_media_attachments"] = [
+                att for ev in reversed(in_mem_batch) if ev.context_only for att in reversed(ev.attachments)
+            ] + _collect_recent_media_attachments(base_events, max_batches=25)
             base_compactions = self.event_store.list_compactions(session_key)
             current_turn_first_seq = (base_events[-1].seq + 1) if base_events else 1
             preview_events = list(base_events)
