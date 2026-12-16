@@ -82,7 +82,7 @@ class FishHarnessApp:
         self.tool_result_store = ToolResultStore(self.db)
 
         # 2. Global provider-keyed concurrency scheduler & LLM/embedding clients
-        chat_key = self.config.chat_provider_key
+        chat_key = self.config.chat_scheduler_key
         self.scheduler = ProviderConcurrencyScheduler(
             max_concurrency=self.config.effective_max_concurrency,
             default_provider_key=chat_key,
@@ -118,8 +118,9 @@ class FishHarnessApp:
             self.embedding_client = OpenAIEmbeddingClient(
                 self.config.embedding,
                 self.scheduler,
-                provider_key="embedding",
+                provider_key=self.config.embedding_scheduler_key,
                 expected_dim=self.config.embedding.dimension,
+                batch_size=self.config.embedding.batch_size,
             )
 
         # 3. 3-Layer Memory Engine
@@ -159,8 +160,11 @@ class FishHarnessApp:
                 "allow_group_humans_draw": self.config.image_gen.allow_group_humans,
                 "freeze": True,
             }
-            if "scheduler" in inspect.signature(build_default_tool_registry).parameters:
+            reg_params = inspect.signature(build_default_tool_registry).parameters
+            if "scheduler" in reg_params:
                 registry_kwargs["scheduler"] = self.scheduler
+            if "scheduler_provider_key" in reg_params:
+                registry_kwargs["scheduler_provider_key"] = self.config.image_gen_scheduler_key
             self.tool_registry = build_default_tool_registry(**registry_kwargs)
 
         # 7. Unified Single-Brain AgentLoop & SQ/EQ SessionManager

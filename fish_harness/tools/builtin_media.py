@@ -89,6 +89,8 @@ async def generate_openai_compatible_image(
     endpoint_path: str = DEFAULT_IMAGE_GEN_ENDPOINT_PATH,
     model: str = DEFAULT_IMAGE_GEN_MODEL,
     size: str = DEFAULT_IMAGE_GEN_SIZE,
+    response_format: str = "",
+    max_prompt_chars: int = IMAGE_MAX_PROMPT,
     timeout_s: float = IMAGE_TIMEOUT_SECONDS,
     bypass_proxy: bool = False,
     transport: httpx.AsyncBaseTransport | None = None,
@@ -99,19 +101,23 @@ async def generate_openai_compatible_image(
     Handles both inline ``b64_json`` responses and remote ``url`` responses (downloaded
     via SSRF-validated, DNS-pinned fetch without forwarding provider API keys).
     """
+    effective_max_prompt = max(1, int(max_prompt_chars or IMAGE_MAX_PROMPT))
     clean_prompt = " ".join(str(prompt or "").split()).strip()
-    if not clean_prompt or len(clean_prompt) > IMAGE_MAX_PROMPT:
+    if not clean_prompt or len(clean_prompt) > effective_max_prompt:
         raise ImageGenerationError("invalid_prompt")
     if not api_key or any(ord(c) < 32 or ord(c) > 126 for c in api_key):
         raise ImageGenerationError("credentials_unavailable")
 
     endpoint = _build_image_endpoint(base_url, endpoint_path)
-    payload = {
+    payload: dict[str, Any] = {
         "model": str(model or DEFAULT_IMAGE_GEN_MODEL).strip(),
         "prompt": clean_prompt,
         "size": str(size or DEFAULT_IMAGE_GEN_SIZE).strip(),
         "n": 1,
     }
+    clean_resp_fmt = str(response_format or "").strip()
+    if clean_resp_fmt:
+        payload["response_format"] = clean_resp_fmt
     try:
         async with asyncio.timeout(max(5.0, float(timeout_s))):
             async with httpx.AsyncClient(
@@ -594,10 +600,12 @@ def register_media_tools(
     )
 
     # 3. generate_image (read_only=False; C8 batch-proof ACL + SQLite idempotency ledger)
+    effective_max_prompt = max(1, int(config.image_gen.max_prompt_chars or IMAGE_MAX_PROMPT))
+
     async def handle_generate_image(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionResult:
         prompt = " ".join(str(args.get("prompt") or "").split()).strip()
         ref_id = str(args.get("reference_msg_id") or "").strip() or None
-        if not prompt or len(prompt) > IMAGE_MAX_PROMPT:
+        if not prompt or len(prompt) > effective_max_prompt:
             return ToolExecutionResult(
                 tool_call_id="",
                 name="generate_image",
@@ -605,7 +613,7 @@ def register_media_tools(
                     {
                         "ok": False,
                         "error": "invalid_prompt",
-                        "message": f"prompt must be 1..{IMAGE_MAX_PROMPT} characters.",
+                        "message": f"prompt must be 1..{effective_max_prompt} characters.",
                     },
                     ensure_ascii=False,
                 ),
@@ -715,6 +723,8 @@ def register_media_tools(
                 endpoint_path=img_cfg.endpoint_path,
                 model=img_cfg.model,
                 size=img_cfg.size,
+                response_format=img_cfg.response_format,
+                max_prompt_chars=img_cfg.max_prompt_chars,
                 timeout_s=img_cfg.timeout_s,
                 bypass_proxy=img_cfg.bypass_proxy,
             )
@@ -868,7 +878,10 @@ def register_media_tools(
             parameters={
                 "type": "object",
                 "properties": {
-                    "prompt": {"type": "string", "description": "直接发给生图模型的完整画面描述（<=1000字符）"},
+                    "prompt": {
+                        "type": "string",
+                        "description": f"直接发给生图模型的完整画面描述（<={effective_max_prompt}字符）",
+                    },
                     "reference_msg_id": {"type": "string", "description": "可选：触发本次画图请求的真人/主人消息msg_id"},
                 },
                 "required": ["prompt"],

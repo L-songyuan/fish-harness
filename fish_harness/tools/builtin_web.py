@@ -1,8 +1,8 @@
 """Standalone parallel SSRF-safe web_search and web_fetch tools.
 
 Zero external sidecar dependencies:
-- Built-in async search backends: **Tavily**, **Exa**, **SearXNG**, and keyless
-  **DuckDuckGo HTML** fallback (all using ``httpx.AsyncClient``).
+- Built-in async search backends: **Tavily**, **Exa** (API or keyless **Exa MCP**),
+  **SearXNG**, and keyless **DuckDuckGo HTML** fallback (all using ``httpx.AsyncClient``).
 - Built-in SSRF-safe DNS/IP-pinned ``web_fetch`` (blocking loopback, private,
   link-local, multicast, reserved, and unspecified IPv4/IPv6 addresses across
   DNS resolution and every redirect hop, pinning the validated IP with TLS SNI,
@@ -41,6 +41,8 @@ DEFAULT_USER_AGENT = (
 )
 MAX_FETCH_BYTES = 2 * 1024 * 1024
 MAX_REDIRECTS = 3
+EXA_MCP_ENDPOINT = "https://mcp.exa.ai/mcp?tools=web_search_exa"
+MAX_EXA_MCP_BYTES = 1 * 1024 * 1024
 
 _SECRET_QUERY_RE = re.compile(
     r"<\s*/?\s*(?:sender|event|message|turn_context|pinned_memory)\b"
@@ -251,8 +253,12 @@ def _build_pinned_request(url: str, pinned_ip: str) -> tuple[str, dict[str, str]
     pinned_url = urlunsplit((parts.scheme, ip_netloc, parts.path or "/", parts.query, ""))
     headers = {"Host": host_header}
     extensions: dict[str, Any] = {}
-    if parts.scheme.lower() == "https":
-        extensions["sni_hostname"] = orig_host.encode("ascii", errors="ignore")
+    if parts.scheme.lower() == "https" and orig_host:
+        try:
+            sni_host = orig_host.encode("idna").decode("ascii")
+        except UnicodeError:
+            sni_host = orig_host
+        extensions["sni_hostname"] = sni_host
     return pinned_url, headers, extensions
 
 
@@ -506,6 +512,207 @@ async def search_exa(
     return rows
 
 
+def parse_exa_mcp_text(raw_text: str) -> list[dict[str, Any]]:
+    """Parse Exa MCP ``web_search_exa`` text or JSON payload into search result rows."""
+    text = str(raw_text or "").strip()
+    if not text:
+        return []
+
+    if text.startswith(("{", "[")):
+        try:
+            parsed = json.loads(text)
+        except ValueError:
+            parsed = None
+        if isinstance(parsed, dict):
+            parsed = parsed.get("results") or parsed.get("items") or []
+        if isinstance(parsed, list):
+            json_rows: list[dict[str, Any]] = []
+            for item in parsed:
+                if not isinstance(item, dict):
+                    continue
+                highlights = item.get("highlights")
+                if isinstance(highlights, list) and highlights:
+                    snippet = " ".join(str(h) for h in highlights if h)
+                else:
+                    snippet = str(item.get("text") or item.get("summary") or item.get("snippet") or "")
+                pub = item.get("publishedDate") or item.get("published")
+                if isinstance(pub, str) and pub.strip().lower() in ("", "n/a", "none", "null"):
+                    pub = None
+                json_rows.append(
+                    {
+                        "title": str(item.get("title") or ""),
+                        "url": str(item.get("url") or ""),
+                        "snippet": snippet,
+                        "published_at": pub,
+                    }
+                )
+            if json_rows:
+                return json_rows
+
+    blocks = re.split(r"\r?\n\s*---\s*\r?\n+(?=Title:\s*)", text)
+    if len(blocks) == 1:
+        blocks = [b for b in re.split(r"(?:^|\r?\n)(?=Title:\s*)", text) if b.strip()]
+
+    rows: list[dict[str, Any]] = []
+    for block in blocks:
+        title = ""
+        url = ""
+        published_at: str | None = None
+        snippet_lines: list[str] = []
+        in_body = False
+        for line in block.splitlines():
+            stripped = line.strip()
+            if not in_body:
+                if stripped.startswith("Title:"):
+                    title = stripped[6:].strip()
+                    continue
+                if stripped.startswith("URL:"):
+                    url = stripped[4:].strip()
+                    continue
+                if stripped.startswith("Published Date:"):
+                    val = stripped[15:].strip()
+                    published_at = None if val.lower() in ("", "n/a", "none", "null") else val
+                    continue
+                if stripped.startswith("Published:"):
+                    val = stripped[10:].strip()
+                    published_at = None if val.lower() in ("", "n/a", "none", "null") else val
+                    continue
+                if stripped.startswith("Author:"):
+                    continue
+                for body_prefix in ("Highlights:", "Text:", "Summary:", "Snippet:"):
+                    if stripped.startswith(body_prefix):
+                        in_body = True
+                        rest = stripped[len(body_prefix) :].strip()
+                        if rest:
+                            snippet_lines.append(rest)
+                        break
+                if in_body:
+                    continue
+                if url and stripped:
+                    snippet_lines.append(stripped)
+            else:
+                if stripped:
+                    snippet_lines.append(stripped)
+        if url:
+            rows.append(
+                {
+                    "title": title,
+                    "url": url,
+                    "snippet": " ".join(snippet_lines),
+                    "published_at": published_at,
+                }
+            )
+    return rows
+
+
+async def search_exa_mcp(
+    query: str,
+    max_results: int = 6,
+    *,
+    endpoint: str = EXA_MCP_ENDPOINT,
+    timeout_s: float = 15.0,
+    proxy: str = "",
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> list[dict[str, Any]]:
+    """Keyless Exa MCP JSON-RPC ``web_search_exa`` search backend (zero extra dependencies)."""
+    limit = max(1, min(10, int(max_results)))
+    client_kwargs: dict[str, Any] = {
+        "timeout": httpx.Timeout(timeout_s, connect=min(8.0, timeout_s)),
+        "follow_redirects": False,
+        "trust_env": False,
+    }
+    if transport is not None:
+        client_kwargs["transport"] = transport
+    elif proxy.strip():
+        client_kwargs["proxy"] = proxy.strip()
+
+    rpc_payload = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "web_search_exa",
+            "arguments": {
+                "query": query,
+                "numResults": limit,
+            },
+        },
+    }
+    headers = {
+        "User-Agent": DEFAULT_USER_AGENT,
+        "Accept": "application/json, text/event-stream",
+        "Content-Type": "application/json",
+    }
+
+    async with httpx.AsyncClient(**client_kwargs) as client:
+        async with client.stream("POST", endpoint, json=rpc_payload, headers=headers) as resp:
+            if resp.status_code != 200:
+                raise RuntimeError(f"exa_mcp_http_{resp.status_code}")
+            content_type = (resp.headers.get("content-type") or "").lower()
+            buf = bytearray()
+            async for chunk in resp.aiter_bytes(chunk_size=16384):
+                remaining = MAX_EXA_MCP_BYTES - len(buf)
+                if remaining <= 0:
+                    break
+                buf.extend(chunk[:remaining])
+            raw_body = bytes(buf).decode("utf-8", errors="replace").strip()
+
+    if not raw_body:
+        return []
+
+    frames: list[dict[str, Any]] = []
+    if "text/event-stream" in content_type or "\ndata:" in raw_body or raw_body.startswith(("event:", "data:")):
+        for line in raw_body.splitlines():
+            stripped = line.strip()
+            if not stripped.startswith("data:"):
+                continue
+            payload_str = stripped[5:].strip()
+            if not payload_str or payload_str == "[DONE]":
+                continue
+            try:
+                obj = json.loads(payload_str)
+            except ValueError:
+                continue
+            if isinstance(obj, dict):
+                frames.append(obj)
+    else:
+        try:
+            obj = json.loads(raw_body)
+            if isinstance(obj, dict):
+                frames.append(obj)
+        except ValueError as exc:
+            raise RuntimeError("exa_mcp_invalid_json") from exc
+
+    rows: list[dict[str, Any]] = []
+    for frame in frames:
+        if frame.get("error"):
+            raise RuntimeError("exa_mcp_rpc_error")
+        result = frame.get("result")
+        if not isinstance(result, dict):
+            continue
+        if result.get("isError"):
+            raise RuntimeError("exa_mcp_tool_error")
+        content = result.get("content")
+        if isinstance(content, list):
+            for part in content:
+                if isinstance(part, dict) and isinstance(part.get("text"), str):
+                    rows.extend(parse_exa_mcp_text(part["text"]))
+        elif isinstance(result.get("results"), list):
+            rows.extend(parse_exa_mcp_text(json.dumps(result)))
+
+    safe_rows: list[dict[str, Any]] = []
+    for row in rows:
+        url = str(row.get("url") or "").strip()
+        try:
+            validate_public_url(url)
+        except SSRFBlockedError:
+            continue
+        safe_rows.append(row)
+        if len(safe_rows) >= limit:
+            break
+    return safe_rows
+
+
 async def search_searxng(
     query: str,
     max_results: int = 6,
@@ -702,6 +909,15 @@ def register_web_tools(
                     proxy=ws_cfg.proxy,
                 )
             built["exa"] = _exa
+        else:
+            async def _exa_mcp(query: str, limit: int) -> list[dict[str, Any]]:
+                return await search_exa_mcp(
+                    query,
+                    limit,
+                    timeout_s=ws_cfg.timeout_s,
+                    proxy=ws_cfg.proxy,
+                )
+            built["exa"] = _exa_mcp
 
         if ws_cfg.searxng_url.strip():
             async def _searxng(query: str, limit: int) -> list[dict[str, Any]]:

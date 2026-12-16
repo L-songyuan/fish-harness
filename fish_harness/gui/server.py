@@ -478,7 +478,8 @@ def create_gui_app(
             }
         snap = sched.snapshot()
         return {
-            "provider": snap.provider_key,
+            "provider": cfg.chat.name or snap.provider_key,
+            "bucket": snap.provider_key,
             "max_concurrency": snap.max_concurrency,
             "configured_max_concurrency": cfg.chat.max_concurrency,
             "active_fg": snap.active_fg,

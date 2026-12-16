@@ -7,6 +7,7 @@ or exposing raw credentials in serialized config views.
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import tomllib
@@ -121,6 +122,27 @@ def _should_bypass_proxy(base_url: str, direct_no_proxy: bool, no_proxy_hosts: l
     return False
 
 
+def _normalize_origin(url: str) -> str:
+    """Return canonical ``scheme://host[:port]`` origin with default ports omitted."""
+    raw = str(url or "").strip()
+    if not raw:
+        return ""
+    parts = urlsplit(raw)
+    scheme = (parts.scheme or "").lower()
+    host = (parts.hostname or "").rstrip(".").lower()
+    if not scheme or not host:
+        return ""
+    default_port = 443 if scheme == "https" else (80 if scheme == "http" else None)
+    try:
+        port = parts.port
+    except ValueError:
+        return ""
+    host_part = f"[{host}]" if ":" in host else host
+    if port is not None and port != default_port:
+        host_part = f"{host_part}:{port}"
+    return f"{scheme}://{host_part}"
+
+
 class ProviderEndpointConfig(BaseModel):
     """Isolated endpoint + masked credential pair for a single HTTP API provider."""
 
@@ -142,6 +164,20 @@ class ProviderEndpointConfig(BaseModel):
     @property
     def bypass_proxy(self) -> bool:
         return _should_bypass_proxy(self.base_url, self.direct_no_proxy, self.no_proxy_hosts)
+
+    def scheduler_bucket_key(self, fallback: str = "", *, endpoint_url: str | None = None) -> str:
+        """Compute a secret-safe concurrency bucket key from normalized origin + hashed API key.
+
+        Endpoints targeting the same upstream origin (``scheme://host[:port]``) with the same API
+        key automatically share one scheduler bucket, preventing concurrent chat/embedding/image_gen
+        calls from exceeding a shared relay quota. Never includes raw credentials.
+        """
+        origin = _normalize_origin(endpoint_url or self.base_url)
+        key = self.get_api_key()
+        if not origin or not key:
+            return (fallback or self.name or "default").strip().lower().replace(" ", "_")
+        digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:12]
+        return f"origin:{origin}#{digest}"
 
     def to_safe_dict(self) -> dict[str, Any]:
         return {
@@ -235,8 +271,17 @@ class ImageGenProviderConfig(ProviderEndpointConfig):
     endpoint_path: str = "/images/generations"
     model: str = "gpt-image-1"
     size: str = "1024x1024"
+    response_format: str = ""
+    max_prompt_chars: int = 1000
     timeout_s: float = 90.0
     allow_group_humans: bool = False
+
+    def scheduler_bucket_key(self, fallback: str = "image_gen", *, endpoint_url: str | None = None) -> str:
+        target = endpoint_url
+        if target is None:
+            ep = str(self.endpoint_path or "").strip()
+            target = ep if ep.lower().startswith(("http://", "https://")) else self.base_url
+        return super().scheduler_bucket_key(fallback or "image_gen", endpoint_url=target)
 
     @property
     def is_active(self) -> bool:
@@ -250,6 +295,8 @@ class ImageGenProviderConfig(ProviderEndpointConfig):
                 "active": self.is_active,
                 "endpoint_path": self.endpoint_path,
                 "size": self.size,
+                "response_format": self.response_format,
+                "max_prompt_chars": self.max_prompt_chars,
                 "allow_group_humans": self.allow_group_humans,
             }
         )
@@ -720,6 +767,18 @@ class HarnessConfig(BaseModel):
         return (self.chat.name or "chat").strip().lower().replace(" ", "_")
 
     @property
+    def chat_scheduler_key(self) -> str:
+        return self.chat.scheduler_bucket_key(self.chat_provider_key)
+
+    @property
+    def embedding_scheduler_key(self) -> str:
+        return self.embedding.scheduler_bucket_key("embedding")
+
+    @property
+    def image_gen_scheduler_key(self) -> str:
+        return self.image_gen.scheduler_bucket_key("image_gen")
+
+    @property
     def effective_max_concurrency(self) -> int:
         if self.onebot.outbound_enabled:
             return max(1, self.chat.max_concurrency)
@@ -1164,6 +1223,8 @@ endpoint_path = "/images/generations"
 # api_key = ""  # Recommended: set IMAGE_GEN_API_KEY in .env
 model = "gpt-image-1"
 size = "1024x1024"
+# response_format = ""  # Optional (e.g. "url" or "b64_json") for providers that require it
+max_prompt_chars = 1000
 timeout_s = 90.0
 allow_group_humans = false
 
