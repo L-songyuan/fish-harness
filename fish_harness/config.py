@@ -520,6 +520,10 @@ class EngineConfig(BaseModel):
     stale_message_cutoff_seconds: float = 60.0
     ambient_rate_window_seconds: float = 60.0
     ambient_rate_max_turns: int = 6
+    ambient_post_reply_cooldown_s: float = 12.0
+    telemetry_enabled: bool = True
+    telemetry_retention_days: int = 30
+    telemetry_max_rows: int = 200_000
     bubble_delay_min_s: float = 0.6
     bubble_delay_max_s: float = 2.2
     sleep_time_idle_seconds: float = 300.0
@@ -587,6 +591,10 @@ _FLAT_FIELD_MAP: dict[str, tuple[str, str]] = {
     "stale_message_cutoff_seconds": ("engine", "stale_message_cutoff_seconds"),
     "ambient_rate_window_seconds": ("engine", "ambient_rate_window_seconds"),
     "ambient_rate_max_turns": ("engine", "ambient_rate_max_turns"),
+    "ambient_post_reply_cooldown_s": ("engine", "ambient_post_reply_cooldown_s"),
+    "telemetry_enabled": ("engine", "telemetry_enabled"),
+    "telemetry_retention_days": ("engine", "telemetry_retention_days"),
+    "telemetry_max_rows": ("engine", "telemetry_max_rows"),
     "bubble_delay_min_s": ("engine", "bubble_delay_min_s"),
     "bubble_delay_max_s": ("engine", "bubble_delay_max_s"),
     "sleep_time_idle_seconds": ("engine", "sleep_time_idle_seconds"),
@@ -909,6 +917,22 @@ class HarnessConfig(BaseModel):
     @property
     def ambient_rate_max_turns(self) -> int:
         return self.engine.ambient_rate_max_turns
+
+    @property
+    def ambient_post_reply_cooldown_s(self) -> float:
+        return self.engine.ambient_post_reply_cooldown_s
+
+    @property
+    def telemetry_enabled(self) -> bool:
+        return self.engine.telemetry_enabled
+
+    @property
+    def telemetry_retention_days(self) -> int:
+        return self.engine.telemetry_retention_days
+
+    @property
+    def telemetry_max_rows(self) -> int:
+        return self.engine.telemetry_max_rows
 
     @property
     def bubble_delay_min_s(self) -> float:
@@ -1310,6 +1334,10 @@ debounce_max_batch_seconds = 7.0
 stale_message_cutoff_seconds = 60.0
 ambient_rate_window_seconds = 60.0
 ambient_rate_max_turns = 6
+ambient_post_reply_cooldown_s = 12.0
+telemetry_enabled = true
+telemetry_retention_days = 30
+telemetry_max_rows = 200000
 bubble_delay_min_s = 0.6
 bubble_delay_max_s = 2.2
 sleep_time_idle_seconds = 300.0

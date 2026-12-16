@@ -363,6 +363,7 @@ async def test_sq_eq_pre_commit_preemption_restores_passive_buffer_and_refunds_a
         tmp_path,
         ambient_rate_max_turns=2,
         ambient_rate_window_seconds=60.0,
+        ambient_post_reply_cooldown_s=0.0,
         group_talk_value=1.0,
         debounce_group_seconds=0.04,
     )

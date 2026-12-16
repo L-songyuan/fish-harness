@@ -35,6 +35,17 @@ _UNCLOSED_TAG_FRAGMENT_RE = re.compile(
     re.IGNORECASE,
 )
 _SLASH_FACE_RE = re.compile(r"/([\u4e00-\u9fffA-Za-z0-9_+!]{1,8})")
+_RETCODE_RE = re.compile(r"\bretcode=(-?\d+)")
+
+
+def _extract_retcode_from_error(error_text: str) -> Optional[int]:
+    m = _RETCODE_RE.search(str(error_text or ""))
+    if not m:
+        return None
+    try:
+        return int(m.group(1))
+    except ValueError:
+        return None
 
 
 class PeerBotTargetError(ValueError):
@@ -736,6 +747,12 @@ class OneBotOutboundCodec:
             else:
                 response = await self._actions.send_private_msg(session_key.chat_id, segments)
         except OutboundBlockedError as exc:
+            self._logger.warning(
+                "OneBot outbound send blocked for %s bubble#%d: %s",
+                session_key.canonical,
+                bubble_index,
+                exc,
+            )
             return DeliveryReceipt(
                 bubble_index=bubble_index,
                 status="blocked",
@@ -744,11 +761,39 @@ class OneBotOutboundCodec:
                 timestamp=time.time(),
             )
         except Exception as exc:
+            err_str = str(exc)
+            retcode = _extract_retcode_from_error(err_str)
+            self._logger.warning(
+                "OneBot outbound send failed for %s bubble#%d (retcode=%s): %s",
+                session_key.canonical,
+                bubble_index,
+                retcode if retcode is not None else "unknown",
+                err_str[:240],
+            )
             return DeliveryReceipt(
                 bubble_index=bubble_index,
                 status="failed",
                 text_preview=sanitized_preview,
-                error=str(exc),
+                error=err_str,
+                timestamp=time.time(),
+            )
+
+        retcode_val = response.get("retcode") if isinstance(response, Mapping) else None
+        if retcode_val not in (None, 0):
+            err_detail = str(response.get("wording") or response.get("message") or "nonzero_retcode")
+            err_msg = f"OneBot send failed: retcode={retcode_val} detail={err_detail}"
+            self._logger.warning(
+                "OneBot outbound send returned non-zero retcode for %s bubble#%d (retcode=%s): %s",
+                session_key.canonical,
+                bubble_index,
+                retcode_val,
+                err_detail[:200],
+            )
+            return DeliveryReceipt(
+                bubble_index=bubble_index,
+                status="failed",
+                text_preview=sanitized_preview,
+                error=err_msg,
                 timestamp=time.time(),
             )
 
@@ -851,6 +896,11 @@ class OneBotOutboundCodec:
                     news=news,
                 )
         except OutboundBlockedError as exc:
+            self._logger.warning(
+                "OneBot outbound forward blocked for %s: %s",
+                session_key.canonical,
+                exc,
+            )
             return DeliveryReceipt(
                 bubble_index=0,
                 status="blocked",
@@ -861,11 +911,39 @@ class OneBotOutboundCodec:
                 node_count=len(nodes),
             )
         except Exception as exc:
+            err_str = str(exc)
+            retcode = _extract_retcode_from_error(err_str)
+            self._logger.warning(
+                "OneBot outbound forward failed for %s (retcode=%s): %s",
+                session_key.canonical,
+                retcode if retcode is not None else "unknown",
+                err_str[:240],
+            )
             return DeliveryReceipt(
                 bubble_index=0,
                 status="failed",
                 text_preview=text_preview,
-                error=str(exc),
+                error=err_str,
+                timestamp=time.time(),
+                mode="forward",
+                node_count=len(nodes),
+            )
+
+        retcode_val = response.get("retcode") if isinstance(response, Mapping) else None
+        if retcode_val not in (None, 0):
+            err_detail = str(response.get("wording") or response.get("message") or "nonzero_retcode")
+            err_msg = f"OneBot forward send failed: retcode={retcode_val} detail={err_detail}"
+            self._logger.warning(
+                "OneBot outbound forward returned non-zero retcode for %s (retcode=%s): %s",
+                session_key.canonical,
+                retcode_val,
+                err_detail[:200],
+            )
+            return DeliveryReceipt(
+                bubble_index=0,
+                status="failed",
+                text_preview=text_preview,
+                error=err_msg,
                 timestamp=time.time(),
                 mode="forward",
                 node_count=len(nodes),

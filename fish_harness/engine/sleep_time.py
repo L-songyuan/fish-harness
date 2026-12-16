@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
 import os
@@ -65,9 +66,10 @@ class SleepTimeDaemon:
         compaction_manager: CompactionManager | None = None,
         surface_builder: SurfaceBuilder | None = None,
         session_activity_provider: Callable[[], dict[str, float]] | None = None,
-        on_save_consolidation: Callable[[SessionKey, ConsolidationPayload, list[SessionEvent]], Awaitable[None] | None] | None = None,
+        on_save_consolidation: Callable[[SessionKey, ConsolidationPayload, list[SessionEvent]], Awaitable[Any] | Any] | None = None,
         on_save_compaction: Callable[[SurfaceCompaction], Awaitable[None] | None] | None = None,
         poll_interval_s: float = 30.0,
+        telemetry: Any = None,
     ) -> None:
         self.config = config
         self.provider = provider
@@ -78,6 +80,7 @@ class SleepTimeDaemon:
         self._on_save_consolidation = on_save_consolidation
         self._on_save_compaction = on_save_compaction
         self.poll_interval_s = max(0.5, float(poll_interval_s))
+        self.telemetry = telemetry
 
         self._last_consolidated_seq: dict[str, int] = {}
         self._db_path: Path | None = self._resolve_db_path()
@@ -269,12 +272,16 @@ class SleepTimeDaemon:
     ) -> dict[str, Any]:
         """Run one background consolidation + optional compaction pass for a single session."""
         sk = SessionKey.parse(session_key)
+        start_mono = time.perf_counter()
         events = self.event_store.list_events(sk)
         compactions = self.event_store.list_compactions(sk)
 
         consolidated = False
         compacted = False
         payload: ConsolidationPayload | None = None
+        prompt_tokens = 0
+        completion_tokens = 0
+        save_stats: dict[str, Any] = {}
 
         if sk.canonical not in self._last_consolidated_seq:
             derived_seq = self._derive_seq_from_episodes(sk, events)
@@ -285,58 +292,121 @@ class SleepTimeDaemon:
         last_seq = self._last_consolidated_seq.get(sk.canonical, 0)
         new_events = [e for e in events if e.seq > last_seq and e.kind in ("inbound_batch", "assistant_turn")]
 
-        if new_events:
-            transcript = self._render_transcript(new_events)
-            if transcript.strip():
-                messages = [
-                    LLMMessage(
-                        role="system",
-                        content=(
-                            "你是后台记忆整理器（Sleep-Time Consolidation）。请从下面这段近期对话中提取：\n"
-                            "1. 一个简短的情节标题和摘要（episode_title, episode_summary, keywords）\n"
-                            "2. 可验证的事实主张（claims），每条含 scope_type('session'|'person'), fact_key, value_text, subject_uid, authority('summary_derived'|'direct_user'), confidence(0-1)\n"
-                            "3. 活跃说话人的画像增量更新（profile_updates: user_id, canonical_name, add_aliases, summary_delta）\n"
-                            "禁止编造未出现的信息，不要把群友玩笑当成确认事实。必须返回严格合法的 JSON 对象。"
+        try:
+            if new_events:
+                transcript = self._render_transcript(new_events)
+                if transcript.strip():
+                    messages = [
+                        LLMMessage(
+                            role="system",
+                            content=(
+                                "你是后台记忆整理器（Sleep-Time Consolidation）。请从下面这段近期对话中提取：\n"
+                                "1. 一个简短的情节标题和摘要（episode_title, episode_summary, keywords）\n"
+                                "2. 可验证的事实主张（claims），每条含 scope_type('session'|'person'), fact_key, value_text, subject_uid, authority('summary_derived'|'direct_user'), confidence(0-1)\n"
+                                "3. 活跃真人说话人的画像增量更新（profile_updates: user_id, canonical_name, add_aliases, summary_delta），严禁为 role=peer_bot 或 role=self 的机器人生成 profile_updates\n"
+                                "禁止编造未出现的信息，不要把群友玩笑当成确认事实，不要输出空泛或占位符字段。必须返回严格合法的 JSON 对象。"
+                            ),
                         ),
-                    ),
-                    LLMMessage(
-                        role="user",
-                        content=f"会话 {sk.canonical} 近期记录如下，请提取 JSON：\n\n{transcript}",
-                    ),
-                ]
-                resp = await self.provider.chat(
-                    messages,
-                    effort=self.config.utility_reasoning_effort,
-                    max_tokens=self.config.max_tokens_utility,
-                    lane="background",
-                    response_format={"type": "json_object"},
-                )
-                payload = self._parse_payload(resp.content)
-                if self._on_save_consolidation is not None:
-                    res = self._on_save_consolidation(sk, payload, new_events)
-                    if asyncio.iscoroutine(res):
-                        await res
-                self._last_consolidated_seq[sk.canonical] = max(e.seq for e in new_events)
-                self._save_state()
-                self._sessions_consolidated += 1
-                consolidated = True
+                        LLMMessage(
+                            role="user",
+                            content=f"会话 {sk.canonical} 近期记录如下，请提取 JSON：\n\n{transcript}",
+                        ),
+                    ]
+                    chat_kwargs: dict[str, Any] = {
+                        "effort": self.config.utility_reasoning_effort,
+                        "max_tokens": self.config.max_tokens_utility,
+                        "lane": "background",
+                        "response_format": {"type": "json_object"},
+                    }
+                    try:
+                        chat_sig = inspect.signature(self.provider.chat)
+                        if "session_key" in chat_sig.parameters or any(
+                            p.kind == inspect.Parameter.VAR_KEYWORD for p in chat_sig.parameters.values()
+                        ):
+                            chat_kwargs["session_key"] = sk.canonical
+                    except (TypeError, ValueError):
+                        pass
 
-        if force_compaction_check and self.compaction_manager.should_compact(events, compactions):
-            comp = await self.compaction_manager.compact(
-                sk,
-                events,
-                compactions,
-                self.provider,
+                    resp = await self.provider.chat(messages, **chat_kwargs)
+                    if getattr(resp, "usage", None) is not None:
+                        prompt_tokens += int(resp.usage.prompt_tokens or 0)
+                        completion_tokens += int(resp.usage.completion_tokens or 0)
+                    payload = self._parse_payload(resp.content)
+                    if self._on_save_consolidation is not None:
+                        res = self._on_save_consolidation(sk, payload, new_events)
+                        if inspect.isawaitable(res):
+                            res = await res
+                        if isinstance(res, dict):
+                            save_stats = dict(res)
+                    self._last_consolidated_seq[sk.canonical] = max(e.seq for e in new_events)
+                    self._save_state()
+                    self._sessions_consolidated += 1
+                    consolidated = True
+
+            if force_compaction_check and self.compaction_manager.should_compact(events, compactions):
+                comp = await self.compaction_manager.compact(
+                    sk,
+                    events,
+                    compactions,
+                    self.provider,
+                )
+                if comp is not None:
+                    if self._on_save_compaction is not None:
+                        res = self._on_save_compaction(comp)
+                        if inspect.isawaitable(res):
+                            await res
+                    elif hasattr(self.event_store, "add_compaction"):
+                        getattr(self.event_store, "add_compaction")(comp)
+                    self._compactions_created += 1
+                    compacted = True
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            duration_ms = round((time.perf_counter() - start_mono) * 1000.0, 2)
+            if self.telemetry is not None:
+                self.telemetry.record_sleep(
+                    session_key=sk.canonical,
+                    duration_ms=duration_ms,
+                    prompt_tokens=prompt_tokens,
+                    completion_tokens=completion_tokens,
+                    events_processed=len(new_events),
+                    compacted=compacted,
+                    error=f"{type(exc).__name__}: {exc}",
+                )
+            raise
+
+        duration_ms = round((time.perf_counter() - start_mono) * 1000.0, 2)
+        claims_added = int(save_stats.get("claims_added", len(payload.claims) if payload else 0))
+        claims_embedded_count = int(save_stats.get("claims_embedded_count", 0))
+        claims_unmapped_person_id_count = int(save_stats.get("claims_unmapped_person_id_count", 0))
+        profiles_updated_count = int(
+            save_stats.get("profiles_updated_count", len(payload.profile_updates) if payload else 0)
+        )
+        max_profile_chars = int(save_stats.get("max_profile_chars", 0))
+        profile_truncated_count = int(save_stats.get("profile_truncated_count", 0))
+        episodes_added = int(
+            save_stats.get(
+                "episodes_added",
+                1 if (payload and (payload.episode_title.strip() or payload.episode_summary.strip())) else 0,
             )
-            if comp is not None:
-                if self._on_save_compaction is not None:
-                    res = self._on_save_compaction(comp)
-                    if asyncio.iscoroutine(res):
-                        await res
-                elif hasattr(self.event_store, "add_compaction"):
-                    getattr(self.event_store, "add_compaction")(comp)
-                self._compactions_created += 1
-                compacted = True
+        )
+
+        if self.telemetry is not None and (consolidated or compacted):
+            self.telemetry.record_sleep(
+                session_key=sk.canonical,
+                duration_ms=duration_ms,
+                prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens,
+                events_processed=len(new_events),
+                claims_added=claims_added,
+                claims_embedded_count=claims_embedded_count,
+                claims_unmapped_person_id_count=claims_unmapped_person_id_count,
+                profiles_updated_count=profiles_updated_count,
+                max_profile_chars=max_profile_chars,
+                profile_truncated_count=profile_truncated_count,
+                episodes_added=episodes_added,
+                compacted=compacted,
+            )
 
         return {
             "session_key": sk.canonical,
@@ -345,6 +415,14 @@ class SleepTimeDaemon:
             "claims_count": len(payload.claims) if payload else 0,
             "profile_updates_count": len(payload.profile_updates) if payload else 0,
             "episode_title": payload.episode_title if payload else "",
+            "claims_added": claims_added,
+            "claims_embedded_count": claims_embedded_count,
+            "claims_unmapped_person_id_count": claims_unmapped_person_id_count,
+            "profiles_updated_count": profiles_updated_count,
+            "max_profile_chars": max_profile_chars,
+            "profile_truncated_count": profile_truncated_count,
+            "episodes_added": episodes_added,
+            "duration_ms": duration_ms,
         }
 
     def _render_transcript(self, events: Sequence[SessionEvent]) -> str:

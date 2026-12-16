@@ -769,6 +769,7 @@ class OneBotInboundCodec:
                         "tile_box": list(tile.box),
                         "is_long_image_tile": True,
                         "long_image_orientation": slice_result.orientation,
+                        "tile_max_overlap_ratio": slice_result.tile_max_overlap_ratio,
                     }
                     if storage_local_path:
                         tile_extra["storage_path"] = str(storage_local_path)
@@ -923,15 +924,18 @@ class OneBotInboundCodec:
         wav_bytes = await self._fetch_record_wav_bytes(data)
         transcript: Optional[str] = None
         sha256: Optional[str] = None
+        asr_ms = 0.0
 
         if wav_bytes:
             sha256 = hashlib.sha256(wav_bytes).hexdigest()
             if self._asr is not None and self._asr.enabled:
+                asr_t0 = time.perf_counter()
                 transcript = await self._asr.safe_transcribe_bytes(
                     wav_bytes,
                     filename="voice.wav",
                     mime_type="audio/wav",
                 )
+                asr_ms = round((time.perf_counter() - asr_t0) * 1000.0, 2)
 
         att = MediaAttachment(
             media_id=f"{msg_id}_voice_{seg_index}",
@@ -942,6 +946,7 @@ class OneBotInboundCodec:
             extra={
                 "file": _clean_text(data.get("file")),
                 "file_id": _clean_text(data.get("file_id")),
+                "asr_ms": asr_ms,
             },
         )
         voice_text = f"[语音] {transcript}" if transcript else "[语音消息]"

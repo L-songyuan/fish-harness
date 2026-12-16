@@ -112,8 +112,8 @@ def _configure_logging(
 
     logging.basicConfig(
         level=level,
-        format="%(asctime)s | %(levelname)-7s | %(name)s | %(message)s",
-        datefmt="%H:%M:%S",
+        format="%(asctime)s.%(msecs)03d | %(levelname)-7s | %(name)s | %(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S",
         handlers=handlers or None,
         force=True,
     )
@@ -208,6 +208,30 @@ def build_parser() -> argparse.ArgumentParser:
     p_rep_run.add_argument("--maibot-dir", type=Path, default=None, help="Optional MaiBot dir to seed memory")
     p_rep_run.add_argument("--output", type=Path, default=None, help="Optional output scorecard JSON path")
 
+    # 5. diagnose
+    p_diag = sub.add_parser(
+        "diagnose",
+        help="Run zero-LLM Harness telemetry diagnostics, optional LLM review, and regression mining",
+    )
+    p_diag.add_argument("--config", type=Path, default=None, help="Path to config.toml (or FISH_HARNESS_CONFIG)")
+    p_diag.add_argument("--db-path", type=Path, default=None, help="Explicit path to harness.db")
+    p_diag.add_argument("--hours", type=float, default=24.0, help="Lookback window in hours (default: 24)")
+    p_diag.add_argument("--session", type=str, default=None, help="Optional canonical session_key filter")
+    p_diag.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON report instead of Markdown")
+    p_diag.add_argument("--output", type=Path, default=None, help="Optional file path to save the rendered report")
+    p_diag.add_argument("--llm-review", action="store_true", help="Run optional background LLM review over the report")
+    p_diag.add_argument(
+        "--export-regressions",
+        type=Path,
+        default=None,
+        help="Optional output path to export mined ReplayDataset regression JSON",
+    )
+    p_diag.add_argument(
+        "--no-redact",
+        action="store_true",
+        help="Disable PII redaction for --llm-review and --export-regressions (not recommended for sharing)",
+    )
+
     return parser
 
 
@@ -275,6 +299,94 @@ def _cmd_replay(args: argparse.Namespace) -> int:
         return 0 if scorecard.total_invariant_violations == 0 else 1
 
     return 2
+
+
+def _cmd_diagnose(args: argparse.Namespace) -> int:
+    from fish_harness.diagnostics import (
+        HarnessDiagnosticsAnalyzer,
+        mine_regression_cases,
+        run_llm_review,
+    )
+    from fish_harness.llm.provider import DeepSeekProvider
+    from fish_harness.llm.scheduler import ProviderConcurrencyScheduler
+    from fish_harness.store.db import HarnessDB
+
+    cfg = HarnessConfig.load(config_path=args.config)
+    db_path = Path(args.db_path) if args.db_path is not None else cfg.db_path
+    if not db_path.exists():
+        print(f"Error: database file not found: {db_path}", file=sys.stderr)
+        return 1
+
+    redact = not bool(args.no_redact)
+    llm_review_text = ""
+    regressions_exported: dict[str, Any] | None = None
+
+    with HarnessDB(db_path) as db:
+        analyzer = HarnessDiagnosticsAnalyzer(db)
+        report = analyzer.analyze(hours=float(args.hours), session_key=args.session or None)
+
+        if args.llm_review:
+            sched = ProviderConcurrencyScheduler(
+                max_concurrency=cfg.effective_max_concurrency,
+                default_provider_key=cfg.chat_scheduler_key,
+            )
+            provider = DeepSeekProvider(
+                cfg.chat,
+                sched,
+                provider_key=cfg.chat_scheduler_key,
+                first_chunk_timeout_s=cfg.llm_first_chunk_timeout_s,
+                total_timeout_s=cfg.llm_total_timeout_s,
+            )
+
+            async def _run_review() -> str:
+                try:
+                    return await run_llm_review(report, provider, redact=redact)
+                finally:
+                    await provider.aclose()
+
+            llm_review_text = asyncio.run(_run_review())
+
+        if args.export_regressions is not None:
+            mined = mine_regression_cases(
+                db,
+                hours=float(args.hours),
+                limit=30,
+                redact=redact,
+                session_key=args.session or None,
+            )
+            reg_path = Path(args.export_regressions)
+            reg_path.parent.mkdir(parents=True, exist_ok=True)
+            reg_path.write_text(json.dumps(mined, ensure_ascii=False, indent=2), encoding="utf-8")
+            regressions_exported = {
+                "path": str(reg_path),
+                "scenarios": len(mined.get("scenarios") or []),
+                "redacted": redact,
+            }
+
+    if args.as_json:
+        out_payload = report.to_dict()
+        if llm_review_text:
+            out_payload["llm_review"] = llm_review_text
+        if regressions_exported is not None:
+            out_payload["regressions_exported"] = regressions_exported
+        rendered = json.dumps(out_payload, ensure_ascii=False, indent=2)
+    else:
+        rendered = report.to_markdown()
+        if llm_review_text:
+            rendered = f"{rendered}\n\n## LLM Diagnostics Review\n\n{llm_review_text}\n"
+        if regressions_exported is not None:
+            rendered = (
+                f"{rendered}\n\n> Exported {regressions_exported['scenarios']} regression scenario(s) "
+                f"to `{regressions_exported['path']}` (redacted={regressions_exported['redacted']}).\n"
+            )
+
+    if args.output is not None:
+        out_path = Path(args.output)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(rendered, encoding="utf-8")
+
+    print(rendered)
+    return 0
 
 
 async def _serve_app(args: argparse.Namespace) -> int:
@@ -381,6 +493,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _cmd_migrate_maibot(args)
     if args.command == "replay":
         return _cmd_replay(args)
+    if args.command == "diagnose":
+        return _cmd_diagnose(args)
     if args.command == "run":
         try:
             return asyncio.run(_serve_app(args))

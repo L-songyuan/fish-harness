@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import inspect
 import logging
+import re
 import time
 import uuid
 from pathlib import Path
@@ -37,6 +38,7 @@ from fish_harness.store.db import HarnessDB
 from fish_harness.store.emoji_store import EmojiStore
 from fish_harness.store.events import SessionEventStore
 from fish_harness.store.memory import MemoryEngine
+from fish_harness.store.telemetry import TelemetryStore
 from fish_harness.store.tool_results import ToolResultStore
 from fish_harness.tools import LocalBrowserBridge, ToolRegistry, build_default_tool_registry
 from fish_harness.types import (
@@ -50,6 +52,114 @@ from fish_harness.types import (
 )
 
 logger = logging.getLogger("fish_harness.app")
+
+_PLACEHOLDER_TOKENS = frozenset(
+    {
+        "",
+        "user_uid",
+        "uid",
+        "user_id",
+        "unknown",
+        "none",
+        "null",
+        "n/a",
+        "na",
+        "无",
+        "暂无",
+        "未知",
+        "待补充",
+    }
+)
+_OWNERSHIP_CLAIM_RE = re.compile(r"(?:是.{0,12}的?主人|主人是|owner\s+of\b)", re.IGNORECASE)
+_BULLET_PREFIX_RE = re.compile(r"^\s*(?:[-*•·]+|\d+[.)、])\s*")
+
+
+def _is_trivial_claim(fact_key: str, value_text: str) -> bool:
+    """Filter empty, placeholder, or subjectless junk claims from Sleep-Time extraction."""
+    val = str(value_text or "").strip()
+    key = str(fact_key or "").strip()
+    if not val:
+        return True
+    if val.lower() in _PLACEHOLDER_TOKENS or key.lower() in ("user_uid", "placeholder"):
+        return True
+    core = re.sub(r"[\s\W_]+", "", val)
+    if len(core) < 4:
+        return True
+    # Bare single ASCII token without spaces or CJK (e.g. "lyria4") is a subjectless fragment.
+    if val.isascii() and " " not in val and len(val) < 16:
+        return True
+    return False
+
+
+def _strip_non_owner_ownership_claims(text: str) -> str:
+    """Strip prompt-injected ownership claims from non-owner person profile updates."""
+    kept: list[str] = []
+    for line in str(text or "").splitlines():
+        if _OWNERSHIP_CLAIM_RE.search(line):
+            continue
+        kept.append(line)
+    return "\n".join(kept).strip()
+
+
+def _merge_profile_summary(
+    existing: str,
+    delta: str,
+    *,
+    max_chars: int = 1600,
+    max_bullets: int = 12,
+) -> tuple[str, bool]:
+    """Deduplicate and roll over person profile bullets cleanly without freezing at a hard prefix slice.
+
+    Returns ``(merged_text, was_truncated)`` where ``was_truncated`` indicates whether older
+    bullets had to be rolled off or clipped to stay within ``max_bullets`` / ``max_chars``.
+    """
+    raw_lines: list[str] = []
+    for block in (existing or "", delta or ""):
+        for line in str(block).splitlines():
+            cleaned = line.strip()
+            if not cleaned or cleaned.startswith("#"):
+                continue
+            item = _BULLET_PREFIX_RE.sub("", cleaned).strip()
+            if len(item) < 2:
+                continue
+            raw_lines.append(item)
+
+    if not raw_lines:
+        return "", False
+
+    # Deduplicate keeping the latest phrasing/position.
+    deduped: list[str] = []
+    norm_to_idx: dict[str, int] = {}
+    for item in raw_lines:
+        norm = re.sub(r"\s+", " ", item).strip().lower()
+        if norm in norm_to_idx:
+            deduped[norm_to_idx[norm]] = ""
+        norm_to_idx[norm] = len(deduped)
+        deduped.append(item)
+    bullets = [b for b in deduped if b]
+
+    truncated = False
+    cap_bullets = max(1, int(max_bullets))
+    cap_chars = max(64, int(max_chars))
+
+    if len(bullets) > cap_bullets:
+        bullets = bullets[-cap_bullets:]
+        truncated = True
+
+    def _render(items: list[str]) -> str:
+        return "\n".join(f"- {b}" for b in items)
+
+    rendered = _render(bullets)
+    while len(rendered) > cap_chars and len(bullets) > 1:
+        bullets.pop(0)
+        truncated = True
+        rendered = _render(bullets)
+
+    if len(rendered) > cap_chars:
+        rendered = rendered[:cap_chars].rstrip()
+        truncated = True
+
+    return rendered, truncated
 
 
 class FishHarnessApp:
@@ -75,8 +185,14 @@ class FishHarnessApp:
         self.last_sleep_result: dict[str, Any] | None = None
         self.shadow_replay_summary: dict[str, Any] | None = None
 
-        # 1. Persistent SQLite stores
+        # 1. Persistent SQLite stores & Dual-Layer Telemetry
         self.db = HarnessDB(self.config.db_path)
+        self.telemetry = TelemetryStore(
+            self.db,
+            enabled=self.config.telemetry_enabled,
+            retention_days=self.config.telemetry_retention_days,
+            max_rows=self.config.telemetry_max_rows,
+        )
         self.event_store = SessionEventStore(self.db)
         self.emoji_store = EmojiStore(self.db, self.config.emoji_dir)
         self.tool_result_store = ToolResultStore(self.db)
@@ -96,12 +212,15 @@ class FishHarnessApp:
                 "first_chunk_timeout_s": self.config.llm_first_chunk_timeout_s,
                 "total_timeout_s": self.config.llm_total_timeout_s,
             }
-            if "high_effort_first_chunk_timeout_s" in inspect.signature(DeepSeekProvider).parameters:
+            prov_params = inspect.signature(DeepSeekProvider).parameters
+            if "high_effort_first_chunk_timeout_s" in prov_params:
                 provider_kwargs["high_effort_first_chunk_timeout_s"] = getattr(
                     self.config,
                     "llm_high_effort_first_chunk_timeout_s",
                     self.config.llm_first_chunk_timeout_s,
                 )
+            if "telemetry" in prov_params:
+                provider_kwargs["telemetry"] = self.telemetry
             self.provider = DeepSeekProvider(
                 self.config.chat,
                 self.scheduler,
@@ -142,6 +261,7 @@ class FishHarnessApp:
                 on_identity_mismatch=self._handle_identity_mismatch,
                 emoji_path_resolver=self.emoji_store.get_file_path,
                 ws_connector=ws_connector,
+                telemetry=self.telemetry,
             )
 
         # 6. Frozen Static ToolRegistry
@@ -177,6 +297,8 @@ class FishHarnessApp:
                 registry_kwargs["scheduler_provider_key"] = self.config.image_gen_scheduler_key
             if "browser_bridge" in reg_params and self.browser_bridge is not None:
                 registry_kwargs["browser_bridge"] = self.browser_bridge
+            if "telemetry" in reg_params:
+                registry_kwargs["telemetry"] = self.telemetry
             self.tool_registry = build_default_tool_registry(**registry_kwargs)
 
         # 7. Unified Single-Brain AgentLoop & SQ/EQ SessionManager
@@ -193,6 +315,7 @@ class FishHarnessApp:
             alias_hit_loader=self._load_alias_hits,
             on_trace_persisted=self._on_trace_persisted,
             trace_bus=self.trace_bus,
+            telemetry=self.telemetry,
         )
         self.delivery_worker = OutboundDeliveryWorker(
             self.config,
@@ -204,6 +327,7 @@ class FishHarnessApp:
             self.agent_loop,
             self.delivery_worker,
             on_turn_finished=self._on_turn_finished,
+            telemetry=self.telemetry,
         )
 
         # 8. Idle Sleep-Time Background Consolidation Daemon
@@ -216,10 +340,14 @@ class FishHarnessApp:
             session_activity_provider=self._session_activity_map,
             on_save_consolidation=self._save_consolidation,
             on_save_compaction=self.event_store.add_compaction,
+            telemetry=self.telemetry,
         )
 
         # 9. Local FastAPI Web GUI (bound to config.gui.host / port)
-        self.gui_app = create_gui_app(self, event_bus=self.trace_bus)
+        gui_kwargs: dict[str, Any] = {"event_bus": self.trace_bus}
+        if "telemetry" in inspect.signature(create_gui_app).parameters:
+            gui_kwargs["telemetry"] = self.telemetry
+        self.gui_app = create_gui_app(self, **gui_kwargs)
 
         self._started = False
         self._stopped = False
@@ -512,16 +640,24 @@ class FishHarnessApp:
                 merged[sk] = max(merged.get(sk, 0.0), float(ts))
         return merged
 
-    def _save_consolidation(
+    async def _save_consolidation(
         self,
         session_key: SessionKey,
         payload: ConsolidationPayload,
         events: list[SessionEvent],
-    ) -> None:
+    ) -> dict[str, Any]:
         sk = session_key.canonical
         ts_start = min((e.timestamp for e in events), default=time.time())
         ts_end = max((e.timestamp for e in events), default=time.time())
 
+        peer_ids = (
+            self.config.peer_bot_ids_for_group(session_key.chat_id)
+            if session_key.is_group
+            else self.config.all_peer_bot_ids()
+        )
+        excluded_bot_uids = {uid for uid in (*peer_ids, self.config.bot_qq) if uid}
+
+        episodes_added = 0
         if payload.episode_title.strip() or payload.episode_summary.strip():
             self.memory_engine.add_episode(
                 title=payload.episode_title.strip() or f"{sk} 对话摘要",
@@ -532,44 +668,102 @@ class FishHarnessApp:
                 keywords=list(payload.keywords),
                 source="sleep_time",
             )
+            episodes_added += 1
 
-        for claim in payload.claims:
-            if not claim.value_text.strip():
-                continue
-            self.memory_engine.upsert_fact(
-                content=claim.value_text.strip(),
-                session_key=sk,
-                person_id=claim.subject_uid or "",
-                scope_type=claim.scope_type or "chat",
-                scope_id=claim.subject_uid or sk,
-                fact_key=claim.fact_key.strip(),
-                authority=claim.authority if claim.authority in ("direct_user", "summary_derived", "unverified_chatter") else "summary_derived",
-                confidence=float(claim.confidence),
-                valid_from=claim.valid_from or ts_start,
-                source="sleep_time",
-            )
-
+        # Process profile updates FIRST (excluding peer_bot/self) so canonical person_ids exist
+        # before fact claims are linked!
+        profiles_updated_count = 0
+        max_profile_chars = 0
+        profile_truncated_count = 0
         for prof in payload.profile_updates:
             uid = str(prof.user_id or "").strip()
-            if not uid:
+            if not uid or uid.lower() in _PLACEHOLDER_TOKENS or uid in excluded_bot_uids:
                 continue
             existing = self.memory_engine.get_person_profile(uid)
             pid = existing["person_id"] if existing else f"qq_{uid}"
-            merged_text = existing["profile_text"] if existing else ""
-            if prof.summary_delta.strip():
-                merged_text = (
-                    f"{merged_text}\n{prof.summary_delta.strip()}".strip()
-                    if merged_text
-                    else prof.summary_delta.strip()
-                )
+            existing_text = existing["profile_text"] if existing else ""
+            raw_delta = str(prof.summary_delta or "").strip()
+            if uid != self.config.owner_qq:
+                raw_delta = _strip_non_owner_ownership_claims(raw_delta)
+                existing_text = _strip_non_owner_ownership_claims(existing_text)
+            merged_text, was_truncated = _merge_profile_summary(
+                existing_text,
+                raw_delta,
+                max_chars=1600,
+                max_bullets=12,
+            )
             self.memory_engine.upsert_person_profile(
                 person_id=pid,
                 user_id=uid,
                 canonical_name=prof.canonical_name.strip() or (existing["canonical_name"] if existing else uid),
-                profile_text=merged_text[:2000],
+                profile_text=merged_text,
                 aliases=list(prof.add_aliases),
                 source_note="sleep_time",
             )
+            profiles_updated_count += 1
+            max_profile_chars = max(max_profile_chars, len(merged_text))
+            if was_truncated:
+                profile_truncated_count += 1
+
+        claims_added = 0
+        claims_embedded_count = 0
+        claims_unmapped_person_id_count = 0
+        for claim in payload.claims:
+            val_text = str(claim.value_text or "").strip()
+            fact_key = str(claim.fact_key or "").strip()
+            if _is_trivial_claim(fact_key, val_text):
+                continue
+
+            raw_uid = str(claim.subject_uid or "").strip()
+            if raw_uid.lower() in _PLACEHOLDER_TOKENS:
+                raw_uid = ""
+            if raw_uid and raw_uid in excluded_bot_uids:
+                continue
+
+            canonical_pid = ""
+            if raw_uid:
+                existing_prof = self.memory_engine.get_person_profile(raw_uid)
+                if existing_prof is not None:
+                    canonical_pid = str(existing_prof["person_id"])
+                else:
+                    claims_unmapped_person_id_count += 1
+
+            res = await self.memory_engine.upsert_fact_async(
+                content=val_text,
+                session_key=sk,
+                person_id=canonical_pid,
+                scope_type=claim.scope_type or "chat",
+                scope_id=canonical_pid or sk,
+                fact_key=fact_key,
+                authority=claim.authority if claim.authority in ("direct_user", "summary_derived", "unverified_chatter") else "summary_derived",
+                confidence=float(claim.confidence),
+                valid_from=claim.valid_from or ts_start,
+                source="sleep_time",
+                embed=True,
+                lane="background",
+            )
+            claims_added += 1
+            entry_id = str(res.get("entry_id") or "")
+            if entry_id and self.memory_engine.embedding_client is not None:
+                try:
+                    vec_row = self.db.connect().execute(
+                        "SELECT 1 FROM memory_vectors WHERE entry_id = ? LIMIT 1",
+                        (entry_id,),
+                    ).fetchone()
+                    if vec_row is not None:
+                        claims_embedded_count += 1
+                except Exception:
+                    pass
+
+        return {
+            "claims_added": claims_added,
+            "claims_embedded_count": claims_embedded_count,
+            "claims_unmapped_person_id_count": claims_unmapped_person_id_count,
+            "profiles_updated_count": profiles_updated_count,
+            "max_profile_chars": max_profile_chars,
+            "profile_truncated_count": profile_truncated_count,
+            "episodes_added": episodes_added,
+        }
 
     # ------------------------------------------------------------------
     # GUI Control & Sandbox Hooks

@@ -96,13 +96,13 @@ def _is_voice_bubble(bubble: BubbleSpec) -> bool:
     return bool(bubble.voice_bytes or bubble.voice_path)
 
 
-def should_deliver_as_forward(
+def detect_forward_trigger_reason(
     bubbles: Sequence[BubbleSpec],
     config: HarnessConfig,
-) -> bool:
-    """Return True when bubbles should be packed into ONE merged QQ forward card."""
+) -> str:
+    """Return the trigger reason string if bubbles should be packed into ONE merged forward card, else ''."""
     if not getattr(config, "long_reply_forward_enabled", True):
-        return False
+        return ""
 
     eligible: list[tuple[BubbleSpec, str]] = []
     for bubble in bubbles:
@@ -113,14 +113,14 @@ def should_deliver_as_forward(
             eligible.append((bubble, cleaned))
 
     if not eligible:
-        return False
+        return ""
 
     if any(b.as_forward for b, _ in eligible):
-        return True
+        return "explicit"
 
     if getattr(config, "long_reply_forward_on_code_or_table", True):
         if any(contains_code_block_or_table(cleaned) for _, cleaned in eligible if cleaned):
-            return True
+            return "code_or_table"
 
     total_chars = sum(len(cleaned) for _, cleaned in eligible)
     text_bubble_count = sum(1 for _, cleaned in eligible if cleaned)
@@ -134,11 +134,21 @@ def should_deliver_as_forward(
     bubble_threshold = max(1, int(getattr(config, "long_reply_forward_bubble_threshold", 5)))
     line_threshold = max(1, int(getattr(config, "long_reply_forward_line_threshold", 10)))
 
-    return (
-        total_chars >= char_threshold
-        or text_bubble_count >= bubble_threshold
-        or total_lines >= line_threshold
-    )
+    if total_chars >= char_threshold:
+        return "char_threshold"
+    if text_bubble_count >= bubble_threshold:
+        return "bubble_threshold"
+    if total_lines >= line_threshold:
+        return "line_threshold"
+    return ""
+
+
+def should_deliver_as_forward(
+    bubbles: Sequence[BubbleSpec],
+    config: HarnessConfig,
+) -> bool:
+    """Return True when bubbles should be packed into ONE merged QQ forward card."""
+    return bool(detect_forward_trigger_reason(bubbles, config))
 
 
 @dataclass(frozen=True)
@@ -157,6 +167,7 @@ def evaluate_pre_gate(
     *,
     ambient_turn_times: Sequence[float] = (),
     now_mono: float | None = None,
+    last_ambient_reply_mono: float | None = None,
 ) -> PreGateDecision:
     """Deterministic zero-LLM inbound pre-gate enforcing peer-bot isolation & wake rules."""
     if event.sender_role == "self" or event.sender_id == config.bot_qq:
@@ -232,6 +243,14 @@ def evaluate_pre_gate(
     if recent_count >= effective_budget:
         return PreGateDecision(action="passive_buffer", reason="ambient_rate_limited")
 
+    cooldown_s = max(0.0, float(getattr(config, "ambient_post_reply_cooldown_s", 0.0) or 0.0))
+    if (
+        cooldown_s > 0.0
+        and last_ambient_reply_mono is not None
+        and (now - float(last_ambient_reply_mono)) < cooldown_s
+    ):
+        return PreGateDecision(action="passive_buffer", reason="ambient_post_reply_cooldown")
+
     return PreGateDecision(
         action="wake",
         reason="ambient_human_group",
@@ -283,6 +302,11 @@ class DeliveryOutcome:
     receipts: list[DeliveryReceipt]
     first_bubble_shipped: bool
     aborted: bool
+    mode: str = "normal"
+    forward_trigger_reason: str = ""
+    fell_back_to_normal: bool = False
+    duration_ms: float = 0.0
+    error: str | None = None
 
 
 class OutboundDeliveryWorker:
@@ -427,7 +451,9 @@ class OutboundDeliveryWorker:
         if not bubbles:
             return DeliveryOutcome(receipts=[], first_bubble_shipped=False, aborted=False)
 
-        if self.forward_sender is not None and should_deliver_as_forward(bubbles, self.config):
+        dlv_t0 = time.perf_counter()
+        fwd_reason = detect_forward_trigger_reason(bubbles, self.config) if self.forward_sender is not None else ""
+        if self.forward_sender is not None and fwd_reason:
             eligible_bubbles = [b for b in bubbles if not _is_voice_bubble(b)]
             voice_bubbles = [b for b in bubbles if _is_voice_bubble(b)]
 
@@ -445,6 +471,9 @@ class OutboundDeliveryWorker:
                     receipts=aborted_receipts,
                     first_bubble_shipped=False,
                     aborted=True,
+                    mode="forward",
+                    forward_trigger_reason=fwd_reason,
+                    duration_ms=round((time.perf_counter() - dlv_t0) * 1000.0, 2),
                 )
 
             if on_first_shipped is not None:
@@ -489,6 +518,11 @@ class OutboundDeliveryWorker:
                     receipts=fb_receipts,
                     first_bubble_shipped=fb_first_shipped,
                     aborted=fb_aborted,
+                    mode="normal",
+                    forward_trigger_reason=fwd_reason,
+                    fell_back_to_normal=True,
+                    duration_ms=round((time.perf_counter() - dlv_t0) * 1000.0, 2),
+                    error=raw_fwd.error,
                 )
 
             fwd_receipt = raw_fwd.model_copy(
@@ -508,6 +542,10 @@ class OutboundDeliveryWorker:
                     receipts=receipts,
                     first_bubble_shipped=False,
                     aborted=False,
+                    mode="forward",
+                    forward_trigger_reason=fwd_reason,
+                    duration_ms=round((time.perf_counter() - dlv_t0) * 1000.0, 2),
+                    error=fwd_receipt.error,
                 )
 
             if voice_bubbles:
@@ -525,10 +563,15 @@ class OutboundDeliveryWorker:
                 first_shipped = first_shipped or voice_shipped
                 aborted = voice_aborted
 
+            first_err = next((r.error for r in receipts if r.error), None)
             return DeliveryOutcome(
                 receipts=receipts,
                 first_bubble_shipped=first_shipped,
                 aborted=aborted,
+                mode="forward",
+                forward_trigger_reason=fwd_reason,
+                duration_ms=round((time.perf_counter() - dlv_t0) * 1000.0, 2),
+                error=first_err,
             )
 
         receipts, first_shipped, aborted = await self._deliver_bubbles_normally(
@@ -540,10 +583,14 @@ class OutboundDeliveryWorker:
             start_index=0,
             skip_first_delay=False,
         )
+        first_err = next((r.error for r in receipts if r.error), None)
         return DeliveryOutcome(
             receipts=receipts,
             first_bubble_shipped=first_shipped,
             aborted=aborted,
+            mode="normal",
+            duration_ms=round((time.perf_counter() - dlv_t0) * 1000.0, 2),
+            error=first_err,
         )
 
     async def enqueue_and_deliver(
@@ -580,6 +627,7 @@ class SessionActor:
         clock_fn: Callable[[], float] | None = None,
         check_stale_wall_clock: bool = True,
         preempt_grace_window_s: float = 8.0,
+        telemetry: Any = None,
     ) -> None:
         self.session_key = session_key
         self.config = config
@@ -589,6 +637,7 @@ class SessionActor:
         self._clock_fn = clock_fn or time.time
         self._check_stale_wall_clock = check_stale_wall_clock
         self._preempt_grace_window_s = max(0.0, float(preempt_grace_window_s))
+        self.telemetry = telemetry if telemetry is not None else getattr(agent_loop, "telemetry", None)
 
         self._passive_buffer: deque[InboundEvent] = deque(maxlen=passive_buffer_maxlen)
         self._known_peer_bot_msg_ids: deque[str] = deque(maxlen=256)
@@ -600,10 +649,14 @@ class SessionActor:
         self._debounce_handle: asyncio.TimerHandle | None = None
 
         self._ambient_turn_times: deque[float] = deque(maxlen=64)
+        self._last_ambient_reply_mono: float | None = None
         self._reconsidering: bool = False
 
         self._active_turn_task: asyncio.Task[None] | None = None
         self._active_cancel_event: asyncio.Event | None = None
+        self._active_cancel_reason: str = ""
+        self._active_turn_trigger_reason: str = ""
+        self._active_turn_in_round1_llm: bool = False
         self._active_turn_batch: list[InboundEvent] = []
         self._active_turn_burst: list[InboundEvent] = []
         self._active_turn_passive: list[InboundEvent] = []
@@ -615,6 +668,8 @@ class SessionActor:
         self._active_delivery_task: asyncio.Task[None] | None = None
         self._active_delivery_abort: asyncio.Event | None = None
         self._first_bubble_shipped: bool = False
+        self._last_bot_reply_wall_ts: float | None = None
+        self._last_bot_reply_trace_id: str = ""
         self._last_activity_ts: float = time.time()
         self._closed: bool = False
 
@@ -633,6 +688,65 @@ class SessionActor:
             return False
         return (now_wall - event.timestamp) > self.config.stale_message_cutoff_seconds
 
+    def _emit_gate_telemetry(
+        self,
+        event: InboundEvent,
+        *,
+        action: str,
+        reason: str,
+        debounce_s: float,
+        now_mono: float,
+        extra: dict[str, Any] | None = None,
+    ) -> None:
+        if self.telemetry is None:
+            return
+        window = max(1.0, self.config.ambient_rate_window_seconds)
+        recent_count = sum(1 for ts in self._ambient_turn_times if (now_mono - ts) <= window)
+        eff_budget = (
+            max(1, int(round(self.config.ambient_rate_max_turns * min(1.0, self.config.group_talk_value))))
+            if self.config.group_talk_value > 0.0
+            else 0
+        )
+        self.telemetry.record_gate(
+            session_key=self.session_key.canonical,
+            msg_id=event.msg_id,
+            sender_role=event.sender_role,
+            action=action,
+            reason=reason,
+            debounce_s=debounce_s,
+            pending_count=len(self._pending_burst),
+            ambient_recent_count=recent_count,
+            ambient_budget=eff_budget,
+            extra=extra,
+        )
+
+    def _check_user_correction_telemetry(self, event: InboundEvent, now_wall: float) -> None:
+        if self.telemetry is None or event.sender_role not in ("human", "owner"):
+            return
+        reply_ts = self._last_bot_reply_wall_ts
+        reply_tid = self._last_bot_reply_trace_id
+        if reply_ts is None and hasattr(self.agent_loop, "get_last_bot_reply"):
+            info = self.agent_loop.get_last_bot_reply(self.session_key)
+            if info is not None:
+                reply_ts, reply_tid = info
+        if reply_ts is None:
+            return
+        replies_to_bot = bool(
+            event.quote is not None
+            and (event.quote.sender_role == "self" or event.quote.sender_id == self.config.bot_qq)
+        )
+        self.telemetry.check_and_record_user_correction(
+            session_key=self.session_key.canonical,
+            text=event.text,
+            sender_role=event.sender_role,
+            preceding_trace_id=reply_tid,
+            msg_id=event.msg_id,
+            seconds_since_bot_reply=max(0.0, now_wall - reply_ts),
+            mentions_bot=event.mentions_bot,
+            replies_to_bot=replies_to_bot,
+            is_private=self.session_key.is_private,
+        )
+
     def enqueue(self, event: InboundEvent) -> PreGateDecision:
         """Accept an inbound event into SQ, run zero-LLM Pre-Gate, and handle debounce/steering."""
         if self._closed:
@@ -646,56 +760,111 @@ class SessionActor:
         if event.sender_role == "peer_bot" or self.config.is_peer_bot(event.sender_id, group_id):
             self._known_peer_bot_msg_ids.append(event.msg_id)
 
+        self._check_user_correction_telemetry(event, now_wall)
+
         decision = evaluate_pre_gate(
             event,
             self.config,
             ambient_turn_times=self._ambient_turn_times,
             now_mono=now_mono,
+            last_ambient_reply_mono=self._last_ambient_reply_mono,
         )
 
         if decision.action == "ignore":
+            self._emit_gate_telemetry(
+                event,
+                action=decision.action,
+                reason=decision.reason,
+                debounce_s=0.0,
+                now_mono=now_mono,
+            )
             return decision
 
         if decision.action == "passive_buffer":
             self._passive_buffer.append(event)
+            self._emit_gate_telemetry(
+                event,
+                action=decision.action,
+                reason=decision.reason,
+                debounce_s=0.0,
+                now_mono=now_mono,
+            )
             return decision
 
         if self._is_stale_event(event, now_wall):
             self._passive_buffer.append(event)
-            return PreGateDecision(action="passive_buffer", reason="stale_event_buffered")
+            stale_dec = PreGateDecision(action="passive_buffer", reason="stale_event_buffered")
+            self._emit_gate_telemetry(
+                event,
+                action=stale_dec.action,
+                reason=stale_dec.reason,
+                debounce_s=0.0,
+                now_mono=now_mono,
+            )
+            return stale_dec
 
-        # Codex Live Steering: preempt in-flight LLM stream or pre-bubble-0 EQ delivery
-        # when the same human speaker (or private chat user) sends a follow-up.
-        # Ambient budget is charged once when the turn actually launches (not per raw msg).
+        # Codex Live Steering: preempt in-flight LLM stream or pre-bubble-0 EQ delivery.
+        # [P0-2] When an uncommitted ambient_human_group turn is awaiting Round-1 SSE (and not
+        # reconsidering), a new human message queuing into _pending_burst would cause loop.py to
+        # discard its emit_reply as `superseded` anyway — cancel the SSE stream immediately even
+        # past preempt_grace_window_s so we free the concurrency slot and merge messages cleanly!
         same_speaker_followup = (
             self.session_key.is_private
             or event.sender_id in self._active_turn_speakers
         )
         turn_running = self._active_turn_task is not None and not self._active_turn_task.done()
         eq_running = self._active_delivery_task is not None and not self._active_delivery_task.done()
+        is_ambient_supersede_cancel = (
+            self._active_turn_trigger_reason == "ambient_human_group"
+            and not self._reconsidering
+            and not self._active_turn_committed
+            and self._active_turn_in_round1_llm
+            and event.sender_role in ("human", "owner")
+        )
 
-        if turn_running and same_speaker_followup and self._active_cancel_event is not None:
+        if turn_running and self._active_cancel_event is not None:
             turn_elapsed = (
                 (now_mono - self._active_turn_started_mono)
                 if self._active_turn_started_mono is not None
                 else 0.0
             )
-            can_preempt = (
-                not self._active_turn_committed
-                and turn_elapsed <= self._preempt_grace_window_s
-            )
-            if can_preempt:
-                # Signal cooperative cancellation; _run_turn_and_dispatch_eq rolls back
-                # uncommitted burst + passive_buffer only if Round 1 did not commit.
-                self._active_cancel_event.set()
-            else:
-                logger.info(
-                    "Skipping preemption for %s follow-up (committed=%s elapsed=%.2fs grace=%.2fs)",
-                    self.session_key.canonical,
-                    self._active_turn_committed,
-                    turn_elapsed,
-                    self._preempt_grace_window_s,
+            if same_speaker_followup:
+                can_preempt = not self._active_turn_committed and (
+                    turn_elapsed <= self._preempt_grace_window_s or is_ambient_supersede_cancel
                 )
+                if can_preempt:
+                    # Signal cooperative cancellation; _run_turn_and_dispatch_eq rolls back
+                    # uncommitted burst + passive_buffer only if Round 1 did not commit.
+                    self._active_cancel_reason = (
+                        "same_speaker_preempt"
+                        if turn_elapsed <= self._preempt_grace_window_s
+                        else "ambient_supersede"
+                    )
+                    self._active_cancel_event.set()
+                else:
+                    logger.info(
+                        "Skipping preemption for %s follow-up (committed=%s elapsed=%.2fs grace=%.2fs)",
+                        self.session_key.canonical,
+                        self._active_turn_committed,
+                        turn_elapsed,
+                        self._preempt_grace_window_s,
+                    )
+                    self._emit_gate_telemetry(
+                        event,
+                        action="preempt_skipped",
+                        reason="preempt_skipped",
+                        debounce_s=0.0,
+                        now_mono=now_mono,
+                        extra={
+                            "elapsed_s": round(turn_elapsed, 3),
+                            "grace_s": self._preempt_grace_window_s,
+                            "committed": self._active_turn_committed,
+                            "same_speaker": True,
+                        },
+                    )
+            elif is_ambient_supersede_cancel:
+                self._active_cancel_reason = "ambient_supersede"
+                self._active_cancel_event.set()
         elif eq_running and same_speaker_followup and self._active_delivery_abort is not None:
             # Abort unsent bubbles in EQ; Turn 1 already committed inbound_batch,
             # so never re-merge _active_turn_batch into _pending_burst.
@@ -710,6 +879,13 @@ class SessionActor:
         remaining_cap = max(0.0, self.config.debounce_max_batch_seconds - elapsed)
         wait_s = min(decision.debounce_s, remaining_cap)
         self._pending_fire_at_mono = now_mono + wait_s
+        self._emit_gate_telemetry(
+            event,
+            action=decision.action,
+            reason=decision.reason,
+            debounce_s=wait_s,
+            now_mono=now_mono,
+        )
         self._schedule_debounce(wait_s)
         return decision
 
@@ -749,6 +925,9 @@ class SessionActor:
         self._active_turn_burst = []
         self._active_turn_passive = []
         self._active_turn_reasons = []
+        self._active_turn_trigger_reason = ""
+        self._active_cancel_reason = ""
+        self._active_turn_in_round1_llm = False
         self._active_turn_committed = False
         self._active_turn_started_mono = None
         self._active_turn_ambient_ts = None
@@ -830,6 +1009,9 @@ class SessionActor:
         self._active_turn_burst = burst
         self._active_turn_passive = passive_context
         self._active_turn_reasons = reasons
+        self._active_turn_trigger_reason = trigger_reason
+        self._active_cancel_reason = ""
+        self._active_turn_in_round1_llm = False
         self._active_turn_speakers = {ev.sender_id for ev in burst if ev.sender_role != "peer_bot"}
         self._active_turn_committed = False
         self._active_turn_started_mono = now_mono
@@ -858,6 +1040,10 @@ class SessionActor:
             if self._active_cancel_event is cancel_event:
                 self._active_turn_committed = True
 
+        def _set_round1_llm(active: bool) -> None:
+            if self._active_cancel_event is cancel_event:
+                self._active_turn_in_round1_llm = bool(active)
+
         run_kwargs: dict[str, Any] = {
             "trigger_reason": trigger_reason,
             "cancel_event": cancel_event,
@@ -865,6 +1051,10 @@ class SessionActor:
         }
         if _supports_kwarg(self.agent_loop.run_turn, "on_inbound_committed"):
             run_kwargs["on_inbound_committed"] = _mark_committed
+        if _supports_kwarg(self.agent_loop.run_turn, "cancel_reason_getter"):
+            run_kwargs["cancel_reason_getter"] = lambda: self._active_cancel_reason
+        if _supports_kwarg(self.agent_loop.run_turn, "on_llm_call_state"):
+            run_kwargs["on_llm_call_state"] = _set_round1_llm
         # Only yield an unsolicited turn to a burst which will already run.
         # Passive messages (including other bots) cannot force another model call.
         if (
@@ -900,11 +1090,14 @@ class SessionActor:
                 self._schedule_pending_flush()
 
         if outcome.preempted:
+            was_ambient_supersede = self._active_cancel_reason == "ambient_supersede"
             self._refund_ambient_ts()
             if not outcome.inbound_committed:
                 self._restore_uncommitted_batch()
             self._clear_turn_context()
             self._active_turn_speakers.clear()
+            if was_ambient_supersede:
+                self._reconsidering = True
             self._schedule_pending_flush()
             return
 
@@ -916,6 +1109,12 @@ class SessionActor:
             "stay_silent_empty",
         ):
             self._refund_ambient_ts()
+        if (
+            trigger_reason == "ambient_human_group"
+            and outcome.bubbles
+            and outcome.action_taken in ("emit_reply", "emit_reply_fallback", "send_emoji", "send_voice")
+        ):
+            self._last_ambient_reply_mono = time.monotonic()
 
         if not outcome.bubbles:
             self._clear_turn_context()
@@ -967,6 +1166,72 @@ class SessionActor:
             self._active_turn_speakers.clear()
 
         outcome.trace.bubbles_delivered = [r.model_dump() for r in delivery.receipts]
+        if any(r.status in ("sent", "dry_run") for r in delivery.receipts):
+            self._last_bot_reply_wall_ts = time.time()
+            self._last_bot_reply_trace_id = outcome.trace.trace_id
+        if self.telemetry is not None:
+            sent_logical = sum(
+                int(r.node_count or 1) if r.mode == "forward" else 1
+                for r in delivery.receipts
+                if r.status in ("sent", "dry_run")
+            )
+            aborted_cnt = sum(1 for r in delivery.receipts if r.status == "aborted")
+            failed_cnt = sum(1 for r in delivery.receipts if r.status == "failed")
+            blocked_cnt = sum(1 for r in delivery.receipts if r.status == "blocked")
+            node_cnt = sum(int(r.node_count or 0) for r in delivery.receipts if r.mode == "forward")
+            if failed_cnt > 0:
+                agg_status = "failed"
+            elif blocked_cnt > 0 and sent_logical == 0:
+                agg_status = "blocked"
+            elif delivery.aborted and sent_logical == 0:
+                agg_status = "aborted"
+            elif any(r.status == "sent" for r in delivery.receipts):
+                agg_status = "sent"
+            else:
+                agg_status = "dry_run"
+            self.telemetry.record_delivery(
+                session_key=self.session_key.canonical,
+                trace_id=outcome.trace.trace_id,
+                mode=delivery.mode,
+                status=agg_status,
+                node_count=node_cnt,
+                bubble_count=len(outcome.bubbles),
+                forward_trigger_reason=delivery.forward_trigger_reason,
+                fell_back_to_normal=delivery.fell_back_to_normal,
+                aborted_pre_bubble0=bool(delivery.aborted and not delivery.first_bubble_shipped),
+                duration_ms=delivery.duration_ms,
+                error=delivery.error,
+                extra={
+                    "bubbles_emitted": len(outcome.bubbles),
+                    "bubbles_sent_logical": sent_logical,
+                    "bubbles_aborted": aborted_cnt,
+                    "bubbles_failed": failed_cnt,
+                    "aborted_after_bubble0": bool(delivery.aborted and delivery.first_bubble_shipped),
+                },
+            )
+            if delivery.fell_back_to_normal:
+                self.telemetry.record_quality_signal(
+                    session_key=self.session_key.canonical,
+                    trace_id=outcome.trace.trace_id,
+                    signal_code="forward_fallback",
+                    severity="warn",
+                    category="delivery",
+                    summary="Merged-forward delivery failed and fell back to normal bubble delivery",
+                    duration_ms=delivery.duration_ms,
+                    details={"error": str(delivery.error or "")[:200], "bubble_count": len(outcome.bubbles)},
+                )
+            if failed_cnt > 0:
+                err_msg = delivery.error or next((r.error for r in delivery.receipts if r.status == "failed" and r.error), "delivery_failed")
+                self.telemetry.record_quality_signal(
+                    session_key=self.session_key.canonical,
+                    trace_id=outcome.trace.trace_id,
+                    signal_code="delivery_failed",
+                    severity="error",
+                    category="delivery",
+                    summary=f"Outbound delivery failed ({str(err_msg)[:140]})",
+                    duration_ms=delivery.duration_ms,
+                    details={"failed_count": failed_cnt, "mode": delivery.mode, "error": str(err_msg)[:200]},
+                )
         self.agent_loop.event_store.append(
             SessionEvent(
                 session_key=self.session_key,
@@ -1045,11 +1310,13 @@ class SessionManager:
         delivery_worker: OutboundDeliveryWorker | None = None,
         *,
         on_turn_finished: Callable[[SessionKey, TurnOutcome, DeliveryOutcome | None], Awaitable[None] | None] | None = None,
+        telemetry: Any = None,
     ) -> None:
         self.config = config
         self.agent_loop = agent_loop
         self.delivery_worker = delivery_worker or OutboundDeliveryWorker(config)
         self._on_turn_finished = on_turn_finished
+        self.telemetry = telemetry if telemetry is not None else getattr(agent_loop, "telemetry", None)
         self._actors: dict[str, SessionActor] = {}
 
     def get_actor(self, session_key: SessionKey | str) -> SessionActor:
@@ -1062,6 +1329,7 @@ class SessionManager:
                 agent_loop=self.agent_loop,
                 delivery_worker=self.delivery_worker,
                 on_turn_finished=self._on_turn_finished,
+                telemetry=self.telemetry,
             )
             self._actors[sk.canonical] = actor
         return actor

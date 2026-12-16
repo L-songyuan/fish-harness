@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import inspect
 import json
 import time
 import uuid
@@ -171,6 +173,14 @@ def format_pinned_memory_block(pinned_facts: Sequence[PinnedFact]) -> str | None
         lines.append(f"- ({fact.authority}) {key_prefix}{fact.content}")
     lines.append("</pinned_memory>")
     return "\n".join(lines)
+
+
+def pinned_facts_sha8(pinned_facts: Sequence[PinnedFact]) -> str:
+    """Return an 8-hex SHA-256 fingerprint of the deterministic pinned-memory block (empty if none)."""
+    block = format_pinned_memory_block(pinned_facts)
+    if not block:
+        return ""
+    return hashlib.sha256(block.encode("utf-8")).hexdigest()[:8]
 
 
 def _format_ts(ts: float) -> str:
@@ -388,6 +398,41 @@ class SurfaceBuilder:
     def invalidate_system_prompt(self) -> None:
         self._frozen_system_prompt = None
 
+    def system_prompt_sha8(self) -> str:
+        """Return a stable 8-hex SHA-256 digest of the Token-0 frozen system prompt."""
+        return hashlib.sha256(self.frozen_system_prompt.encode("utf-8")).hexdigest()[:8]
+
+    @staticmethod
+    def _event_has_visual_media(ev: SessionEvent) -> bool:
+        if ev.kind == "inbound_batch":
+            for raw_ev in ev.payload.get("events") or []:
+                atts = (
+                    raw_ev.attachments
+                    if isinstance(raw_ev, InboundEvent)
+                    else (raw_ev.get("attachments") or [] if isinstance(raw_ev, dict) else [])
+                )
+                for att in atts:
+                    kind = att.kind if isinstance(att, MediaAttachment) else str((att or {}).get("kind") or "")
+                    if kind in ("image", "sticker", "gif_storyboard"):
+                        return True
+        elif ev.kind == "tool_result":
+            return bool(ev.payload.get("image_attachments"))
+        return False
+
+    @classmethod
+    def count_pruned_image_events(
+        cls,
+        events: Sequence[SessionEvent],
+        cutoff_before: int,
+        cutoff_after: int,
+    ) -> int:
+        """Count visual events whose image binaries were newly pruned by advancing cutoff."""
+        lo = int(cutoff_before or 0)
+        hi = int(cutoff_after or 0)
+        if hi <= lo:
+            return 0
+        return sum(1 for ev in events if lo < ev.seq <= hi and cls._event_has_visual_media(ev))
+
     def compute_image_cutoff_seq(
         self,
         events: Sequence[SessionEvent],
@@ -395,10 +440,18 @@ class SurfaceBuilder:
         compactions: Sequence[SurfaceCompaction] = (),
         recent_image_turns_keep: int | None = None,
         min_cutoff_seq: int = 0,
+        freeze_at_compaction: bool = False,
     ) -> int:
-        """Compute a monotonic turn-aligned seq cutoff retaining only recent visual attachments."""
+        """Compute a monotonic turn-aligned seq cutoff for visual attachments.
+
+        When ``freeze_at_compaction=True`` (used by ``AgentLoop`` on hot sessions), the cutoff
+        stays strictly frozen at ``max(min_cutoff_seq, compaction.end_seq)`` so historical user
+        messages are NEVER mutated mid-prefix (preventing Disk KV-Cache cliffs).
+        """
         compaction_cutoff = max((c.end_seq for c in compactions), default=0)
         cutoff = max(int(min_cutoff_seq or 0), compaction_cutoff)
+        if freeze_at_compaction:
+            return cutoff
         keep_turns = (
             self.config.recent_image_turns_keep
             if recent_image_turns_keep is None
@@ -634,7 +687,13 @@ class CompactionManager:
         trigger_tokens: int | None = None,
     ) -> bool:
         threshold = trigger_tokens if trigger_tokens is not None else self.config.compaction_trigger_tokens
-        messages = self.surface_builder.build(events, compactions=compactions, pinned_facts=pinned_facts)
+        compaction_cutoff = max((c.end_seq for c in compactions), default=0)
+        messages = self.surface_builder.build(
+            events,
+            compactions=compactions,
+            pinned_facts=pinned_facts,
+            image_cutoff_seq=compaction_cutoff,
+        )
         return estimate_messages_tokens(messages) >= threshold
 
     def _find_safe_cut_boundary(
@@ -723,12 +782,24 @@ class CompactionManager:
             LLMMessage(role="user", content=f"请压缩以下会话片段(seq {start_seq}..{cut_end_seq})并输出JSON:\n\n{transcript}"),
         ]
 
+        chat_kwargs: dict[str, Any] = {
+            "effort": self.config.utility_reasoning_effort,
+            "max_tokens": self.config.max_tokens_utility,
+            "lane": "background",
+            "response_format": {"type": "json_object"},
+        }
+        try:
+            chat_sig = inspect.signature(provider.chat)
+            if "session_key" in chat_sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in chat_sig.parameters.values()
+            ):
+                chat_kwargs["session_key"] = session_key.canonical
+        except (TypeError, ValueError):
+            pass
+
         resp = await provider.chat(
             prompt_messages,
-            effort=self.config.utility_reasoning_effort,
-            max_tokens=self.config.max_tokens_utility,
-            lane="background",
-            response_format={"type": "json_object"},
+            **chat_kwargs,
         )
 
         parsed = self._parse_compaction_json(resp.content)

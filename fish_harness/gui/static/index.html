@@ -748,16 +748,185 @@
       border-radius: var(--radius-md);
     }
 
+    /* Diagnostics & Insights Tab */
+    .health-hero {
+      display: grid;
+      grid-template-columns: 210px 1fr;
+      gap: 18px;
+      align-items: center;
+    }
+    .health-score-box {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      padding: 18px 14px;
+      border-radius: var(--radius-md);
+      background: rgba(15, 23, 42, 0.72);
+      border: 1px solid var(--border-strong);
+      text-align: center;
+    }
+    .health-score-num {
+      font-size: 42px;
+      font-weight: 800;
+      font-family: var(--font-mono);
+      line-height: 1.05;
+      letter-spacing: -1.2px;
+    }
+    .grade-pill {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      margin-top: 8px;
+      padding: 3px 12px;
+      border-radius: 99px;
+      font-size: 12px;
+      font-weight: 700;
+      font-family: var(--font-mono);
+      border: 1px solid transparent;
+    }
+    .grade-A { background: rgba(52, 211, 153, 0.16); color: var(--accent-emerald); border-color: rgba(52, 211, 153, 0.4); }
+    .grade-B { background: rgba(56, 189, 248, 0.16); color: var(--accent-cyan); border-color: rgba(56, 189, 248, 0.4); }
+    .grade-C { background: rgba(251, 191, 36, 0.16); color: var(--accent-amber); border-color: rgba(251, 191, 36, 0.4); }
+    .grade-D, .grade-F { background: rgba(251, 113, 133, 0.16); color: var(--accent-rose); border-color: rgba(251, 113, 133, 0.45); }
+
+    .ins-mini-grid {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 10px;
+    }
+    .ins-stat {
+      padding: 10px 12px;
+      border-radius: var(--radius-sm);
+      background: rgba(30, 41, 59, 0.42);
+      border: 1px solid var(--border-subtle);
+    }
+    .ins-stat-val {
+      font-size: 18px;
+      font-weight: 700;
+      font-family: var(--font-mono);
+      margin-top: 2px;
+    }
+    .ins-stat-sub {
+      font-size: 11px;
+      color: var(--text-muted);
+      font-family: var(--font-mono);
+      margin-top: 2px;
+    }
+
+    .token-split-bar {
+      height: 10px;
+      border-radius: 99px;
+      background: rgba(148, 163, 184, 0.14);
+      overflow: hidden;
+      display: flex;
+    }
+    .token-split-fg { background: linear-gradient(90deg, #0ea5e9, #38bdf8); height: 100%; transition: width 0.3s ease; }
+    .token-split-bg { background: linear-gradient(90deg, #8b5cf6, #a78bfa); height: 100%; transition: width 0.3s ease; }
+
+    .waterfall-list { display: flex; flex-direction: column; gap: 10px; }
+    .wf-row {
+      display: grid;
+      grid-template-columns: 155px 1fr 185px;
+      gap: 12px;
+      align-items: center;
+      font-size: 12.5px;
+    }
+    .wf-label { display: flex; flex-direction: column; gap: 1px; }
+    .wf-track {
+      position: relative;
+      height: 18px;
+      border-radius: 6px;
+      background: rgba(148, 163, 184, 0.1);
+      overflow: hidden;
+      border: 1px solid rgba(148, 163, 184, 0.12);
+    }
+    .wf-bar-p95 {
+      position: absolute;
+      left: 0;
+      top: 0;
+      bottom: 0;
+      border-radius: 5px;
+      background: rgba(167, 139, 250, 0.34);
+      border-right: 2px solid var(--accent-violet);
+      transition: width 0.3s ease;
+    }
+    .wf-bar-p50 {
+      position: absolute;
+      left: 0;
+      top: 3px;
+      bottom: 3px;
+      border-radius: 4px;
+      background: linear-gradient(90deg, #0ea5e9, #34d399);
+      transition: width 0.3s ease;
+    }
+    .wf-vals {
+      text-align: right;
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      white-space: nowrap;
+    }
+
+    .funnel-row {
+      display: grid;
+      grid-template-columns: 145px 1fr 68px;
+      gap: 10px;
+      align-items: center;
+      font-size: 12.5px;
+    }
+    .funnel-track {
+      height: 10px;
+      border-radius: 99px;
+      background: rgba(148, 163, 184, 0.12);
+      overflow: hidden;
+    }
+    .funnel-fill { height: 100%; border-radius: 99px; transition: width 0.3s ease; }
+
+    .trace-link {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 2px 8px;
+      border-radius: 6px;
+      border: 1px solid rgba(56, 189, 248, 0.35);
+      background: rgba(56, 189, 248, 0.1);
+      color: var(--accent-cyan);
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      cursor: pointer;
+      transition: all 0.15s ease;
+    }
+    .trace-link:hover {
+      background: rgba(56, 189, 248, 0.22);
+      border-color: var(--accent-cyan);
+      color: #e0f2fe;
+    }
+
+    .rec-item {
+      padding: 12px 14px;
+      border-radius: var(--radius-md);
+      background: rgba(15, 23, 42, 0.72);
+      border: 1px solid var(--border-subtle);
+      border-left: 4px solid var(--accent-cyan);
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .rec-item.rec-P0 { border-left-color: var(--accent-rose); background: rgba(251, 113, 133, 0.06); }
+    .rec-item.rec-P1 { border-left-color: var(--accent-amber); background: rgba(251, 191, 36, 0.05); }
+    .rec-item.rec-P2 { border-left-color: var(--accent-cyan); background: rgba(56, 189, 248, 0.05); }
+
     @media (max-width: 1120px) {
-      .grid-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-      .sandbox-grid { grid-template-columns: 1fr; }
+      .grid-4, .ins-mini-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .sandbox-grid, .health-hero { grid-template-columns: 1fr; }
     }
     @media (max-width: 860px) {
       .app-shell { grid-template-columns: 1fr; }
       .sidebar { position: static; height: auto; border-right: none; border-bottom: 1px solid var(--border-subtle); }
       .nav-list { flex-direction: row; flex-wrap: wrap; }
       .nav-btn { width: auto; }
-      .grid-2, .grid-3, .grid-4, .support-qr-grid { grid-template-columns: 1fr; }
+      .grid-2, .grid-3, .grid-4, .ins-mini-grid, .support-qr-grid { grid-template-columns: 1fr; }
+      .wf-row { grid-template-columns: 120px 1fr 140px; }
       .main { padding: 16px; }
     }
   </style>
@@ -824,6 +993,11 @@
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
           <span>测试沙盒</span>
           <span class="nav-badge">DRY</span>
+        </button>
+        <button class="nav-btn" data-tab="insights">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 3v18h18"/><path d="M7 15l4-4 3 3 5-7"/><circle cx="19" cy="7" r="1.5" fill="currentColor"/></svg>
+          <span>改进洞察</span>
+          <span class="nav-badge" id="badge-insights">—</span>
         </button>
         <button class="nav-btn" data-tab="system">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09c-.66 0-1.25.4-1.51 1z"/></svg>
@@ -1186,7 +1360,184 @@
         </div>
       </section>
 
-      <!-- TAB 6: SYSTEM & CONFIG -->
+      <!-- TAB 6: INSIGHTS & DIAGNOSTICS -->
+      <section class="tab-pane" id="tab-insights">
+        <div class="page-header">
+          <div>
+            <h1 class="page-title">改进洞察 · Diagnostics &amp; Insights</h1>
+            <p class="page-desc">零 LLM 成本双层埋点诊断：健康总评、阶段耗时瀑布、门控漏斗、KV-Cache 断崖归因与回归集自动挖掘</p>
+          </div>
+          <div class="flex">
+            <select class="select" id="ins-hours" onchange="loadInsights()">
+              <option value="6">近 6 小时 (6h)</option>
+              <option value="24" selected>近 24 小时 (24h)</option>
+              <option value="72">近 72 小时 (72h)</option>
+              <option value="168">近 7 天 (7d)</option>
+            </select>
+            <select class="select" id="ins-session-filter" onchange="loadInsights()">
+              <option value="">全部会话</option>
+            </select>
+            <button class="btn btn-sm" id="btn-ins-refresh" onclick="loadInsights()">刷新诊断</button>
+            <button class="btn btn-sm" id="btn-ins-copy-md" onclick="copyInsightsMarkdown()">复制 Markdown 报告</button>
+            <button class="btn btn-primary btn-sm" id="btn-ins-export-reg" onclick="exportRegressionsJson()">导出脱敏回归集 (.json)</button>
+          </div>
+        </div>
+
+        <!-- 1. Health Overview Card -->
+        <div class="card" style="margin-bottom:16px;">
+          <div class="card-header">
+            <div class="card-title">健康总评卡片 · Health Scorecard</div>
+            <div class="flex">
+              <span class="badge badge-slate" id="ins-data-sources">等待分析</span>
+              <span class="card-sub mono" id="ins-generated-at">—</span>
+            </div>
+          </div>
+          <div class="health-hero">
+            <div class="health-score-box">
+              <div class="kpi-label">综合健康分 (0–100)</div>
+              <div class="health-score-num" id="ins-health-score" style="color:var(--accent-emerald);">—</div>
+              <span class="grade-pill grade-A" id="ins-health-grade">Grade —</span>
+              <div class="ins-stat-sub" id="ins-active-sessions" style="margin-top:8px;">0 活跃会话</div>
+            </div>
+            <div class="stack" style="gap:10px;">
+              <div class="ins-mini-grid">
+                <div class="ins-stat">
+                  <div class="kpi-label">总轮次 / 回复率</div>
+                  <div class="ins-stat-val" style="color:var(--accent-cyan);" id="ins-turns-reply">—</div>
+                  <div class="ins-stat-sub" id="ins-turns-sub">回复 0 · 静默 0</div>
+                </div>
+                <div class="ins-stat">
+                  <div class="kpi-label">静默率 / 抢占让步率</div>
+                  <div class="ins-stat-val" style="color:var(--accent-amber);" id="ins-silent-preempt">—</div>
+                  <div class="ins-stat-sub" id="ins-preempt-sub">抢占 0 · 让步 0</div>
+                </div>
+                <div class="ins-stat">
+                  <div class="kpi-label">错误率 / 加权 KV 命中</div>
+                  <div class="ins-stat-val" style="color:var(--accent-emerald);" id="ins-err-kv">—</div>
+                  <div class="ins-stat-sub" id="ins-err-kv-sub">异常 0 轮 · 热缓存 —</div>
+                </div>
+                <div class="ins-stat">
+                  <div class="kpi-label">均次 LLM 调用 / 轮次</div>
+                  <div class="ins-stat-val" style="color:var(--accent-violet);" id="ins-avg-calls">—</div>
+                  <div class="ins-stat-sub" id="ins-avg-rounds-sub">均次推理轮数 —</div>
+                </div>
+              </div>
+              <div class="ins-stat">
+                <div class="flex-between" style="font-size:12px;margin-bottom:6px;">
+                  <span class="muted">前台 / 后台 Token 占比（含 Sleep-Time 后台巩固）</span>
+                  <span class="mono" id="ins-token-ratio-label">前台 0% (0) · 后台 0% (0)</span>
+                </div>
+                <div class="token-split-bar">
+                  <div class="token-split-fg" id="ins-token-bar-fg" style="width:0%;"></div>
+                  <div class="token-split-bg" id="ins-token-bar-bg" style="width:0%;"></div>
+                </div>
+                <div class="flex-between ins-stat-sub" style="margin-top:6px;">
+                  <span id="ins-token-fg-detail">FG Prompt 0 (Cached 0) · Comp 0 · Reas 0</span>
+                  <span id="ins-token-bg-detail">BG Prompt 0 · Comp 0 · Grand Total 0</span>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- 2. Latency Waterfall -->
+        <div class="card" style="margin-bottom:16px;">
+          <div class="card-header">
+            <div class="card-title">阶段耗时瀑布图 · Latency Waterfall (p50 vs p95 ms)</div>
+            <div class="flex">
+              <span class="badge badge-cyan">■ p50</span>
+              <span class="badge badge-violet">■ p95</span>
+              <span class="badge badge-slate" id="ins-wf-source">—</span>
+            </div>
+          </div>
+          <div id="ins-waterfall" class="waterfall-list">
+            <div class="empty-state">加载阶段耗时数据中...</div>
+          </div>
+        </div>
+
+        <!-- 3. Pre-Gate Funnel + KV-Cache Cliff Attribution -->
+        <div class="grid-2" style="margin-bottom:16px;">
+          <div class="card stack" style="gap:12px;">
+            <div class="card-header" style="margin-bottom:0;">
+              <div class="card-title">门控漏斗 · Pre-Gate Funnel</div>
+              <span class="badge badge-slate" id="ins-gate-source">—</span>
+            </div>
+            <div id="ins-gate-funnel" class="stack" style="gap:8px;"></div>
+            <div id="ins-gate-reasons" class="flex" style="gap:6px;"></div>
+            <div style="border-top:1px solid var(--border-subtle);padding-top:10px;">
+              <div class="section-label">投递与后台巩固健康</div>
+              <div id="ins-delivery-sleep-badges" class="flex" style="gap:6px;"></div>
+            </div>
+          </div>
+
+          <div class="card stack" style="gap:12px;">
+            <div class="card-header" style="margin-bottom:0;">
+              <div class="card-title">KV-Cache 断崖归因 · Cache Cliff Attribution</div>
+              <span class="badge badge-cyan" id="ins-cache-summary">—</span>
+            </div>
+            <div class="flex" id="ins-cache-split" style="gap:8px;"></div>
+            <div id="ins-cache-reasons" class="flex" style="gap:6px;"></div>
+            <div>
+              <div class="section-label">典型断崖样本（点击 trace_id 直达对话思维链）</div>
+              <div id="ins-cache-cliffs" class="stack" style="gap:6px;max-height:260px;overflow-y:auto;"></div>
+            </div>
+          </div>
+        </div>
+
+        <!-- 4. Tool Health & Parallelism Table -->
+        <div class="card" style="margin-bottom:16px;">
+          <div class="card-header">
+            <div class="card-title">工具健康与并行度 · Tool Health &amp; Parallelism</div>
+            <div class="flex" id="ins-tool-summary"></div>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>工具名</th>
+                  <th>调用次数</th>
+                  <th>错误次数</th>
+                  <th>错误率</th>
+                  <th>p50 (ms)</th>
+                  <th>p95 (ms)</th>
+                  <th>高频错误码</th>
+                </tr>
+              </thead>
+              <tbody id="ins-tools-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <!-- 5. Recommendations + Anomalies & Implicit User Corrections -->
+        <div class="card" style="margin-bottom:16px;">
+          <div class="card-header">
+            <div class="card-title">自动优化建议 · Prioritized Recommendations (P0 / P1 / P2)</div>
+            <span class="badge badge-slate" id="ins-rec-count">0 条建议</span>
+          </div>
+          <div id="ins-recommendations" class="stack" style="gap:10px;"></div>
+        </div>
+
+        <div class="grid-2">
+          <div class="card stack" style="gap:12px;">
+            <div class="card-header" style="margin-bottom:0;">
+              <div class="card-title">异常信号 · Quality Signals &amp; Anomalies</div>
+              <span class="badge badge-slate" id="ins-anomalies-count">0 条信号</span>
+            </div>
+            <div id="ins-signals-grouped" class="flex" style="gap:6px;"></div>
+            <div id="ins-anomalies-list" class="stack" style="gap:8px;max-height:380px;overflow-y:auto;"></div>
+          </div>
+
+          <div class="card stack" style="gap:12px;">
+            <div class="card-header" style="margin-bottom:0;">
+              <div class="card-title">隐式用户纠正 · Implicit User Corrections</div>
+              <span class="badge badge-slate" id="ins-feedback-count">0 条提示</span>
+            </div>
+            <div id="ins-feedback-list" class="stack" style="gap:8px;max-height:380px;overflow-y:auto;"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 7: SYSTEM & CONFIG -->
       <section class="tab-pane" id="tab-system">
         <div class="page-header">
           <div>
@@ -1430,6 +1781,7 @@
       profiles: [],
       emojis: [],
       configData: null,
+      insightsReport: null,
       sandboxImageB64: null,
       sandboxImageMime: null,
       sandboxInitialized: false,
@@ -1529,6 +1881,7 @@
         if (tab === 'traces') loadTraces();
         if (tab === 'memory') loadMemoryTab();
         if (tab === 'emojis') loadEmojis();
+        if (tab === 'insights') loadInsights();
         if (tab === 'system') loadSystemTab();
       });
     });
@@ -1788,14 +2141,18 @@
     }
 
     function populateSessionFilter() {
-      const sel = document.getElementById('trace-session-filter');
-      const cur = sel.value;
       const opts = ['<option value="">全部会话</option>'];
       for (const s of state.sessions) {
         opts.push(`<option value="${esc(s.session_key)}">${esc(s.label || s.session_key)} (${s.trace_count || 0})</option>`);
       }
-      sel.innerHTML = opts.join('');
-      sel.value = cur;
+      const html = opts.join('');
+      for (const id of ['trace-session-filter', 'ins-session-filter']) {
+        const sel = document.getElementById(id);
+        if (!sel) continue;
+        const cur = sel.value;
+        sel.innerHTML = html;
+        sel.value = cur;
+      }
     }
 
     /* Traces */
@@ -2347,6 +2704,481 @@
       }
     }
 
+    /* Diagnostics & Insights */
+    function fmtEpochTs(ts) {
+      if (!ts || Number(ts) <= 0) return '—';
+      try {
+        return fmtTime(new Date(Number(ts) * 1000).toISOString());
+      } catch {
+        return '—';
+      }
+    }
+
+    async function loadInsights() {
+      const btn = document.getElementById('btn-ins-refresh');
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = '诊断中…';
+      }
+      try {
+        const hours = document.getElementById('ins-hours')?.value || '24';
+        const sk = (document.getElementById('ins-session-filter')?.value || '').trim();
+        const params = new URLSearchParams({ hours });
+        if (sk) params.set('session_key', sk);
+        const data = await api(`/api/diagnostics/report?${params.toString()}`);
+        state.insightsReport = data;
+        renderInsights(data);
+      } catch (e) {
+        toast('加载改进洞察报告失败: ' + e.message, 'err');
+      } finally {
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = '刷新诊断';
+        }
+      }
+    }
+
+    function renderInsights(rep) {
+      if (!rep) return;
+      const ov = rep.overview || {};
+      const wf = rep.latency_waterfall || {};
+      const gf = rep.gate_funnel || {};
+      const ca = rep.cache_analysis || {};
+      const th = rep.tool_health || {};
+      const dh = rep.delivery_health || {};
+      const qs = rep.quality_signals || {};
+      const sh = rep.sleep_health || {};
+      const recs = Array.isArray(rep.recommendations) ? rep.recommendations : [];
+      const hints = Array.isArray(rep.user_feedback_hints) ? rep.user_feedback_hints : [];
+      const ds = rep.data_sources || {};
+
+      // 1. Health Scorecard
+      const score = Number(ov.health_score ?? 100);
+      const grade = String(ov.health_grade || 'A');
+      const scoreEl = document.getElementById('ins-health-score');
+      const gradeEl = document.getElementById('ins-health-grade');
+      const navBadge = document.getElementById('badge-insights');
+      scoreEl.textContent = String(Math.round(score));
+      scoreEl.style.color = grade === 'A' ? 'var(--accent-emerald)' : (grade === 'B' ? 'var(--accent-cyan)' : (grade === 'C' ? 'var(--accent-amber)' : 'var(--accent-rose)'));
+      gradeEl.className = `grade-pill grade-${grade}`;
+      gradeEl.textContent = `Grade ${grade}`;
+      if (navBadge) navBadge.textContent = `${grade}·${Math.round(score)}`;
+
+      document.getElementById('ins-active-sessions').textContent = `${fmtNum(ov.active_sessions || 0)} 活跃会话 · ${rep.window_hours || 24}h`;
+      document.getElementById('ins-data-sources').textContent = `traces ${fmtNum(ds.turn_traces || 0)} · telemetry ${fmtNum(ds.telemetry_events || 0)}`;
+      document.getElementById('ins-generated-at').textContent = rep.generated_at_iso ? fmtTime(rep.generated_at_iso) : fmtEpochTs(rep.generated_at);
+
+      const totalTurns = Number(ov.total_turns || 0);
+      const preempted = Number(ov.preempted_turns || 0);
+      const superseded = Number(ov.superseded_turns || 0);
+      const yieldRate = totalTurns > 0 ? (preempted + superseded) / totalTurns : Number(ov.preempt_rate || 0);
+      document.getElementById('ins-turns-reply').textContent = `${fmtNum(totalTurns)} 轮 · ${fmtPct(ov.reply_rate || 0)}`;
+      document.getElementById('ins-turns-sub').textContent = `回复 ${fmtNum(ov.replied_turns || 0)} · 静默 ${fmtNum(ov.silent_turns || 0)}`;
+      document.getElementById('ins-silent-preempt').textContent = `${fmtPct(ov.silent_rate || 0)} / ${fmtPct(yieldRate)}`;
+      document.getElementById('ins-preempt-sub').textContent = `抢占 ${fmtNum(preempted)} · 让步 ${fmtNum(superseded)}`;
+      document.getElementById('ins-err-kv').textContent = `${fmtPct(ov.error_rate || 0)} / ${fmtPct(ov.weighted_cache_hit_ratio || 0)}`;
+      document.getElementById('ins-err-kv-sub').textContent = `异常 ${fmtNum(ov.error_turns || 0)} 轮 · 热缓存 ${fmtPct(ca.warm_hit_ratio || 0)}`;
+      document.getElementById('ins-avg-calls').textContent = Number(ov.avg_llm_calls_per_turn || 0).toFixed(2);
+      document.getElementById('ins-avg-rounds-sub').textContent = `均次推理轮数 ${Number(ov.avg_rounds_per_turn || 0).toFixed(2)}`;
+
+      const tok = ov.total_tokens || {};
+      const fgTot = Number(tok.foreground_total || 0);
+      const bgTot = Number(tok.background_total || 0);
+      const grand = Math.max(Number(tok.grand_total || 0), fgTot + bgTot);
+      const fgPct = grand > 0 ? (fgTot / grand) : 0;
+      const bgPct = grand > 0 ? (bgTot / grand) : 0;
+      document.getElementById('ins-token-ratio-label').textContent = `前台 ${fmtPct(fgPct)} (${fmtNum(fgTot)}) · 后台 ${fmtPct(bgPct)} (${fmtNum(bgTot)})`;
+      document.getElementById('ins-token-bar-fg').style.width = `${(fgPct * 100).toFixed(1)}%`;
+      document.getElementById('ins-token-bar-bg').style.width = `${(bgPct * 100).toFixed(1)}%`;
+      document.getElementById('ins-token-fg-detail').textContent = `FG Prompt ${fmtNum(tok.foreground_prompt)} (Cached ${fmtNum(tok.foreground_cached)}) · Comp ${fmtNum(tok.foreground_completion)} · Reas ${fmtNum(tok.foreground_reasoning)}`;
+      document.getElementById('ins-token-bg-detail').textContent = `BG Prompt ${fmtNum(tok.background_prompt)} · Comp ${fmtNum(tok.background_completion)} · Total ${fmtNum(grand)}`;
+
+      // 2. Latency Waterfall
+      renderInsightsWaterfall(wf);
+
+      // 3. Gate Funnel & Cache Cliffs
+      renderInsightsGateFunnel(gf, dh, sh);
+      renderInsightsCacheCliffs(ca);
+
+      // 4. Tool Health
+      renderInsightsTools(th);
+
+      // 5. Recommendations, Quality Signals & User Feedback Hints
+      renderInsightsRecommendations(recs);
+      renderInsightsAnomalies(qs);
+      renderInsightsFeedback(hints);
+    }
+
+    function renderInsightsWaterfall(wf) {
+      const stages = [
+        { key: 'enrichment_ms', label: 'Enrichment', sub: '记忆与画像预取' },
+        { key: 'surface_build_ms', label: 'Surface', sub: '前缀投影构建' },
+        { key: 'queue_wait_ms', label: 'Queue Wait', sub: '并发调度等待' },
+        { key: 'llm_ttft_ms', label: 'LLM TTFT', sub: '模型首字响应' },
+        { key: 'llm_decode_ms', label: 'LLM Decode', sub: '流式生成解码' },
+        { key: 'tool_exec_ms', label: 'Tool Exec', sub: '工具调用耗时' },
+        { key: 'delivery_ms', label: 'Delivery', sub: 'EQ 出站投递' },
+        { key: 'total_ms', label: 'Total', sub: '端到端总耗时' },
+      ];
+      document.getElementById('ins-wf-source').textContent = wf.has_telemetry_waterfall ? '实时瀑布埋点' : '历史轨迹推算 (Day-1)';
+      const maxVal = Math.max(
+        100,
+        ...stages.map(s => Number((wf[s.key] || {}).p95_ms || 0)),
+        ...stages.map(s => Number((wf[s.key] || {}).p50_ms || 0)),
+      );
+      const container = document.getElementById('ins-waterfall');
+      const hasAny = stages.some(s => Number((wf[s.key] || {}).count || 0) > 0);
+      if (!hasAny) {
+        container.innerHTML = '<div class="empty-state">所选时间窗口内暂无延迟瀑布样本。</div>';
+        return;
+      }
+      container.innerHTML = stages.map(s => {
+        const st = wf[s.key] || {};
+        const p50 = Number(st.p50_ms || 0);
+        const p95 = Number(st.p95_ms || 0);
+        const cnt = Number(st.count || 0);
+        const w50 = cnt > 0 ? Math.min(100, Math.max(p50 > 0 ? 1.5 : 0, (p50 / maxVal) * 100)) : 0;
+        const w95 = cnt > 0 ? Math.min(100, Math.max(p95 > 0 ? 1.5 : 0, (p95 / maxVal) * 100)) : 0;
+        return `
+          <div class="wf-row">
+            <div class="wf-label">
+              <strong class="mono" style="color:${s.key === 'total_ms' ? 'var(--accent-cyan)' : 'var(--text-primary)'};">${esc(s.label)}</strong>
+              <span class="muted" style="font-size:11px;">${esc(s.sub)} (n=${fmtNum(cnt)})</span>
+            </div>
+            <div class="wf-track" title="p50: ${Math.round(p50)}ms / p95: ${Math.round(p95)}ms / max: ${Math.round(st.max_ms || 0)}ms">
+              <div class="wf-bar-p95" style="width:${w95.toFixed(1)}%;"></div>
+              <div class="wf-bar-p50" style="width:${w50.toFixed(1)}%;"></div>
+            </div>
+            <div class="wf-vals">
+              <span style="color:var(--accent-cyan);">p50 ${cnt > 0 ? Math.round(p50) : '—'}</span>
+              <span class="muted"> / </span>
+              <span style="color:var(--accent-violet);">p95 ${cnt > 0 ? Math.round(p95) : '—'} ms</span>
+            </div>
+          </div>`;
+      }).join('');
+    }
+
+    function renderInsightsGateFunnel(gf, dh, sh) {
+      document.getElementById('ins-gate-source').textContent = `${gf.source || 'retroactive_traces'} · ${fmtNum(gf.total_decisions || 0)} 次决策`;
+      const rows = [
+        { label: '唤醒推理 (wake)', val: Number(gf.wake || 0), color: 'var(--accent-emerald)' },
+        { label: '被动缓冲 (passive)', val: Number(gf.passive_buffer || 0), color: 'var(--accent-cyan)' },
+        { label: '防抖合并 (merged)', val: Number(gf.debounce_merged || 0), color: 'var(--accent-indigo)' },
+        { label: '群聊限流 (rate_limit)', val: Number(gf.ambient_rate_limited || 0), color: 'var(--accent-amber)' },
+        { label: '纯表情跳过 (sticker)', val: Number(gf.ambient_sticker_only || 0), color: 'var(--accent-violet)' },
+        { label: 'Peer-Bot 隔离', val: Number(gf.peer_bot_passive || 0), color: 'var(--accent-violet)' },
+        { label: '跳过抢占 (preempt_skip)', val: Number(gf.preempt_skipped || 0), color: 'var(--accent-amber)' },
+        { label: '未授权丢弃 / 忽略', val: Number(gf.unapproved_drop || 0) + Number(gf.ignore || 0), color: 'var(--accent-rose)' },
+      ];
+      const maxVal = Math.max(1, ...rows.map(r => r.val));
+      const box = document.getElementById('ins-gate-funnel');
+      if (Number(gf.total_decisions || 0) === 0 && rows.every(r => r.val === 0)) {
+        box.innerHTML = '<div class="empty-state" style="padding:18px;">暂无门控决策记录。</div>';
+      } else {
+        box.innerHTML = rows.map(r => {
+          const pct = Math.min(100, (r.val / maxVal) * 100);
+          return `
+            <div class="funnel-row">
+              <span class="muted">${esc(r.label)}</span>
+              <div class="funnel-track"><div class="funnel-fill" style="width:${pct.toFixed(1)}%;background:${r.color};"></div></div>
+              <span class="mono" style="text-align:right;font-weight:600;">${fmtNum(r.val)}</span>
+            </div>`;
+        }).join('');
+      }
+
+      const reasons = gf.by_reason || {};
+      document.getElementById('ins-gate-reasons').innerHTML = Object.entries(reasons)
+        .sort((a, b) => Number(b[1]) - Number(a[1]))
+        .slice(0, 10)
+        .map(([k, v]) => `<span class="badge badge-slate">${esc(k)}: ${fmtNum(v)}</span>`)
+        .join('');
+
+      document.getElementById('ins-delivery-sleep-badges').innerHTML = `
+        <span class="badge badge-cyan">投递 ${fmtNum(dh.total_deliveries || 0)} (转发 ${fmtPct(dh.forward_ratio || 0)})</span>
+        <span class="badge ${Number(dh.forward_fallback_count || 0) > 0 ? 'badge-amber' : 'badge-slate'}">转发回退 ${fmtNum(dh.forward_fallback_count || 0)}</span>
+        <span class="badge ${Number(dh.failed_count || 0) > 0 ? 'badge-rose' : 'badge-emerald'}">投递失败 ${fmtNum(dh.failed_count || 0)}</span>
+        <span class="badge badge-violet">Sleep ${fmtNum(sh.runs || 0)} 次 · 压缩 ${fmtNum(sh.compactions_created || 0)}</span>
+        <span class="badge badge-slate">事实 +${fmtNum(sh.claims_added || 0)} · 情景 +${fmtNum(sh.episodes_added || 0)}</span>`;
+    }
+
+    function renderInsightsCacheCliffs(ca) {
+      const cliffs = Array.isArray(ca.sample_cliffs) ? ca.sample_cliffs : [];
+      const cliffCnt = Number(ca.cliff_count || 0);
+      const elig = Number(ca.eligible_turns || 0);
+      document.getElementById('ins-cache-summary').textContent = `断崖 ${fmtNum(cliffCnt)} / ${fmtNum(elig)} 轮`;
+      document.getElementById('ins-cache-split').innerHTML = `
+        <span class="badge badge-cyan">加权命中 ${fmtPct(ca.weighted_hit_ratio || 0)}</span>
+        <span class="badge badge-emerald">热会话 ${fmtPct(ca.warm_hit_ratio || 0)}</span>
+        <span class="badge badge-amber">冷启动 ${fmtPct(ca.cold_hit_ratio || 0)}</span>`;
+
+      const byReason = ca.cliff_by_reason || {};
+      const reasonLabels = {
+        image_cutoff_pruned: '图片窗口裁剪',
+        prefix_shift: '前缀漂移',
+        post_compaction: '压缩后重建',
+        post_restart: '服务重启',
+        cold_idle: '长时空闲过期',
+        pinned_changed: '置顶约定变更',
+        system_prompt_changed: '系统提示变更',
+      };
+      document.getElementById('ins-cache-reasons').innerHTML = Object.keys(byReason).length
+        ? Object.entries(byReason)
+          .sort((a, b) => Number(b[1]) - Number(a[1]))
+          .map(([k, v]) => {
+            const cls = (k === 'prefix_shift' || k === 'image_cutoff_pruned') ? 'badge-rose' : 'badge-amber';
+            const label = reasonLabels[k] ? `${k} (${reasonLabels[k]})` : k;
+            return `<span class="badge ${cls}">${esc(label)}: ${fmtNum(v)}</span>`;
+          }).join('')
+        : '<span class="badge badge-emerald">无 KV-Cache 断崖</span>';
+
+      const listEl = document.getElementById('ins-cache-cliffs');
+      if (cliffs.length === 0) {
+        listEl.innerHTML = '<div class="empty-state" style="padding:18px;">窗口内未检测到 KV-Cache 命中率断崖 (prompt ≥ 2000 且命中 &lt; 70%)。</div>';
+        return;
+      }
+      listEl.innerHTML = cliffs.map(c => {
+        const cls = (c.reason === 'prefix_shift' || c.reason === 'image_cutoff_pruned') ? 'badge-rose' : 'badge-amber';
+        return `
+          <div class="inbound-item flex-between" style="padding:8px 10px;">
+            <div class="flex" style="gap:6px;">
+              <button type="button" class="trace-link" data-trace-id="${esc(c.trace_id)}" data-session-key="${esc(c.session_key || '')}">${esc(c.trace_id)}</button>
+              <span class="badge ${cls}">${esc(c.reason || 'unknown')}</span>
+              <span class="badge badge-slate">${esc(c.session_key || '')}</span>
+            </div>
+            <div class="mono" style="font-size:11.5px;">
+              <strong style="color:var(--accent-rose);">${fmtPct(c.cache_hit_ratio || 0)}</strong>
+              <span class="muted"> (${fmtNum(c.cached_tokens)}/${fmtNum(c.prompt_tokens)})</span>
+            </div>
+          </div>`;
+      }).join('');
+    }
+
+    function renderInsightsTools(th) {
+      const tools = Array.isArray(th.tools) ? th.tools : [];
+      document.getElementById('ins-tool-summary').innerHTML = `
+        <span class="badge badge-slate">总调用 ${fmtNum(th.total_calls || 0)}</span>
+        <span class="badge ${Number(th.total_errors || 0) > 0 ? 'badge-rose' : 'badge-emerald'}">错误 ${fmtNum(th.total_errors || 0)} (${fmtPct(th.overall_error_rate || 0)})</span>
+        <span class="badge badge-cyan">并行批次 ${fmtNum(th.parallel_batches || 0)} / ${fmtNum(th.total_tool_rounds || 0)} · 并行占比 ${fmtPct(th.parallel_batch_adoption_rate || 0)}</span>`;
+
+      const tbody = document.getElementById('ins-tools-tbody');
+      if (tools.length === 0) {
+        tbody.innerHTML = '<tr><td colspan="7" style="text-align:center;color:var(--text-muted);padding:22px;">窗口内暂无工具调用记录</td></tr>';
+        return;
+      }
+      tbody.innerHTML = tools.map(t => {
+        const errRate = Number(t.error_rate || 0);
+        const errBadge = errRate >= 0.2 ? 'badge-rose' : (errRate > 0 ? 'badge-amber' : 'badge-emerald');
+        const topErrs = Object.entries(t.top_error_codes || {})
+          .map(([k, v]) => `<span class="badge badge-rose">${esc(k)}: ${fmtNum(v)}</span>`)
+          .join(' ');
+        return `
+          <tr>
+            <td class="mono" style="color:var(--accent-cyan);font-weight:600;">${esc(t.tool_name)}</td>
+            <td class="mono">${fmtNum(t.calls || 0)}</td>
+            <td class="mono">${fmtNum(t.errors || 0)}</td>
+            <td><span class="badge ${errBadge}">${fmtPct(errRate)}</span></td>
+            <td class="mono">${Math.round(t.p50_ms || 0)}</td>
+            <td class="mono">${Math.round(t.p95_ms || 0)}</td>
+            <td><div class="flex" style="gap:4px;">${topErrs || '<span class="muted">—</span>'}</div></td>
+          </tr>`;
+      }).join('');
+    }
+
+    function renderInsightsRecommendations(recs) {
+      document.getElementById('ins-rec-count').textContent = `${recs.length} 条建议`;
+      const box = document.getElementById('ins-recommendations');
+      if (recs.length === 0) {
+        box.innerHTML = '<div class="inbound-item" style="border-color:rgba(52,211,153,0.35);color:var(--accent-emerald);">当前时间窗口内未检测到 P0/P1/P2 级异常，系统运行状态良好。</div>';
+        return;
+      }
+      box.innerHTML = recs.map(r => {
+        const p = String(r.priority || 'P2');
+        const badgeCls = p === 'P0' ? 'badge-rose' : (p === 'P1' ? 'badge-amber' : 'badge-cyan');
+        return `
+          <div class="rec-item rec-${esc(p)}">
+            <div class="flex-between">
+              <div class="flex" style="gap:8px;">
+                <span class="badge ${badgeCls}">${esc(p)}</span>
+                <strong style="font-size:13.5px;">${esc(r.title || r.code)}</strong>
+                <span class="badge badge-slate">${esc(r.category || '')}</span>
+                <span class="mono muted" style="font-size:11px;">${esc(r.code || '')}</span>
+              </div>
+            </div>
+            <div style="font-size:12.5px;color:var(--text-secondary);"><strong>依据：</strong>${esc(r.evidence || '')}</div>
+            <div style="font-size:12.5px;color:var(--text-primary);"><strong>建议动作：</strong>${esc(r.suggested_action || '')}</div>
+          </div>`;
+      }).join('');
+    }
+
+    function renderInsightsAnomalies(qs) {
+      const grouped = Array.isArray(qs.grouped) ? qs.grouped : [];
+      const latest = Array.isArray(qs.latest_anomalies) ? qs.latest_anomalies : [];
+      document.getElementById('ins-anomalies-count').textContent = `${fmtNum(qs.total_signals || 0)} 条信号`;
+      document.getElementById('ins-signals-grouped').innerHTML = grouped.length
+        ? grouped.slice(0, 12).map(g => {
+            const cls = g.severity === 'error' ? 'badge-rose' : (g.severity === 'warn' ? 'badge-amber' : 'badge-slate');
+            return `<span class="badge ${cls}">${esc(g.code)} (${fmtNum(g.count)})</span>`;
+          }).join('')
+        : '<span class="badge badge-emerald">暂无异常信号</span>';
+
+      const listEl = document.getElementById('ins-anomalies-list');
+      if (latest.length === 0) {
+        listEl.innerHTML = '<div class="empty-state" style="padding:20px;">窗口内暂无异常信号记录。</div>';
+        return;
+      }
+      listEl.innerHTML = latest.map(a => {
+        const cls = a.severity === 'error' ? 'badge-rose' : (a.severity === 'warn' ? 'badge-amber' : 'badge-cyan');
+        return `
+          <div class="inbound-item" style="padding:9px 11px;">
+            <div class="flex-between" style="margin-bottom:4px;">
+              <div class="flex" style="gap:6px;">
+                <span class="badge ${cls}">${esc((a.severity || 'warn').toUpperCase())}</span>
+                <span class="badge badge-slate">${esc(a.code || '')}</span>
+                ${a.trace_id ? `<button type="button" class="trace-link" data-trace-id="${esc(a.trace_id)}" data-session-key="${esc(a.session_key || '')}">${esc(a.trace_id)}</button>` : ''}
+              </div>
+              <span class="mono muted" style="font-size:11px;">${fmtEpochTs(a.timestamp)}</span>
+            </div>
+            <div style="font-size:12.5px;color:#cbd5e1;">${esc(a.summary || '')}</div>
+          </div>`;
+      }).join('');
+    }
+
+    function renderInsightsFeedback(hints) {
+      document.getElementById('ins-feedback-count').textContent = `${fmtNum(hints.length)} 条提示`;
+      const listEl = document.getElementById('ins-feedback-list');
+      if (hints.length === 0) {
+        listEl.innerHTML = '<div class="empty-state" style="padding:20px;">窗口内未检测到用户纠正或负反馈信号。</div>';
+        return;
+      }
+      listEl.innerHTML = hints.map(h => `
+        <div class="inbound-item" style="padding:9px 11px;">
+          <div class="flex-between" style="margin-bottom:4px;">
+            <div class="flex" style="gap:6px;">
+              <span class="badge badge-amber">${esc(h.reason_tag || 'correction')}</span>
+              <span class="badge badge-slate">${esc(h.session_key || '')}</span>
+              ${h.preceding_trace_id ? `<button type="button" class="trace-link" data-trace-id="${esc(h.preceding_trace_id)}" data-session-key="${esc(h.session_key || '')}">${esc(h.preceding_trace_id)}</button>` : ''}
+            </div>
+            <span class="mono muted" style="font-size:11px;">${h.seconds_since_bot_reply !== null && h.seconds_since_bot_reply !== undefined ? `+${Number(h.seconds_since_bot_reply).toFixed(0)}s · ` : ''}${fmtEpochTs(h.timestamp)}</span>
+          </div>
+          <div style="font-size:12.5px;"><strong>用户反馈：</strong>${esc(h.user_excerpt || h.matched_text || '')}</div>
+          ${h.bot_reply_preview ? `<div class="muted" style="font-size:12px;margin-top:3px;"><strong>前序回复：</strong>${esc(h.bot_reply_preview)}</div>` : ''}
+        </div>`).join('');
+    }
+
+    async function jumpToTrace(traceId, sessionKey = '') {
+      if (!traceId) return;
+      const tracesBtn = document.querySelector('.nav-btn[data-tab="traces"]');
+      state.activeTab = 'traces';
+      document.querySelectorAll('.nav-btn').forEach(b => b.classList.toggle('active', b === tracesBtn));
+      document.querySelectorAll('.tab-pane').forEach(p => p.classList.toggle('active', p.id === 'tab-traces'));
+
+      const sessSel = document.getElementById('trace-session-filter');
+      const actSel = document.getElementById('trace-action-filter');
+      const searchInp = document.getElementById('trace-search');
+      if (sessSel) sessSel.value = '';
+      if (actSel) actSel.value = '';
+      if (searchInp) searchInp.value = traceId;
+
+      if (!state.traces.some(t => t && t.trace_id === traceId)) {
+        try {
+          const data = await api(`/api/traces?trace_id=${encodeURIComponent(traceId)}`);
+          const found = data.traces || [];
+          if (found.length > 0) {
+            state.traces = [...found, ...state.traces.filter(t => t.trace_id !== traceId)];
+          } else {
+            await loadTraces();
+          }
+        } catch {
+          await loadTraces();
+        }
+      }
+      renderTraces();
+
+      const card = document.getElementById(`trace-${traceId}`);
+      if (card) {
+        card.classList.remove('collapsed');
+        card.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        card.style.borderColor = 'var(--accent-cyan)';
+        setTimeout(() => { card.style.borderColor = ''; }, 2400);
+      } else {
+        toast(`已切换至轨迹并过滤 ${traceId}${sessionKey ? ` (${sessionKey})` : ''}`, 'ok');
+      }
+    }
+
+    async function copyInsightsMarkdown() {
+      let md = state.insightsReport?.markdown;
+      if (!md) {
+        await loadInsights();
+        md = state.insightsReport?.markdown;
+      }
+      if (!md) {
+        toast('暂无可复制的诊断报告', 'err');
+        return;
+      }
+      try {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          await navigator.clipboard.writeText(md);
+        } else {
+          const ta = document.createElement('textarea');
+          ta.value = md;
+          ta.style.position = 'fixed';
+          ta.style.opacity = '0';
+          document.body.appendChild(ta);
+          ta.select();
+          document.execCommand('copy');
+          ta.remove();
+        }
+        toast('已复制 Markdown 诊断报告到剪贴板');
+      } catch (e) {
+        toast('复制失败: ' + e.message, 'err');
+      }
+    }
+
+    async function exportRegressionsJson() {
+      const btn = document.getElementById('btn-ins-export-reg');
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = '挖掘导出中…';
+      }
+      try {
+        const selectedHours = Number(document.getElementById('ins-hours')?.value || 24);
+        const hours = Math.max(selectedHours, 168);
+        const sk = (document.getElementById('ins-session-filter')?.value || '').trim() || null;
+        const data = await api('/api/diagnostics/export-regressions', {
+          method: 'POST',
+          body: JSON.stringify({ hours, limit: 30, redact: true, session_key: sk }),
+        });
+        const stamp = new Date().toISOString().slice(0, 10);
+        const filename = `fish-harness-regressions-${stamp}.json`;
+        const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json;charset=utf-8' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = filename;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+        const count = data?.mined_summary?.total_mined ?? (Array.isArray(data?.scenarios) ? data.scenarios.length : 0);
+        toast(`已导出 ${count} 条脱敏回归用例 (${filename})`);
+      } catch (e) {
+        toast('导出脱敏回归集失败: ' + e.message, 'err');
+      } finally {
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = '导出脱敏回归集 (.json)';
+        }
+      }
+    }
+
+    document.getElementById('tab-insights')?.addEventListener('click', (ev) => {
+      const btn = ev.target.closest('.trace-link');
+      if (!btn) return;
+      const tid = btn.dataset.traceId || '';
+      const sk = btn.dataset.sessionKey || '';
+      if (tid) jumpToTrace(tid, sk);
+    });
+
     /* System & Config */
     async function loadSystemTab() {
       try {
@@ -2511,6 +3343,7 @@
       if (state.activeTab === 'traces') await loadTraces();
       if (state.activeTab === 'memory') await loadMemoryTab();
       if (state.activeTab === 'emojis') await loadEmojis();
+      if (state.activeTab === 'insights') await loadInsights();
       if (state.activeTab === 'system') await loadSystemTab();
     }
 

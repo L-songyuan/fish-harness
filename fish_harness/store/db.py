@@ -266,6 +266,29 @@ CREATE TABLE IF NOT EXISTS image_request_ledger (
     error TEXT,
     updated_at REAL NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS telemetry_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts REAL NOT NULL,
+    event_type TEXT NOT NULL,
+    session_key TEXT NOT NULL DEFAULT '',
+    trace_id TEXT NOT NULL DEFAULT '',
+    severity TEXT NOT NULL DEFAULT 'info',
+    category TEXT NOT NULL DEFAULT '',
+    duration_ms REAL NOT NULL DEFAULT 0.0,
+    code TEXT NOT NULL DEFAULT '',
+    payload_json TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS idx_telemetry_events_ts
+    ON telemetry_events(ts DESC);
+CREATE INDEX IF NOT EXISTS idx_telemetry_events_type_ts
+    ON telemetry_events(event_type, ts DESC);
+CREATE INDEX IF NOT EXISTS idx_telemetry_events_session_ts
+    ON telemetry_events(session_key, ts DESC);
+CREATE INDEX IF NOT EXISTS idx_telemetry_events_trace
+    ON telemetry_events(trace_id);
+CREATE INDEX IF NOT EXISTS idx_telemetry_events_cat_sev_ts
+    ON telemetry_events(category, severity, ts DESC);
 """
 
 
@@ -377,7 +400,14 @@ class HarnessDB:
         raw_emitted = data.get("bubbles_emitted", 0)
         raw_delivered = data.get("bubbles_delivered", 0)
         emitted_count = len(raw_emitted) if isinstance(raw_emitted, (list, tuple)) else int(raw_emitted or 0)
-        delivered_count = len(raw_delivered) if isinstance(raw_delivered, (list, tuple)) else int(raw_delivered or 0)
+        if isinstance(raw_delivered, (list, tuple)):
+            delivered_count = sum(
+                int(r.get("node_count") or 1) if r.get("mode") == "forward" else 1
+                for r in raw_delivered
+                if isinstance(r, dict) and r.get("status") in ("sent", "dry_run")
+            )
+        else:
+            delivered_count = int(raw_delivered or 0)
         with self.transaction() as conn:
             conn.execute(
                 """
@@ -603,6 +633,7 @@ class HarnessDB:
             "tool_results",
             "turn_traces",
             "image_request_ledger",
+            "telemetry_events",
         )
         counts: dict[str, int] = {}
         for table in tables:
@@ -682,3 +713,292 @@ class HarnessDB:
                 """,
                 (status, result_path, error, now, request_key),
             )
+
+    # ------------------------------------------------------------------
+    # Structured Telemetry Events Helpers
+    # ------------------------------------------------------------------
+
+    def insert_telemetry_event(
+        self,
+        event_type: str,
+        *,
+        ts: float | None = None,
+        session_key: str = "",
+        trace_id: str = "",
+        severity: str = "info",
+        category: str = "",
+        duration_ms: float = 0.0,
+        code: str = "",
+        payload: dict[str, Any] | None = None,
+    ) -> int:
+        """Append a structured telemetry event row and return its autoincrement id."""
+        now_ts = float(time.time() if ts is None else ts)
+        sev = str(severity or "info").strip().lower()
+        if sev not in ("info", "warn", "error"):
+            sev = "info"
+        payload_str = json.dumps(payload or {}, ensure_ascii=False, default=str)
+        with self.transaction() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO telemetry_events (
+                    ts, event_type, session_key, trace_id, severity,
+                    category, duration_ms, code, payload_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    now_ts,
+                    str(event_type or "").strip(),
+                    str(session_key or ""),
+                    str(trace_id or ""),
+                    sev,
+                    str(category or ""),
+                    float(duration_ms or 0.0),
+                    str(code or ""),
+                    payload_str,
+                ),
+            )
+            return int(cur.lastrowid or 0)
+
+    def insert_telemetry_events_batch(self, events: list[dict[str, Any]]) -> int:
+        """Atomically insert multiple telemetry event dicts in a single transaction."""
+        if not events:
+            return 0
+        now_fallback = time.time()
+        rows: list[tuple[Any, ...]] = []
+        for ev in events:
+            sev = str(ev.get("severity") or "info").strip().lower()
+            if sev not in ("info", "warn", "error"):
+                sev = "info"
+            raw_payload = ev.get("payload")
+            payload_str = (
+                raw_payload
+                if isinstance(raw_payload, str)
+                else json.dumps(raw_payload or {}, ensure_ascii=False, default=str)
+            )
+            rows.append(
+                (
+                    float(now_fallback if ev.get("ts") is None else ev["ts"]),
+                    str(ev.get("event_type") or "").strip(),
+                    str(ev.get("session_key") or ""),
+                    str(ev.get("trace_id") or ""),
+                    sev,
+                    str(ev.get("category") or ""),
+                    float(ev.get("duration_ms") or 0.0),
+                    str(ev.get("code") or ""),
+                    payload_str,
+                )
+            )
+        with self.transaction() as conn:
+            conn.executemany(
+                """
+                INSERT INTO telemetry_events (
+                    ts, event_type, session_key, trace_id, severity,
+                    category, duration_ms, code, payload_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                rows,
+            )
+        return len(rows)
+
+    def list_telemetry_events(
+        self,
+        *,
+        event_type: str | None = None,
+        session_key: str | None = None,
+        trace_id: str | None = None,
+        severity: str | None = None,
+        category: str | None = None,
+        code: str | None = None,
+        since_ts: float | None = None,
+        until_ts: float | None = None,
+        limit: int = 200,
+        ascending: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Query structured telemetry events with optional indexed filters."""
+        clauses: list[str] = []
+        params: list[Any] = []
+        if event_type:
+            clauses.append("event_type = ?")
+            params.append(str(event_type))
+        if session_key:
+            clauses.append("session_key = ?")
+            params.append(str(session_key))
+        if trace_id:
+            clauses.append("trace_id = ?")
+            params.append(str(trace_id))
+        if severity:
+            clauses.append("severity = ?")
+            params.append(str(severity).lower())
+        if category:
+            clauses.append("category = ?")
+            params.append(str(category))
+        if code:
+            clauses.append("code = ?")
+            params.append(str(code))
+        if since_ts is not None:
+            clauses.append("ts >= ?")
+            params.append(float(since_ts))
+        if until_ts is not None:
+            clauses.append("ts <= ?")
+            params.append(float(until_ts))
+
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        order_sql = "ORDER BY ts ASC, id ASC" if ascending else "ORDER BY ts DESC, id DESC"
+        safe_limit = max(1, min(50_000, int(limit)))
+        params.append(safe_limit)
+
+        conn = self.connect()
+        rows = conn.execute(
+            f"""
+            SELECT id, ts, event_type, session_key, trace_id, severity,
+                   category, duration_ms, code, payload_json
+            FROM telemetry_events
+            {where_sql}
+            {order_sql}
+            LIMIT ?
+            """,
+            tuple(params),
+        ).fetchall()
+
+        out: list[dict[str, Any]] = []
+        for row in rows:
+            try:
+                payload = json.loads(row["payload_json"] or "{}")
+                if not isinstance(payload, dict):
+                    payload = {"value": payload}
+            except Exception:
+                payload = {}
+            out.append(
+                {
+                    "id": int(row["id"]),
+                    "ts": float(row["ts"]),
+                    "event_type": str(row["event_type"]),
+                    "session_key": str(row["session_key"]),
+                    "trace_id": str(row["trace_id"]),
+                    "severity": str(row["severity"]),
+                    "category": str(row["category"]),
+                    "duration_ms": float(row["duration_ms"] or 0.0),
+                    "code": str(row["code"]),
+                    "payload": payload,
+                }
+            )
+        return out
+
+    def query_turn_traces(
+        self,
+        *,
+        session_key: str | None = None,
+        since_ts: float | None = None,
+        until_ts: float | None = None,
+        limit: int = 10_000,
+        ascending: bool = True,
+    ) -> list[dict[str, Any]]:
+        """Query persisted turn traces over a time window for diagnostics and regression mining."""
+        clauses: list[str] = []
+        params: list[Any] = []
+        if session_key:
+            clauses.append("session_key = ?")
+            params.append(str(session_key))
+        if since_ts is not None:
+            clauses.append("started_at >= ?")
+            params.append(float(since_ts))
+        if until_ts is not None:
+            clauses.append("started_at <= ?")
+            params.append(float(until_ts))
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        order_sql = "ORDER BY started_at ASC" if ascending else "ORDER BY started_at DESC"
+        safe_limit = max(1, min(50_000, int(limit)))
+        params.append(safe_limit)
+
+        conn = self.connect()
+        rows = conn.execute(
+            f"SELECT trace_json FROM turn_traces {where_sql} {order_sql} LIMIT ?",
+            tuple(params),
+        ).fetchall()
+        out: list[dict[str, Any]] = []
+        for row in rows:
+            try:
+                parsed = json.loads(row["trace_json"])
+                if isinstance(parsed, dict):
+                    out.append(parsed)
+            except Exception:
+                continue
+        return out
+
+    def prune_telemetry_events(
+        self,
+        older_than_days: int = 30,
+        max_rows: int = 200_000,
+        *,
+        now_ts: float | None = None,
+    ) -> int:
+        """Bound telemetry_events disk footprint by age and maximum row count.
+
+        Returns the total number of deleted rows.
+        """
+        now = float(time.time() if now_ts is None else now_ts)
+        deleted = 0
+        with self.transaction() as conn:
+            if older_than_days is not None and int(older_than_days) > 0:
+                cutoff_ts = now - (float(older_than_days) * 86400.0)
+                cur = conn.execute(
+                    "DELETE FROM telemetry_events WHERE ts < ?",
+                    (cutoff_ts,),
+                )
+                deleted += max(0, int(cur.rowcount or 0))
+
+            if max_rows is not None and int(max_rows) > 0:
+                cap = int(max_rows)
+                cnt_row = conn.execute("SELECT COUNT(*) AS c FROM telemetry_events").fetchone()
+                total = int(cnt_row["c"]) if cnt_row else 0
+                if total > cap:
+                    # Find the oldest row to KEEP (0-indexed position cap - 1 in newest-first order)
+                    boundary = conn.execute(
+                        """
+                        SELECT ts, id
+                        FROM telemetry_events
+                        ORDER BY ts DESC, id DESC
+                        LIMIT 1 OFFSET ?
+                        """,
+                        (cap - 1,),
+                    ).fetchone()
+                    if boundary is not None:
+                        cut_ts = float(boundary["ts"])
+                        cut_id = int(boundary["id"])
+                        cur2 = conn.execute(
+                            """
+                            DELETE FROM telemetry_events
+                            WHERE ts < ? OR (ts = ? AND id < ?)
+                            """,
+                            (cut_ts, cut_ts, cut_id),
+                        )
+                        deleted += max(0, int(cur2.rowcount or 0))
+        return deleted
+
+    def get_telemetry_counts(
+        self,
+        *,
+        since_ts: float | None = None,
+        session_key: str | None = None,
+    ) -> dict[str, int]:
+        """Return grouped telemetry event counts by ``event_type``."""
+        clauses: list[str] = []
+        params: list[Any] = []
+        if since_ts is not None:
+            clauses.append("ts >= ?")
+            params.append(float(since_ts))
+        if session_key:
+            clauses.append("session_key = ?")
+            params.append(str(session_key))
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        conn = self.connect()
+        rows = conn.execute(
+            f"""
+            SELECT event_type, COUNT(*) AS c
+            FROM telemetry_events
+            {where_sql}
+            GROUP BY event_type
+            """,
+            tuple(params),
+        ).fetchall()
+        return {str(row["event_type"]): int(row["c"]) for row in rows}

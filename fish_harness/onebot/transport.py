@@ -185,6 +185,7 @@ class QQTransportClient:
         on_identity_mismatch: Optional[Callable[[str, str, str], Coroutine[Any, Any, None]]] = None,
         log: Optional[logging.Logger] = None,
         ws_connector: Optional[Callable[[str, Dict[str, str], Optional[float]], Any]] = None,
+        telemetry: Any = None,
     ) -> None:
         self._config = config
         self._logger = log or logger
@@ -193,6 +194,7 @@ class QQTransportClient:
         self._on_connection_closed = on_connection_closed
         self._on_identity_mismatch = on_identity_mismatch
         self._ws_connector = ws_connector
+        self._telemetry = telemetry
 
         self._connection_task: Optional[asyncio.Task[None]] = None
         self._pending_actions: Dict[str, asyncio.Future[Dict[str, Any]]] = {}
@@ -442,6 +444,10 @@ class QQTransportClient:
                     type(exc).__name__,
                     self._config.reconnect_delay_sec,
                 )
+                self._emit_ws_telemetry(
+                    "reconnect_failed",
+                    error=f"{type(exc).__name__}: {str(exc)[:180]}",
+                )
             finally:
                 self._ws = None
                 await self._heartbeat_monitor.stop()
@@ -458,8 +464,29 @@ class QQTransportClient:
         self._last_connected_at = time.time()
         self._lock_outbound("identity_unverified")
         self._logger.info("OneBot WebSocket connected: %s", display_url)
+        self._emit_ws_telemetry("connected")
         reason = await self._receive_loop(ws)
         self._logger.warning("OneBot WebSocket closed for %s: %s", display_url, reason)
+        self._emit_ws_telemetry("closed", extra={"reason": reason})
+
+    def _emit_ws_telemetry(
+        self,
+        event_kind: str,
+        *,
+        error: Optional[str] = None,
+        extra: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        if self._telemetry is None:
+            return
+        try:
+            self._telemetry.record_onebot_ws(
+                event_kind=event_kind,
+                reconnect_count=self._reconnect_count,
+                error=error,
+                extra=extra,
+            )
+        except Exception:
+            pass
 
     async def _receive_loop(self, ws: Any) -> str:
         disconnect_reason = "WebSocket stream ended"
@@ -522,6 +549,7 @@ class QQTransportClient:
             "Closing OneBot WebSocket for bot %s due to heartbeat timeout to trigger reconnect",
             self_id or "unknown",
         )
+        self._emit_ws_telemetry("heartbeat_timeout", error="heartbeat_timeout")
         ws = self._ws
         if ws is not None and not getattr(ws, "closed", False):
             with contextlib.suppress(Exception):

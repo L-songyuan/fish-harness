@@ -82,10 +82,11 @@ def build_default_tool_registry(
     allow_group_humans_draw: bool | None = None,
     scheduler: Any | None = None,
     scheduler_provider_key: str = "image_gen",
+    telemetry: Any | None = None,
     freeze: bool = True,
 ) -> ToolRegistry:
     """Build and freeze the static FishHarness ToolRegistry in deterministic order."""
-    registry = ToolRegistry(tool_result_store=tool_result_store)
+    registry = ToolRegistry(tool_result_store=tool_result_store, telemetry=telemetry)
 
     # 1. Terminal actions
     register_action_tools(
@@ -94,6 +95,7 @@ def build_default_tool_registry(
         emoji_store=emoji_store,
         voice_synthesizer=voice_synthesizer,
         media_cache_dir=media_cache_dir,
+        telemetry=telemetry,
     )
     # 2. Memory & paged tool result inspection
     register_memory_tools(

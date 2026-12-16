@@ -42,6 +42,7 @@ from fish_harness.onebot.media import (
     has_animation_provenance,
     normalize_image_for_storage,
     slice_long_image,
+    track_media_download_stats,
 )
 from fish_harness.onebot.outbound import (
     OneBotOutboundCodec,
@@ -96,11 +97,13 @@ class OneBotGateway:
         on_identity_mismatch: Optional[Callable[[str, str, str], Awaitable[None]]] = None,
         emoji_path_resolver: Optional[Callable[[str], Optional[Path]]] = None,
         ws_connector: Optional[Callable[[str, Dict[str, str], Optional[float]], Any]] = None,
+        telemetry: Any = None,
         log: Optional[logging.Logger] = None,
     ) -> None:
         self._config = config
         self._logger = log or logger
         self._on_inbound_event = on_inbound_event
+        self._telemetry = telemetry
 
         conn_cfg = connection_config_from_harness(config)
         self.transport = QQTransportClient(
@@ -108,6 +111,7 @@ class OneBotGateway:
             on_payload=self._handle_raw_payload,
             on_identity_mismatch=on_identity_mismatch,
             ws_connector=ws_connector,
+            telemetry=telemetry,
             log=self._logger,
         )
         self.actions = OneBotActions(
@@ -345,22 +349,82 @@ class OneBotGateway:
     async def _handle_raw_payload(self, payload: Dict[str, Any]) -> None:
         if payload.get("post_type") != "message":
             return
+        sk_key = self._raw_payload_session_key(payload)
+        raw_msg_id = str(payload.get("message_id") or "").strip()
         if not self.inbound.is_allowed_raw_payload(payload):
+            if self._telemetry is not None:
+                self._telemetry.record_ingress(
+                    session_key=sk_key or "",
+                    msg_id=raw_msg_id,
+                    sender_role="",
+                    allowed=False,
+                    decode_ms=0.0,
+                )
             return
 
-        sk_key = self._raw_payload_session_key(payload)
         lock = self._session_decode_locks.setdefault(sk_key, asyncio.Lock()) if sk_key else None
 
         async def _decode_and_dispatch() -> None:
-            event = await self.inbound.decode_message_event(payload)
+            t0 = time.perf_counter()
+            with track_media_download_stats() as dl_stats:
+                try:
+                    event = await self.inbound.decode_message_event(payload)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    decode_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+                    if self._telemetry is not None:
+                        self._telemetry.record_ingress(
+                            session_key=sk_key or "",
+                            msg_id=raw_msg_id,
+                            allowed=True,
+                            decode_ms=decode_ms,
+                            media_download_ms=float(dl_stats.get("download_ms") or 0.0),
+                            media_download_error=dl_stats.get("download_error"),
+                            error=f"{type(exc).__name__}: {str(exc)[:200]}",
+                        )
+                    raise
+            decode_ms = round((time.perf_counter() - t0) * 1000.0, 2)
             if event is None:
                 return
-            if not self.inbound.is_allowed_session(
+            allowed = self.inbound.is_allowed_session(
                 event.session_key,
                 event.sender_id,
                 mentions_bot=event.mentions_bot,
                 for_outbound=False,
-            ):
+            )
+            if self._telemetry is not None:
+                long_tiles = sum(1 for a in event.attachments if a.extra.get("is_long_image_tile"))
+                gif_boards = sum(1 for a in event.attachments if a.kind == "gif_storyboard")
+                asr_ms = sum(float(a.extra.get("asr_ms") or 0.0) for a in event.attachments)
+                max_overlap = max(
+                    (float(a.extra.get("tile_max_overlap_ratio") or 0.0) for a in event.attachments),
+                    default=0.0,
+                )
+                first_visual = next((a for a in event.attachments if a.is_visual), None)
+                orig_w = int(first_visual.extra.get("orig_width") or first_visual.width or 0) if first_visual else 0
+                orig_h = int(first_visual.extra.get("orig_height") or first_visual.height or 0) if first_visual else 0
+                vision_w = int(first_visual.width or 0) if first_visual else 0
+                vision_h = int(first_visual.height or 0) if first_visual else 0
+                self._telemetry.record_ingress(
+                    session_key=event.session_key.canonical,
+                    msg_id=event.msg_id,
+                    sender_role=event.sender_role,
+                    allowed=allowed,
+                    decode_ms=decode_ms,
+                    media_count=len(event.attachments),
+                    long_image_tiles=long_tiles,
+                    gif_storyboards=gif_boards,
+                    asr_ms=asr_ms,
+                    tile_max_overlap_ratio=max_overlap,
+                    media_download_ms=float(dl_stats.get("download_ms") or 0.0),
+                    media_download_error=dl_stats.get("download_error"),
+                    orig_w=orig_w,
+                    orig_h=orig_h,
+                    vision_w=vision_w,
+                    vision_h=vision_h,
+                )
+            if not allowed:
                 return
             if self._on_inbound_event is not None:
                 await self._on_inbound_event(event)

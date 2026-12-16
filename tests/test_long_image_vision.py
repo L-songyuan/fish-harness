@@ -187,8 +187,8 @@ def test_tall_screenshot_auto_slices_with_12pct_overlap_and_zero_horizontal_crus
             prev_bottom = res.tiles[idx - 1].box[3]
             overlap = prev_bottom - top
             assert overlap >= 162
-            if idx < len(res.tiles) - 1:
-                assert overlap == 162  # Exact 12% overlap on sequential windows!
+            assert overlap <= int(1350 * 0.35)  # Uniformly balanced overlap (never 88-92% tail crunch!)
+    assert 0.12 <= res.tile_max_overlap_ratio <= 0.35
 
 
 def test_mega_long_screenshot_emits_first_5_plus_bottom_1_and_exact_omitted_ranges() -> None:

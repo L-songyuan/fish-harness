@@ -391,6 +391,9 @@ class LLMResponse(BaseModel):
     finish_reason: str = ""
     ttft_ms: float = 0.0
     total_ms: float = 0.0
+    queue_wait_ms: float = 0.0
+    decode_ms: float = 0.0
+    retry_count: int = 0
     model: str = ""
 
 

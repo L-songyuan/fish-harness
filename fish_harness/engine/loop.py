@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import inspect
 import json
 import logging
 import time
@@ -19,11 +20,14 @@ from fish_harness.engine.surface import (
     SurfaceBuilder,
     estimate_text_tokens,
     format_turn_context,
+    pinned_facts_sha8,
 )
 from fish_harness.llm.provider import DeepSeekProvider, LLMProviderError, StreamCancelledError
+from fish_harness.store.telemetry import classify_cache_cliff_reason
 from fish_harness.types import (
     BubbleSpec,
     InboundEvent,
+    LLMMessage,
     LLMToolCall,
     LLMToolSpec,
     MediaAttachment,
@@ -257,6 +261,60 @@ def _externalize_inbound_batch(
     return in_mem_events, persisted_dicts
 
 
+def _supports_kwarg(fn: Any, kwarg: str) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    for param in sig.parameters.values():
+        if param.name == kwarg or param.kind == inspect.Parameter.VAR_KEYWORD:
+            return True
+    return False
+
+
+def _collect_recent_msg_ids(
+    events: Sequence[SessionEvent],
+    *,
+    max_events: int = 40,
+) -> set[str]:
+    """Collect recent known msg_ids from the latest session events for quote_msg_id validation."""
+    known: set[str] = set()
+    for se in events[-max_events:]:
+        if se.kind == "inbound_batch":
+            for raw_ev in se.payload.get("events") or []:
+                if isinstance(raw_ev, InboundEvent):
+                    if str(raw_ev.msg_id or "").strip():
+                        known.add(str(raw_ev.msg_id).strip())
+                    if raw_ev.quote and str(raw_ev.quote.msg_id or "").strip():
+                        known.add(str(raw_ev.quote.msg_id).strip())
+                elif isinstance(raw_ev, dict):
+                    mid = str(raw_ev.get("msg_id") or "").strip()
+                    if mid:
+                        known.add(mid)
+                    q = raw_ev.get("quote")
+                    if isinstance(q, dict):
+                        qmid = str(q.get("msg_id") or "").strip()
+                        if qmid:
+                            known.add(qmid)
+        elif se.kind == "delivery_receipt":
+            for r in se.payload.get("receipts") or []:
+                if isinstance(r, dict):
+                    mid = str(r.get("msg_id") or "").strip()
+                    if mid:
+                        known.add(mid)
+    return known
+
+
+def _count_surface_images(messages: Sequence[LLMMessage]) -> int:
+    total = 0
+    for m in messages:
+        if isinstance(m.content, list):
+            for part in m.content:
+                if isinstance(part, dict) and part.get("type") == "image_url":
+                    total += 1
+    return total
+
+
 def _collect_recent_media_attachments(
     events: Sequence[SessionEvent],
     *,
@@ -389,12 +447,16 @@ class AgentLoop:
         alias_hit_loader: Callable[[SessionKey, list[InboundEvent]], Awaitable[list[str]] | list[str]] | None = None,
         on_trace_persisted: Callable[[TurnTrace], Awaitable[None] | None] | None = None,
         enrichment_deadline_s: float = 1.5,
+        telemetry: Any = None,
+        cold_idle_prune_seconds: float = 1800.0,
     ) -> None:
         self.config = config
         self.provider = provider
         self.tool_registry = tool_registry
         self.event_store: EventStoreProtocol = event_store or InMemoryEventStore()
         self.surface_builder = surface_builder or SurfaceBuilder(config)
+        self.telemetry = telemetry
+        self.cold_idle_prune_seconds = max(60.0, float(cold_idle_prune_seconds))
         if trace_bus is None:
             self.trace_bus = TraceBus()
         elif hasattr(trace_bus, "publish") and hasattr(trace_bus, "record_trace"):
@@ -413,6 +475,15 @@ class AgentLoop:
         self.enrichment_deadline_s = max(0.1, float(enrichment_deadline_s))
         self._session_image_cutoff: dict[str, int] = {}
         self._session_shown_emoji_ids: dict[str, set[str]] = {}
+        self._session_last_trace: dict[str, TurnTrace] = {}
+        self._session_last_compaction_id: dict[str, str] = {}
+        self._session_last_sys_sha: dict[str, str] = {}
+        self._session_last_pinned_sha: dict[str, str] = {}
+        self._session_last_bot_reply: dict[str, tuple[float, str]] = {}
+
+    def get_last_bot_reply(self, session_key: SessionKey | str) -> tuple[float, str] | None:
+        sk = session_key.canonical if isinstance(session_key, SessionKey) else str(session_key)
+        return self._session_last_bot_reply.get(sk)
 
     async def _maybe_await(self, value: Any) -> Any:
         if asyncio.iscoroutine(value) or isinstance(value, asyncio.Future):
@@ -434,11 +505,18 @@ class AgentLoop:
         profiles: list[PersonProfileSummary] = []
         alias_hits: list[str] = []
 
+        peer_ids = (
+            self.config.peer_bot_ids_for_group(session_key.chat_id)
+            if session_key.is_group
+            else self.config.all_peer_bot_ids()
+        )
         speaker_ids = sorted(
             {
                 ev.sender_id
                 for ev in inbound_batch
-                if ev.sender_id and ev.sender_role != "self"
+                if ev.sender_id
+                and ev.sender_role not in ("self", "peer_bot")
+                and ev.sender_id not in peer_ids
             }
         )
 
@@ -454,7 +532,7 @@ class AgentLoop:
             if self._profile_loader is not None and speaker_ids:
                 res = await self._maybe_await(self._profile_loader(session_key, speaker_ids))
                 if res:
-                    profiles = list(res)
+                    profiles = [p for p in res if str(getattr(p, "user_id", "")).strip() not in peer_ids]
 
         async def _fetch_aliases() -> None:
             nonlocal alias_hits
@@ -599,6 +677,8 @@ class AgentLoop:
         record_inbound_event: bool = True,
         on_inbound_committed: Callable[[], None] | None = None,
         has_pending_human: Callable[[], bool] | None = None,
+        cancel_reason_getter: Callable[[], str] | None = None,
+        on_llm_call_state: Callable[[bool], None] | None = None,
     ) -> TurnOutcome:
         """Execute a complete single-brain turn and return bubbles for async EQ delivery."""
         started_at = time.time()
@@ -686,6 +766,9 @@ class AgentLoop:
             extra={
                 "shown_emoji_ids": shown_emoji_ids,
                 "recent_media_attachments": [],
+                "recent_msg_ids": set(),
+                "telemetry": self.telemetry,
+                "round_index": 1,
             },
         )
 
@@ -696,6 +779,93 @@ class AgentLoop:
         inbound_committed = False
         pending_inbound_event: SessionEvent | None = None
         pinned_facts: list[PinnedFact] = []
+
+        # Per-stage latency & KV-cache attribution metrics for turn.waterfall
+        enrichment_ms = 0.0
+        surface_build_ms = 0.0
+        total_queue_wait_ms = 0.0
+        total_llm_decode_ms = 0.0
+        total_tool_exec_ms = 0.0
+        parallel_tool_batches = 0
+        max_batch_tools = 0
+        active_image_count = 0
+        round_metrics: list[dict[str, Any]] = []
+        cutoff_before = 0
+        cutoff_after = 0
+        pruned_image_events = 0
+        sys_sha8 = self.surface_builder.system_prompt_sha8()
+        pinned_sha8 = ""
+        sk_key = session_key.canonical
+        prev_trace = self._session_last_trace.get(sk_key)
+        prev_compaction_id = self._session_last_compaction_id.get(sk_key, "")
+        prev_sys_sha = self._session_last_sys_sha.get(sk_key, "")
+        prev_pinned_sha = self._session_last_pinned_sha.get(sk_key, "")
+        latest_compaction_id = prev_compaction_id
+        compacted_since_prev = False
+
+        def _emit_turn_telemetry() -> None:
+            if self.telemetry is None:
+                return
+            sys_changed = bool(prev_sys_sha and sys_sha8 and sys_sha8 != prev_sys_sha)
+            pinned_changed = bool(prev_trace is not None and pinned_sha8 != prev_pinned_sha)
+            cliff_reason = classify_cache_cliff_reason(
+                prompt_tokens=trace.prompt_tokens,
+                cached_tokens=trace.cached_tokens,
+                started_at=trace.started_at,
+                previous_started_at=prev_trace.started_at if prev_trace is not None else None,
+                compacted_since_prev=compacted_since_prev,
+                image_cutoff_pruned=(pruned_image_events > 0),
+                pinned_facts_changed=pinned_changed,
+                system_prompt_changed=sys_changed,
+                cold_idle_threshold_s=self.cold_idle_prune_seconds,
+            )
+            wf_kwargs: dict[str, Any] = {
+                "session_key": sk_key,
+                "trace_id": trace_id,
+                "trigger_reason": trigger_reason,
+                "action_taken": trace.action_taken,
+                "rounds": trace.rounds,
+                "llm_calls": trace.llm_calls,
+                "enrichment_ms": round(enrichment_ms, 2),
+                "surface_build_ms": round(surface_build_ms, 2),
+                "queue_wait_ms": round(total_queue_wait_ms, 2),
+                "llm_ttft_ms": round(trace.ttft_ms, 2),
+                "llm_decode_ms": round(total_llm_decode_ms, 2),
+                "tool_exec_ms": round(total_tool_exec_ms, 2),
+                "delivery_ms": 0.0,
+                "total_ms": trace.total_ms,
+                "prompt_tokens": trace.prompt_tokens,
+                "cached_tokens": trace.cached_tokens,
+                "cache_cliff_reason": cliff_reason,
+                "completion_tokens": trace.completion_tokens,
+                "reasoning_tokens": trace.reasoning_tokens,
+                "parallel_tool_batches": parallel_tool_batches,
+                "max_batch_tools": max_batch_tools,
+                "image_count": active_image_count,
+                "shadow_mode": trace.shadow_mode,
+                "image_cutoff_seq_before": cutoff_before,
+                "image_cutoff_seq_after": cutoff_after,
+                "pruned_image_events": pruned_image_events,
+                "system_prompt_sha8": sys_sha8,
+                "pinned_facts_sha8": pinned_sha8,
+                "round_metrics": round_metrics or None,
+            }
+            self.telemetry.record_waterfall(**wf_kwargs)
+            self.telemetry.emit_turn_quality_signals(
+                trace,
+                waterfall=wf_kwargs,
+                previous_trace=prev_trace,
+                compacted_since_prev=compacted_since_prev,
+            )
+
+        def _update_session_trackers(*, update_last_trace: bool) -> None:
+            if update_last_trace and trace.prompt_tokens > 0:
+                self._session_last_trace[sk_key] = trace
+                self._session_last_compaction_id[sk_key] = latest_compaction_id
+                self._session_last_sys_sha[sk_key] = sys_sha8
+                self._session_last_pinned_sha[sk_key] = pinned_sha8
+            if bubbles:
+                self._session_last_bot_reply[sk_key] = (trace.ended_at or time.time(), trace_id)
 
         def _commit_pending_inbound() -> None:
             nonlocal inbound_committed
@@ -709,11 +879,14 @@ class AgentLoop:
                         pass
 
         try:
+            enrich_t0 = time.perf_counter()
             pinned_facts, speaker_profiles, alias_hits = await self._load_enrichment_bounded(
                 session_key,
                 inbound_batch,
                 cancel_event=cancel_event,
             )
+            enrichment_ms = round((time.perf_counter() - enrich_t0) * 1000.0, 2)
+            pinned_sha8 = pinned_facts_sha8(pinned_facts)
 
             if record_inbound_event and persisted_batch_dicts:
                 turn_ctx_text = format_turn_context(
@@ -750,20 +923,52 @@ class AgentLoop:
             tool_ctx.extra["recent_media_attachments"] = [
                 att for ev in reversed(in_mem_batch) if ev.context_only for att in reversed(ev.attachments)
             ] + _collect_recent_media_attachments(base_events, max_batches=25)
+            recent_msg_ids = _collect_recent_msg_ids(base_events, max_events=40)
+            for ev in in_mem_batch:
+                if str(ev.msg_id or "").strip():
+                    recent_msg_ids.add(str(ev.msg_id).strip())
+                if ev.quote and str(ev.quote.msg_id or "").strip():
+                    recent_msg_ids.add(str(ev.quote.msg_id).strip())
+            tool_ctx.extra["recent_msg_ids"] = recent_msg_ids
+
             base_compactions = self.event_store.list_compactions(session_key)
+            if base_compactions:
+                latest_compaction_id = max(base_compactions, key=lambda c: c.end_seq).compaction_id
+                compacted_since_prev = bool(prev_trace is not None and latest_compaction_id != prev_compaction_id)
+            compaction_cutoff = max((c.end_seq for c in base_compactions), default=0)
             current_turn_first_seq = (base_events[-1].seq + 1) if base_events else 1
             preview_events = list(base_events)
             if pending_inbound_event is not None:
                 preview_events.append(pending_inbound_event.model_copy(update={"seq": current_turn_first_seq}))
-            prev_cutoff = self._session_image_cutoff.get(session_key.canonical, 0)
+
+            # [P0-1] Freeze image_cutoff_seq at compaction.end_seq on hot sessions to prevent
+            # mid-prefix KV-Cache busting! Only allow sliding visual pruning when the session has
+            # been cold-idle >= 30min (cache already cold) or at a compaction boundary.
+            last_ev_ts = max((e.timestamp for e in base_events if e.timestamp > 0), default=0.0)
+            cold_idle_s = (started_at - last_ev_ts) if last_ev_ts > 0 else 0.0
+            is_cold_idle = bool(base_events and cold_idle_s >= self.cold_idle_prune_seconds)
+
+            prev_cutoff = self._session_image_cutoff.get(sk_key, compaction_cutoff)
             if prev_cutoff >= current_turn_first_seq:
-                prev_cutoff = 0
+                prev_cutoff = compaction_cutoff
+            cutoff_before = prev_cutoff
             turn_image_cutoff = self.surface_builder.compute_image_cutoff_seq(
                 preview_events,
                 compactions=base_compactions,
                 min_cutoff_seq=prev_cutoff,
+                freeze_at_compaction=not is_cold_idle,
             )
-            self._session_image_cutoff[session_key.canonical] = turn_image_cutoff
+            cutoff_after = turn_image_cutoff
+            pruned_image_events = self.surface_builder.count_pruned_image_events(
+                preview_events,
+                cutoff_before,
+                cutoff_after,
+            )
+            self._session_image_cutoff[sk_key] = turn_image_cutoff
+
+            chat_accepts_sk = _supports_kwarg(self.provider.chat, "session_key")
+            chat_accepts_tid = _supports_kwarg(self.provider.chat, "trace_id")
+            chat_accepts_ridx = _supports_kwarg(self.provider.chat, "round_index")
 
             for round_idx in range(1, self.config.max_tool_rounds + 1):
                 if cancel_event is not None and cancel_event.is_set():
@@ -773,6 +978,7 @@ class AgentLoop:
                     action_taken = "superseded"
                     break
 
+                surf_t0 = time.perf_counter()
                 events = self.event_store.list_events(session_key)
                 if pending_inbound_event is not None and not inbound_committed:
                     next_seq = (events[-1].seq + 1) if events else 1
@@ -784,14 +990,53 @@ class AgentLoop:
                     pinned_facts=pinned_facts,
                     image_cutoff_seq=turn_image_cutoff,
                 )
+                surface_build_ms += (time.perf_counter() - surf_t0) * 1000.0
+                active_image_count = _count_surface_images(messages)
 
-                resp = await self.provider.chat(
-                    messages,
-                    tools=static_tools,
-                    effort=self.config.main_reasoning_effort,
-                    max_tokens=self.config.max_tokens_main,
-                    lane="foreground",
-                    cancel_event=cancel_event,
+                chat_extra: dict[str, Any] = {}
+                if chat_accepts_sk:
+                    chat_extra["session_key"] = sk_key
+                if chat_accepts_tid:
+                    chat_extra["trace_id"] = trace_id
+                if chat_accepts_ridx:
+                    chat_extra["round_index"] = round_idx
+
+                if round_idx == 1 and on_llm_call_state is not None:
+                    on_llm_call_state(True)
+                try:
+                    resp = await self.provider.chat(
+                        messages,
+                        tools=static_tools,
+                        effort=self.config.main_reasoning_effort,
+                        max_tokens=self.config.max_tokens_main,
+                        lane="foreground",
+                        cancel_event=cancel_event,
+                        **chat_extra,
+                    )
+                finally:
+                    if round_idx == 1 and on_llm_call_state is not None:
+                        on_llm_call_state(False)
+
+                resp_q_wait = float(getattr(resp, "queue_wait_ms", 0.0) or 0.0)
+                resp_decode = float(getattr(resp, "decode_ms", 0.0) or 0.0)
+                if resp_decode <= 0.0 and resp.total_ms > resp.ttft_ms:
+                    resp_decode = max(0.0, float(resp.total_ms) - float(resp.ttft_ms))
+                total_queue_wait_ms += resp_q_wait
+                total_llm_decode_ms += resp_decode
+                round_metrics.append(
+                    {
+                        "round_index": round_idx,
+                        "queue_wait_ms": round(resp_q_wait, 2),
+                        "ttft_ms": round(float(resp.ttft_ms or 0.0), 2),
+                        "decode_ms": round(resp_decode, 2),
+                        "total_ms": round(float(resp.total_ms or 0.0), 2),
+                        "prompt_tokens": int(resp.usage.prompt_tokens or 0),
+                        "cached_tokens": int(resp.usage.cached_tokens or 0),
+                        "completion_tokens": int(resp.usage.completion_tokens or 0),
+                        "reasoning_tokens": int(resp.usage.reasoning_tokens or 0),
+                        "finish_reason": str(resp.finish_reason or ""),
+                        "retry_count": int(getattr(resp, "retry_count", 0) or 0),
+                    }
                 )
 
                 trace.rounds = round_idx
@@ -822,7 +1067,9 @@ class AgentLoop:
                 )
 
                 if cancel_event is not None and cancel_event.is_set():
-                    raise StreamCancelledError("Turn preempted after model response")
+                    cancel_reason = cancel_reason_getter() if cancel_reason_getter is not None else ""
+                    if cancel_reason != "ambient_supersede":
+                        raise StreamCancelledError("Turn preempted after model response")
 
                 if resp.tool_calls:
                     if has_pending_human:
@@ -835,14 +1082,27 @@ class AgentLoop:
                         # Once a tool can have side effects, finish this turn normally.
                         if any(spec is None or not spec.read_only for spec in specs):
                             has_pending_human = None
+                    tool_ctx.extra["round_index"] = round_idx
+                    ro_count = sum(
+                        1
+                        for tc in resp.tool_calls
+                        if (specs_by_name.get(tc.name) is not None and specs_by_name[tc.name].read_only and not specs_by_name[tc.name].is_terminal)
+                    )
+                    if ro_count >= 2:
+                        parallel_tool_batches += 1
+                    max_batch_tools = max(max_batch_tools, len(resp.tool_calls))
+                    tool_t0 = time.perf_counter()
                     tool_results = await self._dispatch_tools(
                         resp.tool_calls,
                         tool_ctx,
                         specs_by_name,
                         cancel_event=cancel_event,
                     )
+                    total_tool_exec_ms += (time.perf_counter() - tool_t0) * 1000.0
                     if cancel_event is not None and cancel_event.is_set():
-                        raise StreamCancelledError("Turn preempted after tool execution")
+                        cancel_reason = cancel_reason_getter() if cancel_reason_getter is not None else ""
+                        if cancel_reason != "ambient_supersede":
+                            raise StreamCancelledError("Turn preempted after tool execution")
 
                     _commit_pending_inbound()
                     self.event_store.append(
@@ -998,6 +1258,8 @@ class AgentLoop:
                     await self._maybe_await(self._on_trace_persisted(trace))
                 except Exception:
                     pass
+            _emit_turn_telemetry()
+            _update_session_trackers(update_last_trace=False)
             return TurnOutcome(
                 trace=trace,
                 bubbles=[],
@@ -1038,6 +1300,8 @@ class AgentLoop:
                     await self._maybe_await(self._on_trace_persisted(trace))
                 except Exception:
                     pass
+            _emit_turn_telemetry()
+            _update_session_trackers(update_last_trace=False)
             return TurnOutcome(
                 trace=trace,
                 bubbles=[],
@@ -1062,6 +1326,8 @@ class AgentLoop:
                     await self._maybe_await(self._on_trace_persisted(trace))
                 except Exception:
                     pass
+            _emit_turn_telemetry()
+            _update_session_trackers(update_last_trace=False)
             raise
 
         trace.action_taken = action_taken
@@ -1086,6 +1352,8 @@ class AgentLoop:
                 await self._maybe_await(self._on_trace_persisted(trace))
             except Exception:
                 pass
+        _emit_turn_telemetry()
+        _update_session_trackers(update_last_trace=True)
 
         return TurnOutcome(
             trace=trace,

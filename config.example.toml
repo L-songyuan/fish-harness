@@ -167,6 +167,7 @@ debounce_max_batch_seconds = 7.0
 stale_message_cutoff_seconds = 60.0
 ambient_rate_window_seconds = 60.0
 ambient_rate_max_turns = 6
+ambient_post_reply_cooldown_s = 12.0  # Cooldown (seconds) passively buffering unmentioned ambient group chatter after a bot reply
 bubble_delay_min_s = 0.6
 bubble_delay_max_s = 2.2
 sleep_time_idle_seconds = 300.0
@@ -176,3 +177,7 @@ long_reply_forward_char_threshold = 360
 long_reply_forward_bubble_threshold = 5
 long_reply_forward_line_threshold = 10
 long_reply_forward_node_max_chars = 500
+# Structured telemetry & automated diagnostics (bounded SQLite footprint)
+telemetry_enabled = true
+telemetry_retention_days = 30
+telemetry_max_rows = 200000

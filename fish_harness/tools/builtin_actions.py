@@ -362,6 +362,7 @@ def register_action_tools(
     emoji_store: EmojiStore | None = None,
     voice_synthesizer: VoiceSynthesizerFn | None = None,
     media_cache_dir: Path | None = None,
+    telemetry: Any = None,
 ) -> None:
     """Register the 4 terminal action tools: emit_reply, stay_silent, send_emoji, send_voice."""
     cache_dir = Path(media_cache_dir or config.media_cache_dir)
@@ -383,8 +384,25 @@ def register_action_tools(
                 f"emit_reply supports at most {max_bubbles_allowed} bubbles per turn",
             )
 
+        known_msg_ids: set[str] = {
+            str(ev.msg_id).strip()
+            for ev in ctx.inbound_batch
+            if str(ev.msg_id or "").strip()
+        }
+        for ev in ctx.inbound_batch:
+            if ev.quote and str(ev.quote.msg_id or "").strip():
+                known_msg_ids.add(str(ev.quote.msg_id).strip())
+        extra_recent = ctx.extra.get("recent_msg_ids")
+        if extra_recent:
+            for mid in extra_recent:
+                s_mid = str(mid or "").strip()
+                if s_mid:
+                    known_msg_ids.add(s_mid)
+        eff_telemetry = telemetry or ctx.extra.get("telemetry")
+
         validated: list[BubbleSpec] = []
         deduped_delivered_image = False
+        dropped_quote_msg_ids: list[str] = []
         for idx, item in enumerate(raw_bubbles):
             if isinstance(item, str):
                 item = {"text": item}
@@ -398,6 +416,19 @@ def register_action_tools(
                     "peer_bot_target_forbidden",
                     f"bubble[{idx}] cannot quote peer-bot message {quote_id}; quote the human speaker or omit quote_msg_id.",
                 )
+            if quote_id and known_msg_ids and quote_id not in known_msg_ids:
+                dropped_quote_msg_ids.append(quote_id)
+                if eff_telemetry is not None:
+                    eff_telemetry.record_quality_signal(
+                        session_key=ctx.session_key.canonical,
+                        trace_id=ctx.trace_id,
+                        signal_code="quote_msg_id_dropped",
+                        severity="warn",
+                        category="quality",
+                        summary=f"Dropped unknown quote_msg_id={quote_id} on bubble[{idx}]",
+                        details={"quote_msg_id": quote_id, "bubble_index": idx},
+                    )
+                quote_id = None
 
             raw_ats = item.get("at_user_ids") or []
             if not isinstance(raw_ats, list):
@@ -505,20 +536,20 @@ def register_action_tools(
 
         any_forward = any(b.as_forward for b in validated)
         eff_title = top_forward_title or next((b.forward_title for b in validated if b.forward_title), None)
+        out_dict: dict[str, Any] = {
+            "ok": True,
+            "queued_bubbles": len(validated),
+            "as_forward": any_forward,
+            "forward_title": eff_title,
+            "outbound_enabled": ctx.outbound_enabled,
+            "dry_run": not ctx.outbound_enabled,
+        }
+        if dropped_quote_msg_ids:
+            out_dict["dropped_quote_msg_ids"] = dropped_quote_msg_ids
         return ToolExecutionResult(
             tool_call_id="",
             name="emit_reply",
-            output=json.dumps(
-                {
-                    "ok": True,
-                    "queued_bubbles": len(validated),
-                    "as_forward": any_forward,
-                    "forward_title": eff_title,
-                    "outbound_enabled": ctx.outbound_enabled,
-                    "dry_run": not ctx.outbound_enabled,
-                },
-                ensure_ascii=False,
-            ),
+            output=json.dumps(out_dict, ensure_ascii=False),
             is_error=False,
             is_terminal=True,
             terminal_action="emit_reply",

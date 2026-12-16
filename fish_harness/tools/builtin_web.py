@@ -1499,15 +1499,25 @@ def register_web_tools(
             except Exception as exc:
                 code = str(getattr(exc, "code", None) or type(exc).__name__)
                 cooldown_s = float(getattr(exc, "cooldown_s", 0.0) or 0.0)
+                raw_detail = " ".join(str(exc or "").split()).strip()
+                safe_detail = re.sub(
+                    r"(?i)(api[_-]?key|access[_-]?token|auth[_-]?token|token|secret|password)\s*([:=])\s*\S+",
+                    r"\1\2***",
+                    raw_detail,
+                )[:120]
                 if cooldown_s > 0.0:
                     cooldown_until[eng] = time.monotonic() + cooldown_s
                 logger.warning(
-                    "web_search backend=%s failed code=%s cooldown=%ss",
+                    "web_search backend=%s failed code=%s cooldown=%ss detail=%s",
                     eng,
                     code,
                     int(cooldown_s),
+                    safe_detail,
                 )
-                errors.append({"engine": eng, "error": code})
+                attempt_entry: dict[str, str] = {"engine": eng, "error": code}
+                if safe_detail:
+                    attempt_entry["detail"] = safe_detail
+                errors.append(attempt_entry)
                 used_fallback = True
 
         if engine == "auto":

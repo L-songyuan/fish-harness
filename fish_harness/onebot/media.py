@@ -12,17 +12,20 @@ Key invariants (Contract C6):
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from io import BytesIO
 from math import ceil, isfinite, sqrt
 from pathlib import Path
-from typing import Any, Awaitable, Callable, List, Mapping, Optional, Tuple
+from typing import Any, Awaitable, Callable, Dict, Iterator, List, Mapping, Optional, Tuple
 from urllib.parse import unquote, urlsplit
 import asyncio
 import base64
 import binascii
 import hashlib
 import logging
+import time
 
 from PIL import Image, ImageDraw, ImageOps, UnidentifiedImageError
 from PIL.PngImagePlugin import PngInfo
@@ -38,6 +41,21 @@ except ImportError:  # pragma: no cover
 
 
 logger = logging.getLogger("fish_harness.onebot.media")
+
+_MEDIA_DOWNLOAD_STATS: ContextVar[Optional[Dict[str, Any]]] = ContextVar(
+    "fish_harness_media_download_stats", default=None
+)
+
+
+@contextmanager
+def track_media_download_stats() -> Iterator[Dict[str, Any]]:
+    """Track per-decode media HTTP download timing and errors in the current async context."""
+    stats: Dict[str, Any] = {"download_ms": 0.0, "download_error": None}
+    token = _MEDIA_DOWNLOAD_STATS.set(stats)
+    try:
+        yield stats
+    finally:
+        _MEDIA_DOWNLOAD_STATS.reset(token)
 
 MAX_INPUT_BYTES = 16 * 1024 * 1024
 MAX_SOURCE_PIXELS = 16_000_000
@@ -105,6 +123,7 @@ class LongImageSliceResult:
     tiles: Tuple[LongImageTile, ...]
     omitted_ranges: Tuple[Tuple[int, int], ...] = ()
     overlap_px: int = 0
+    tile_max_overlap_ratio: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -245,21 +264,23 @@ def _encode_vision_image(
 
 
 def _compute_axis_windows(total_len: int, tile_len: int, overlap: int) -> List[Tuple[int, int]]:
-    """Compute sequential overlapping [start, end] intervals covering [0, total_len]."""
+    """Compute uniformly distributed overlapping [start, end] intervals covering [0, total_len]."""
     if total_len <= tile_len:
         return [(0, total_len)]
-    stride = max(1, tile_len - overlap)
+    eff_step = max(1, tile_len - overlap)
+    n = max(2, ceil((total_len - overlap) / eff_step))
+    stride = (total_len - tile_len) / float(n - 1)
     windows: List[Tuple[int, int]] = []
-    start = 0
-    while start < total_len:
+    for idx in range(n):
+        if idx == 0:
+            start = 0
+        elif idx == n - 1:
+            start = max(0, total_len - tile_len)
+        else:
+            start = max(0, min(total_len - tile_len, int(round(idx * stride))))
         end = start + tile_len
-        if end >= total_len:
-            clamped_start = max(0, total_len - tile_len)
-            if not windows or windows[-1] != (clamped_start, total_len):
-                windows.append((clamped_start, total_len))
-            break
-        windows.append((start, end))
-        start += stride
+        if not windows or windows[-1] != (start, end):
+            windows.append((start, end))
     return windows
 
 
@@ -377,6 +398,12 @@ def slice_long_image(
                     )
                 )
 
+            max_overlap_ratio = 0.0
+            for prev_win, curr_win in zip(windows, windows[1:]):
+                ov = max(0, prev_win[1] - curr_win[0])
+                win_len = max(1, curr_win[1] - curr_win[0])
+                max_overlap_ratio = max(max_overlap_ratio, ov / float(win_len))
+
             return LongImageSliceResult(
                 orientation=orientation,
                 orig_width=orig_w,
@@ -385,6 +412,7 @@ def slice_long_image(
                 tiles=tuple(tiles),
                 omitted_ranges=omitted_ranges,
                 overlap_px=overlap,
+                tile_max_overlap_ratio=round(max_overlap_ratio, 4),
             )
     except (Image.DecompressionBombError, UnidentifiedImageError, OSError, EOFError, SyntaxError):
         return None
@@ -899,20 +927,37 @@ class MediaResolver:
         return None
 
     async def _download_http(self, url: str) -> Optional[bytes]:
+        stats = _MEDIA_DOWNLOAD_STATS.get()
+        t0 = time.perf_counter()
+
+        def _record_stats(err: Optional[str] = None) -> None:
+            if stats is None:
+                return
+            stats["download_ms"] = round(
+                float(stats.get("download_ms") or 0.0) + (time.perf_counter() - t0) * 1000.0,
+                2,
+            )
+            if err and not stats.get("download_error"):
+                stats["download_error"] = err
+
         if self._http_downloader is not None:
             try:
                 data = await self._http_downloader(url, self._max_bytes)
                 if data is not None and 0 < len(data) <= self._max_bytes:
+                    _record_stats()
                     return data
+                _record_stats("empty_or_oversized")
                 return None
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
                 self._logger.warning("Injected HTTP media download failed: %s", type(exc).__name__)
+                _record_stats(f"{type(exc).__name__}: {str(exc)[:100]}".strip(": "))
                 return None
 
         if not AIOHTTP_AVAILABLE or aiohttp is None:
             self._logger.warning("aiohttp unavailable; cannot download remote media")
+            _record_stats("aiohttp_unavailable")
             return None
 
         try:
@@ -921,19 +966,24 @@ class MediaResolver:
                 async with session.get(url) as response:
                     if response.status != 200:
                         self._logger.warning("Media download returned HTTP %s", response.status)
+                        _record_stats(f"HTTP {response.status}")
                         return None
                     if response.content_length is not None and response.content_length > self._max_bytes:
                         self._logger.warning("Media download exceeds %d byte limit", self._max_bytes)
+                        _record_stats("exceeds_max_bytes")
                         return None
                     buf = bytearray()
                     async for chunk in response.content.iter_chunked(65536):
                         buf.extend(chunk)
                         if len(buf) > self._max_bytes:
                             self._logger.warning("Media download stream exceeded %d byte limit", self._max_bytes)
+                            _record_stats("stream_exceeds_max_bytes")
                             return None
+                    _record_stats()
                     return bytes(buf) if buf else None
         except asyncio.CancelledError:
             raise
         except Exception as exc:
             self._logger.warning("Media HTTP download error: %s", type(exc).__name__)
+            _record_stats(f"{type(exc).__name__}: {str(exc)[:100]}".strip(": "))
             return None

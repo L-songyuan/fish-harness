@@ -13,7 +13,7 @@
 > - A **zero-LLM deterministic Pre-Gate** (`SQ`/`EQ` actor queues, adaptive debounce, preemption/steering, peer-bot loop isolation, `stay_silent` ambient budget refund, and **automatic anti-spam merged forward cards** for long replies, code blocks, and Markdown tables),
 > - A **Token-0 frozen single-brain loop** with append-only `SessionEvent` logs, **85–92% warm KV-Cache hit rates**, native `reasoning_content` replay, **<=8-frame MSE animated GIF/WebP/APNG storyboards**, and **auto-overlap long-image tiling with lossless original `crop_zoom`** (including cross-turn lookup),
 > - **Frozen parallel read-only tools** (hybrid SQLite FTS5 + NumPy cosine memory, SSRF-safe web search & fetch, visual inspection, isolated high-effort subagent) and **0%-foreground-latency Sleep-Time memory consolidation**,
-> - A built-in **6-tab FastAPI Local Web GUI** (`http://127.0.0.1:18002`) featuring SSE live trace streaming, full reasoning inspection, Shadow/Live kill-switch, and a guaranteed dry-run Sandbox.
+> - A built-in **7-tab FastAPI Local Web GUI** (`http://127.0.0.1:18002`) featuring SSE live trace streaming, full reasoning inspection, Shadow/Live kill-switch, a guaranteed dry-run Sandbox, and a zero-LLM **Insights** diagnostics tab with one-click anonymized regression export.
 
 ---
 
@@ -64,7 +64,7 @@ flowchart LR
     LOOP <--> SUB
     EV -. "Idle >= 5m (0% FG Latency)" .-> SLP
 
-    LOOP -. "SSE TraceEventBus" .-> GUI["Local 6-Tab Web GUI\n(FastAPI 127.0.0.1:18002\nDashboard / Traces / Memory / Emojis / Sandbox / System)"]
+    LOOP -. "SSE TraceEventBus" .-> GUI["Local 7-Tab Web GUI\n(FastAPI 127.0.0.1:18002\nDashboard / Traces / Memory / Emojis / Sandbox / Insights / System)"]
 ```
 
 ---
@@ -192,7 +192,7 @@ docker compose up -d
 
 ---
 
-## 内置 6-Tab Web GUI 与交互式沙盒 / Built-in Web GUI
+## 内置 7-Tab Web GUI 与交互式沙盒 / Built-in Web GUI
 
 **可选配置编辑器（默认关闭）** 在启动服务的进程环境中设置 `FISH_GUI_EDIT_TOKEN`（至少 32 个字符，建议用 `python -c "import secrets; print(secrets.token_urlsafe(32))"` 单独生成，勿使用模型密钥）。仅在回环地址监听且加载了实际 TOML 文件时开放。请通过本机或 SSH 隧道访问，勿公开代理。仅在项目 .env 中填写不会自动导出此变量。
 
@@ -209,6 +209,7 @@ FishHarness 自带零外部前端构建依赖的深色实时控制台（默认�
 | **Memory** | 管理三层记忆：L1 精准置顶规则（`pinned_facts` 增删改）、L2/L3 混合检索记忆条目（FTS5 + NumPy Cosine）、人物画像与别名、Episode 摘要及手动触发 Sleep-Time |
 | **Emojis** | 表情包画廊预览，支持内容指纹去重、一键注册/取消注册/禁用表情 |
 | **Sandbox** | **强制 Dry-Run 演练沙盒（永远不向真实 QQ 发消息）**：自由切换私聊/群聊、模拟主人/群友/同群其他机器人身份、引用消息、上传图片验证多模态与工具链 |
+| **Insights（改进洞察）** | **零 LLM 成本自动化诊断面板**：健康总评（0–100 / A–D 分级）、8 阶段耗时瀑布图（p50/p95）、Pre-Gate 门控漏斗、KV-Cache 断崖归因（点击 `trace_id` 直达 Traces）、工具健康与并行度、P0/P1/P2 优化建议与一键导出脱敏回归集（`.json`） |
 | **System** | 脱敏配置视图（`/api/config`）、OneBot 心跳与重连诊断、Sleep-Time 守护进程状态及手动触发按钮 |
 
 ---
@@ -307,8 +308,39 @@ fish-harness replay run --dataset examples/group-participation.json --config con
 常用 CLI 子命令一览：
 - `fish-harness init [--output config.toml] [--force]` — 生成带完整注释的初始配置文件
 - `fish-harness run [--config config.toml] [--live|--shadow] [--no-onebot] [--no-sleep-time] [--host 127.0.0.1] [--port 18002] [--log-level INFO] [--log-file PATH]` — 启动 FishHarness 主服务与 Web GUI
+- `fish-harness diagnose [--config config.toml] [--hours 24] [--session SESSION] [--json] [--output PATH] [--llm-review] [--export-regressions PATH] [--no-redact]` — 零 LLM 成本生成多维诊断报告，支持可选脱敏 LLM 评审与异常回归集挖掘
 - `fish-harness migrate-maibot [--maibot-dir DIR | --db-path DB | --memorix-dir DIR] [--config config.toml] [--no-copy-emojis]` — 导入旧版 MaiBot SQLite 记忆与表情包
 - `fish-harness replay export|run ...` — 导出并运行多场景回归评测
+
+---
+
+## 数据驱动持续改进（埋点 + 诊断 + 回归闭环）
+
+FishHarness 内置**零侵入双层埋点 → 自动化诊断 → 失败用例自动挖掘回归**的数据飞轮，让 24/7 运行的社交智能体能够基于真实线上数据持续迭代，无需人工翻查海量滚动日志：
+
+1. **双层结构化埋点（Dual-Layer Telemetry）**：
+   - 在保留原有 `turn_traces` / `session_events` 历史轨迹的同时，新增有界留存的 `telemetry_events` SQLite 表（默认 `telemetry_enabled = true`、`telemetry_retention_days = 30`、`telemetry_max_rows = 200000`，写入异常永不阻塞前台对话）。
+   - 覆盖 7 大生命周期阶段：`ingress.decoded`（媒体解码/切图重叠度/ASR）、`gate.decision`（Pre-Gate 唤醒/缓冲/限流/防抖/跳过抢占）、`turn.waterfall`（8 阶段耗时拆分 + KV-Cache 断崖归因字段）、`tool.outcome`（并行度/错误码/耗时）、`delivery.outcome`（普通气泡 vs 合并转发及回退）、`quality.signal`（自动异常检测与保守的隐式用户纠正识别）与 `sleep.consolidation`（后台巩固与画像健康）。
+2. **`fish-harness diagnose` 零成本诊断 CLI**：
+   - 基于 SQL/Python 即可 100% 离线分析最近窗口（且对 Day-1 历史 `turn_traces` 自动向后兼容），输出 0–100 健康总评、8 阶段 p50/p95 延迟瀑布、门控漏斗、KV-Cache 冷/热命中率与断崖归因、工具可靠性及按 `P0`/`P1`/`P2` 排序的工程优化建议；如需深度架构点评，可按需加上 `--llm-review`（仅发送脱敏摘要，不传原始隐私或密钥）：
+   ```bash
+   # 生成过去 24 小时的 Markdown 诊断报告（默认零 LLM 消耗）
+   fish-harness diagnose --config config.toml --hours 24
+
+   # 输出 JSON 报告并自动挖掘近 7 天异常为脱敏回归测试集
+   fish-harness diagnose --config config.toml --hours 24 --json --output report.json --export-regressions regressions.json
+
+   # 按需调用后台模型对脱敏摘要给出架构改进建议
+   fish-harness diagnose --config config.toml --hours 24 --llm-review
+   ```
+3. **异常到回归集自动挖掘（Failure-to-Regression Miner）**：
+   - 自动扫描工具报错、KV-Cache 断崖、纯文本草稿拦截、投递失败、隐式用户纠正等异常轮次，导出直接兼容 `fish-harness replay run` 的 `ReplayDataset` JSON。
+   - **默认强制 PII 脱敏（`redact=True`）**：确定性化名替换 QQ 号、群号、昵称与会话键（`owner_1`、`user_1`、`group_1`、`peer_bot_1`），并自动掩码 API Key、Bearer Token、邮箱、手机号与本地文件路径，可直接安全复盘或纳入回归基准：
+   ```bash
+   fish-harness replay run --dataset regressions.json --config config.toml --mode mock
+   ```
+4. **Web GUI「改进洞察 (Insights)」标签页**：
+   - 控制台新增第 7 个标签页「改进洞察」（背后由脱敏只读接口 `/api/diagnostics/report`、`/api/diagnostics/events` 与 `/api/diagnostics/export-regressions` 驱动），支持按 `6h / 24h / 72h / 7d` 与会话筛选可视化查看健康总评、纯 CSS 阶段耗时瀑布图、门控漏斗、KV-Cache 断崖归因与工具表格；点击任意断崖或异常的 `trace_id` 即可直接跳转并定位到「实时对话与思维链」，同时支持一键复制 Markdown 报告与下载脱敏 `.json` 回归集。
 
 ---
 

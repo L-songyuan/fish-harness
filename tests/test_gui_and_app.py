@@ -1215,3 +1215,344 @@ async def test_gui_unlimited_concurrency_status_config_and_dashboard(tmp_path: P
             assert "未启用客户端并发上限" in html
     finally:
         await harness.stop()
+
+
+@pytest.mark.asyncio
+async def test_insights_tab_html_preserves_hidden_settings_and_sponsor_modal(gui_env):
+    _, app = gui_env
+    assert app.state.telemetry is not None
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:18002") as client:
+        resp = await client.get("/")
+        assert resp.status_code == 200
+        html = resp.text
+
+        # All 7 tabs present
+        for tab_label in (
+            "总览",
+            "实时对话与思维链",
+            "记忆与画像",
+            "表情包库",
+            "测试沙盒",
+            "改进洞察",
+            "系统与配置",
+        ):
+            assert tab_label in html
+
+        # Insights tab structure & interactive controls
+        for marker in (
+            'data-tab="insights"',
+            'id="tab-insights"',
+            'id="ins-hours"',
+            'id="ins-session-filter"',
+            "刷新诊断",
+            "复制 Markdown 报告",
+            "导出脱敏回归集 (.json)",
+            "健康总评卡片",
+            "阶段耗时瀑布图",
+            "门控漏斗",
+            "KV-Cache 断崖归因",
+            "工具健康与并行度",
+            "自动优化建议",
+            "隐式用户纠正",
+            "jumpToTrace",
+            "copyInsightsMarkdown",
+            "exportRegressionsJson",
+        ):
+            assert marker in html, f"Missing Insights marker in index.html: {marker}"
+
+        # PR #2 [hidden] settings editor and Sponsor modal preserved intact
+        assert "[hidden] { display: none !important; }" in html
+        assert 'id="chat-edit" hidden' in html
+        assert 'id="edit-restart" hidden' in html
+        assert 'id="support-modal"' in html
+        assert "/support-assets/alipay.jpg" in html
+        assert "/support-assets/wechat-pay.png" in html
+        assert "https://paypal.me/buzhengzhe" in html
+
+        # Zero external CDN dependencies
+        low = html.lower()
+        assert "cdn.jsdelivr" not in low
+        assert "unpkg.com" not in low
+        assert "googleapis.com" not in low
+
+
+@pytest.mark.asyncio
+async def test_diagnostics_report_events_and_export_regressions_apis(tmp_path: Path):
+    from fish_harness.replay import ReplayDataset
+    from fish_harness.store.events import SessionEventStore
+    from fish_harness.store.telemetry import TelemetryStore
+    from fish_harness.types import SessionEvent, SessionKey
+
+    rt = _FakeRuntime(tmp_path)
+    tel = TelemetryStore(rt.db)
+    app = create_gui_app(rt, event_bus=rt.trace_bus, telemetry=tel, sse_keepalive_sec=1.0)
+    assert app.state.telemetry is tel
+
+    try:
+        now = time.time()
+        group_sk = SessionKey(chat_type="group", chat_id=GROUP_ID)
+        priv_sk = SessionKey(chat_type="private", chat_id=OWNER_QQ)
+        ev_store = SessionEventStore(rt.db)
+
+        # Seed inbound batch containing real PII + leaked secret to test redaction & scrubbing
+        ev_store.append(
+            SessionEvent(
+                session_key=group_sk,
+                kind="inbound_batch",
+                timestamp=now - 120,
+                payload={
+                    "turn_id": "tr_diag_cliff_1",
+                    "events": [
+                        InboundEvent(
+                            event_id="ev_diag_1",
+                            msg_id="msg_diag_9001",
+                            session_key=group_sk,
+                            timestamp=now - 120,
+                            sender_id=HUMAN_A,
+                            sender_name="张三测试",
+                            sender_role="human",
+                            text="帮我查一下 alice@example.com 电话 13812345678 还有 TEST_CHAT_KEY_SECRET_33333",
+                            mentions_bot=True,
+                        ).model_dump()
+                    ],
+                },
+            )
+        )
+
+        # Trace 1: healthy warm private reply
+        rt.db.save_turn_trace(
+            TurnTrace(
+                trace_id="tr_diag_ok_1",
+                session_key=priv_sk.canonical,
+                started_at=now - 180,
+                ended_at=now - 178,
+                trigger_reason="private_chat",
+                inbound_msg_ids=["msg_priv_1"],
+                model="deepseek-chat",
+                effort="low",
+                rounds=1,
+                llm_calls=1,
+                prompt_tokens=3000,
+                cached_tokens=2700,
+                completion_tokens=90,
+                reasoning_tokens=20,
+                ttft_ms=420.0,
+                total_ms=1100.0,
+                action_taken="emit_reply",
+                bubbles_emitted=[{"text": "没问题，已经记下啦"}],
+                bubbles_delivered=[{"bubble_index": 0, "status": "sent", "mode": "normal"}],
+                shadow_mode=False,
+            )
+        )
+
+        # Trace 2: group turn with KV-cache cliff + tool error + secret in error string
+        rt.db.save_turn_trace(
+            TurnTrace(
+                trace_id="tr_diag_cliff_1",
+                session_key=group_sk.canonical,
+                started_at=now - 120,
+                ended_at=now - 115,
+                trigger_reason="at_bot",
+                inbound_msg_ids=["msg_diag_9001"],
+                inbound_summary=[
+                    {
+                        "msg_id": "msg_diag_9001",
+                        "sender_id": HUMAN_A,
+                        "sender_name": "张三测试",
+                        "sender_role": "human",
+                        "text": "帮我查一下 alice@example.com 电话 13812345678",
+                        "mentions_bot": True,
+                    }
+                ],
+                model="deepseek-chat",
+                effort="low",
+                rounds=2,
+                llm_calls=2,
+                prompt_tokens=4500,
+                cached_tokens=450,
+                completion_tokens=150,
+                reasoning_tokens=60,
+                ttft_ms=1800.0,
+                total_ms=4800.0,
+                tool_calls_log=[
+                    {
+                        "round": 1,
+                        "tool_call_id": "tc_1",
+                        "name": "web_search",
+                        "arguments": "{\"query\": \"test\"}",
+                        "output_preview": "{\"error\": \"backend_timeout\", \"detail\": \"TEST_CHAT_KEY_SECRET_33333\"}",
+                        "is_error": True,
+                        "is_terminal": False,
+                        "duration_ms": 620.0,
+                    },
+                    {
+                        "round": 1,
+                        "tool_call_id": "tc_2",
+                        "name": "memory_search",
+                        "arguments": "{\"query\": \"test\"}",
+                        "output_preview": "ok",
+                        "is_error": False,
+                        "is_terminal": False,
+                        "duration_ms": 18.0,
+                    },
+                ],
+                action_taken="emit_reply",
+                bubbles_emitted=[{"text": "刚刚搜索超时了，待会儿再试"}],
+                bubbles_delivered=[{"bubble_index": 0, "status": "sent", "mode": "normal"}],
+                error="upstream warning TEST_ONEBOT_TOKEN_SECRET_11111",
+                shadow_mode=False,
+            )
+        )
+
+        # Structured telemetry events across stages (including a secret in payload to verify scrubbing)
+        tel.record_gate(
+            session_key=group_sk.canonical,
+            msg_id="msg_diag_9001",
+            sender_role="human",
+            action="wake",
+            reason="at_bot",
+            ts=now - 121,
+        )
+        tel.record_waterfall(
+            session_key=group_sk.canonical,
+            trace_id="tr_diag_cliff_1",
+            trigger_reason="at_bot",
+            action_taken="emit_reply",
+            rounds=2,
+            llm_calls=2,
+            enrichment_ms=25.0,
+            surface_build_ms=14.0,
+            queue_wait_ms=110.0,
+            llm_ttft_ms=1800.0,
+            llm_decode_ms=2100.0,
+            tool_exec_ms=638.0,
+            delivery_ms=85.0,
+            total_ms=4800.0,
+            prompt_tokens=4500,
+            cached_tokens=450,
+            cache_cliff_reason="prefix_shift",
+            parallel_tool_batches=1,
+            ts=now - 115,
+        )
+        tel.record_tool(
+            session_key=group_sk.canonical,
+            trace_id="tr_diag_cliff_1",
+            round_index=1,
+            tool_name="web_search",
+            read_only=True,
+            is_terminal=False,
+            parallel_group_size=2,
+            duration_ms=620.0,
+            is_error=True,
+            error_code="backend_timeout",
+            error_detail="failed with TEST_TAVILY_SECRET_88888",
+            ts=now - 117,
+        )
+        tel.record_quality_signal(
+            session_key=group_sk.canonical,
+            trace_id="tr_diag_cliff_1",
+            signal_code="tool_error",
+            severity="error",
+            category="tool",
+            summary="web_search failed with TEST_CHAT_KEY_SECRET_33333",
+            details={"access_token": "raw_tok_should_redact"},
+            ts=now - 115,
+        )
+
+        forbidden_secrets = [
+            "TEST_ONEBOT_TOKEN_SECRET_11111",
+            "TEST_CHAT_KEY_SECRET_33333",
+            "TEST_EMB_KEY_SECRET_44444",
+            "TEST_IMG_KEY_SECRET_55555",
+            "TEST_ASR_KEY_SECRET_66666",
+            "TEST_TTS_KEY_SECRET_77777",
+            "TEST_TAVILY_SECRET_88888",
+            "TEST_EXA_SECRET_99999",
+            "raw_tok_should_redact",
+        ]
+
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:18002") as client:
+            # 1. GET /api/diagnostics/report
+            rep_resp = await client.get("/api/diagnostics/report", params={"hours": 24})
+            assert rep_resp.status_code == 200
+            assert rep_resp.headers["content-type"].lower() == "application/json; charset=utf-8"
+            for sec in forbidden_secrets:
+                assert sec not in rep_resp.text, f"Secret leaked in /api/diagnostics/report: {sec}"
+
+            rep = rep_resp.json()
+            assert rep["overview"]["total_turns"] == 2
+            assert 0 <= rep["overview"]["health_score"] <= 100
+            assert rep["overview"]["health_grade"] in ("A", "B", "C", "D", "F")
+            assert rep["latency_waterfall"]["has_telemetry_waterfall"] is True
+            assert rep["latency_waterfall"]["enrichment_ms"]["p50_ms"] == 25.0
+            assert rep["latency_waterfall"]["total_ms"]["count"] >= 2
+            assert rep["gate_funnel"]["wake"] >= 1
+            assert rep["cache_analysis"]["cliff_count"] >= 1
+            assert any(c["trace_id"] == "tr_diag_cliff_1" for c in rep["cache_analysis"]["sample_cliffs"])
+            assert rep["tool_health"]["total_calls"] >= 1
+            assert isinstance(rep["markdown"], str) and rep["markdown"].startswith("# FishHarness Diagnostics Report")
+
+            # Session-scoped report filter
+            rep_sk = (
+                await client.get(
+                    "/api/diagnostics/report",
+                    params={"hours": 24, "session_key": group_sk.canonical},
+                )
+            ).json()
+            assert rep_sk["session_key"] == group_sk.canonical
+            assert rep_sk["overview"]["total_turns"] == 1
+
+            # 2. GET /api/diagnostics/events with filters
+            ev_resp = await client.get(
+                "/api/diagnostics/events",
+                params={
+                    "event_type": "quality.signal",
+                    "severity": "error",
+                    "category": "tool",
+                    "session_key": group_sk.canonical,
+                    "limit": 50,
+                },
+            )
+            assert ev_resp.status_code == 200
+            assert ev_resp.headers["content-type"].lower() == "application/json; charset=utf-8"
+            for sec in forbidden_secrets:
+                assert sec not in ev_resp.text, f"Secret leaked in /api/diagnostics/events: {sec}"
+            ev_data = ev_resp.json()
+            assert ev_data["total"] == 1
+            assert ev_data["events"][0]["trace_id"] == "tr_diag_cliff_1"
+            assert ev_data["events"][0]["ts_iso"] is not None
+            assert "***REDACTED***" in ev_data["events"][0]["payload"]["summary"]
+            assert ev_data["events"][0]["payload"]["details"]["access_token"] == "***REDACTED***"
+
+            # 3. POST /api/diagnostics/export-regressions (PII redaction + ReplayDataset validation)
+            exp_resp = await client.post(
+                "/api/diagnostics/export-regressions",
+                json={"hours": 168, "limit": 30, "redact": True, "session_key": None},
+            )
+            assert exp_resp.status_code == 200
+            assert exp_resp.headers["content-type"].lower() == "application/json; charset=utf-8"
+            exp_text = exp_resp.text
+            for sec in forbidden_secrets:
+                assert sec not in exp_text, f"Secret leaked in export-regressions: {sec}"
+            for pii in (GROUP_ID, HUMAN_A, "张三测试", "alice@example.com", "13812345678"):
+                assert pii not in exp_text, f"PII leaked in redacted export-regressions: {pii}"
+
+            exp_json = exp_resp.json()
+            validated = ReplayDataset.model_validate(exp_json)
+            assert len(validated.scenarios) >= 1
+            assert exp_json["mined_summary"]["redacted"] is True
+            assert "[REDACTED_EMAIL]" in exp_text
+            assert "[REDACTED_PHONE]" in exp_text
+
+            # 4. Direct trace_id lookup used by Insights click-to-jump
+            tr_resp = await client.get("/api/traces", params={"trace_id": "tr_diag_cliff_1"})
+            assert tr_resp.status_code == 200
+            tr_list = tr_resp.json()["traces"]
+            assert len(tr_list) == 1
+            assert tr_list[0]["trace_id"] == "tr_diag_cliff_1"
+            assert "TEST_ONEBOT_TOKEN_SECRET_11111" not in tr_resp.text
+    finally:
+        rt.db.close()

@@ -18,6 +18,7 @@ from fish_harness.engine.sq_eq import (
     SessionActor,
     SessionManager,
     contains_code_block_or_table,
+    detect_forward_trigger_reason,
     evaluate_pre_gate,
     should_deliver_as_forward,
 )
@@ -28,6 +29,7 @@ from fish_harness.engine.surface import (
     estimate_messages_tokens,
     estimate_text_tokens,
     format_pinned_memory_block,
+    pinned_facts_sha8,
     validate_and_repair_surface_messages,
 )
 
@@ -46,10 +48,12 @@ __all__ = [
     "TurnOutcome",
     "build_frozen_system_prompt",
     "contains_code_block_or_table",
+    "detect_forward_trigger_reason",
     "estimate_messages_tokens",
     "estimate_text_tokens",
     "evaluate_pre_gate",
     "format_pinned_memory_block",
+    "pinned_facts_sha8",
     "should_deliver_as_forward",
     "validate_and_repair_surface_messages",
 ]

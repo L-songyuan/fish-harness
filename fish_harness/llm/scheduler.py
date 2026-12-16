@@ -9,7 +9,7 @@ import time
 from collections import deque
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
-from typing import AsyncIterator, Awaitable, Callable, TypeVar
+from typing import Any, AsyncIterator, Awaitable, Callable, TypeVar
 
 from fish_harness.types import PriorityLane, SchedulerSnapshot
 
@@ -295,61 +295,81 @@ class ProviderConcurrencyScheduler:
         is_transient_error: Callable[[BaseException], float | None] | None = None,
         max_transient_retries: int = 2,
         cancel_event: asyncio.Event | None = None,
+        stats_out: dict[str, Any] | None = None,
     ) -> T:
         """Execute ``fn`` under a scheduler slot, releasing the permit before backoff."""
         bucket = self._get_bucket(provider_key)
         attempt = 0
         transient_attempt = 0
-        while True:
-            if cancel_event is not None and cancel_event.is_set():
-                raise asyncio.CancelledError("Request cancelled before slot acquisition")
+        total_queue_wait_ms = 0.0
 
-            # Respect active provider cooldown BEFORE holding a permit.
-            remaining = bucket.cooldown_until - time.monotonic()
-            if remaining > 0:
-                await self._sleep_interruptible(remaining, cancel_event)
+        def _sync_stats() -> None:
+            if stats_out is not None:
+                stats_out["queue_wait_ms"] = round(total_queue_wait_ms, 2)
+                stats_out["retry_count"] = attempt + transient_attempt
 
-            try:
-                async with self.acquire(lane=lane, provider_key=provider_key):
-                    return await fn()
-            except BaseException as exc:
-                retry_after: float | None = None
-                matched_429 = False
-                if is_rate_limit is not None:
-                    res = is_rate_limit(exc)
-                    if res is not None:
+        try:
+            while True:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise asyncio.CancelledError("Request cancelled before slot acquisition")
+
+                # Respect active provider cooldown BEFORE holding a permit.
+                remaining = bucket.cooldown_until - time.monotonic()
+                if remaining > 0:
+                    cd_t0 = time.perf_counter()
+                    await self._sleep_interruptible(remaining, cancel_event)
+                    total_queue_wait_ms += (time.perf_counter() - cd_t0) * 1000.0
+
+                try:
+                    acq_t0 = time.perf_counter()
+                    async with self.acquire(lane=lane, provider_key=provider_key):
+                        total_queue_wait_ms += (time.perf_counter() - acq_t0) * 1000.0
+                        _sync_stats()
+                        return await fn()
+                except BaseException as exc:
+                    retry_after: float | None = None
+                    matched_429 = False
+                    if is_rate_limit is not None:
+                        res = is_rate_limit(exc)
+                        if res is not None:
+                            matched_429 = True
+                            retry_after = res if res > 0 else None
+                    elif getattr(exc, "status_code", None) == 429:
                         matched_429 = True
-                        retry_after = res if res > 0 else None
-                elif getattr(exc, "status_code", None) == 429:
-                    matched_429 = True
-                    retry_after = getattr(exc, "retry_after", None)
+                        retry_after = getattr(exc, "retry_after", None)
 
-                if matched_429:
-                    if attempt >= max_retries:
-                        raise
-                    # Permit is already released by exiting `async with self.acquire(...)`!
-                    attempt += 1
-                    delay = self.record_429(provider_key=provider_key, cooldown_s=retry_after)
-                    await self._sleep_interruptible(delay, cancel_event)
-                    continue
-
-                if is_transient_error is not None and transient_attempt < max_transient_retries:
-                    t_delay = is_transient_error(exc)
-                    if t_delay is not None:
-                        transient_attempt += 1
-                        delay = max(0.05, float(t_delay))
-                        logger.warning(
-                            "Transient provider error (permit released), retrying %d/%d in %.2fs: provider=%s err=%s",
-                            transient_attempt,
-                            max_transient_retries,
-                            delay,
-                            bucket.provider_key,
-                            exc,
-                        )
+                    if matched_429:
+                        if attempt >= max_retries:
+                            raise
+                        # Permit is already released by exiting `async with self.acquire(...)`!
+                        attempt += 1
+                        delay = self.record_429(provider_key=provider_key, cooldown_s=retry_after)
+                        bo_t0 = time.perf_counter()
                         await self._sleep_interruptible(delay, cancel_event)
+                        total_queue_wait_ms += (time.perf_counter() - bo_t0) * 1000.0
                         continue
 
-                raise
+                    if is_transient_error is not None and transient_attempt < max_transient_retries:
+                        t_delay = is_transient_error(exc)
+                        if t_delay is not None:
+                            transient_attempt += 1
+                            delay = max(0.05, float(t_delay))
+                            logger.warning(
+                                "Transient provider error (permit released), retrying %d/%d in %.2fs: provider=%s err=%s",
+                                transient_attempt,
+                                max_transient_retries,
+                                delay,
+                                bucket.provider_key,
+                                exc,
+                            )
+                            bo_t0 = time.perf_counter()
+                            await self._sleep_interruptible(delay, cancel_event)
+                            total_queue_wait_ms += (time.perf_counter() - bo_t0) * 1000.0
+                            continue
+
+                    raise
+        finally:
+            _sync_stats()
 
     def snapshot(self, provider_key: str | None = None) -> SchedulerSnapshot:
         return self._get_bucket(provider_key).snapshot()

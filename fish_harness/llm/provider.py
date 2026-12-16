@@ -240,6 +240,7 @@ class _SSEAccumulator:
             else (end - self.start_monotonic) * 1000.0
         )
         total_ms = (end - self.start_monotonic) * 1000.0
+        decode_ms = max(0.0, total_ms - ttft_ms)
         tool_calls = [
             LLMToolCall(
                 id=slot["id"] or f"call_{idx}",
@@ -257,6 +258,7 @@ class _SSEAccumulator:
             finish_reason=self.finish_reason,
             ttft_ms=round(ttft_ms, 2),
             total_ms=round(total_ms, 2),
+            decode_ms=round(decode_ms, 2),
             model=self.model,
         )
 
@@ -286,10 +288,12 @@ class DeepSeekProvider:
         max_retries: int = 3,
         max_transient_retries: int = 2,
         http_client: httpx.AsyncClient | None = None,
+        telemetry: Any = None,
     ) -> None:
         self.endpoint = endpoint
         self.scheduler = scheduler
         self.provider_key = provider_key or scheduler.default_provider_key
+        self.telemetry = telemetry
         self._effort_map: Mapping[str, str] = (
             endpoint.effort_map if isinstance(endpoint, ChatProviderConfig) else DEFAULT_EFFORT_MAP
         )
@@ -381,6 +385,9 @@ class DeepSeekProvider:
         tool_choice: str | dict[str, Any] | None = None,
         cancel_event: asyncio.Event | None = None,
         on_delta: Callable[[str, str], Awaitable[None] | None] | None = None,
+        session_key: str = "",
+        trace_id: str = "",
+        round_index: int = 1,
     ) -> LLMResponse:
         """Stream a chat completion with automatic scheduler gating & 429 backoff."""
         body = self.build_request_body(
@@ -394,6 +401,8 @@ class DeepSeekProvider:
         )
         url = f"{self.endpoint.base_url.rstrip('/')}/chat/completions"
         idle_timeout_s = self.effective_idle_timeout_s(effort)
+        call_t0 = time.perf_counter()
+        sched_stats: dict[str, Any] = {"queue_wait_ms": 0.0, "retry_count": 0}
 
         async def _once() -> LLMResponse:
             return await self._stream_once(
@@ -424,8 +433,10 @@ class DeepSeekProvider:
                 is_transient_error=_check_transient,
                 max_transient_retries=self.max_transient_retries,
                 cancel_event=cancel_event,
+                stats_out=sched_stats,
             )
         except StreamCancelledError:
+            elapsed_ms = round((time.perf_counter() - call_t0) * 1000.0, 2)
             logger.info(
                 "LLM stream cancelled: provider=%s model=%s effort=%s lane=%s",
                 self.provider_key,
@@ -433,8 +444,22 @@ class DeepSeekProvider:
                 body.get("reasoning_effort", ""),
                 lane,
             )
+            if self.telemetry is not None:
+                self.telemetry.record_llm_call(
+                    session_key=session_key,
+                    trace_id=trace_id,
+                    round_index=round_index,
+                    lane=lane,
+                    provider_key=self.provider_key,
+                    model=str(body.get("model", "")),
+                    queue_wait_ms=float(sched_stats.get("queue_wait_ms") or 0.0),
+                    total_ms=elapsed_ms,
+                    finish_reason="cancelled",
+                    retry_count=int(sched_stats.get("retry_count") or 0),
+                )
             raise
         except LLMProviderError as exc:
+            elapsed_ms = round((time.perf_counter() - call_t0) * 1000.0, 2)
             logger.error(
                 "LLM request failed: provider=%s model=%s effort=%s lane=%s error=%s",
                 self.provider_key,
@@ -443,7 +468,52 @@ class DeepSeekProvider:
                 lane,
                 exc,
             )
+            if self.telemetry is not None:
+                self.telemetry.record_llm_call(
+                    session_key=session_key,
+                    trace_id=trace_id,
+                    round_index=round_index,
+                    lane=lane,
+                    provider_key=self.provider_key,
+                    model=str(body.get("model", "")),
+                    queue_wait_ms=float(sched_stats.get("queue_wait_ms") or 0.0),
+                    total_ms=elapsed_ms,
+                    finish_reason="error",
+                    retry_count=int(sched_stats.get("retry_count") or 0),
+                    error=str(exc)[:300],
+                )
             raise
+
+        queue_wait_ms = round(float(sched_stats.get("queue_wait_ms") or 0.0), 2)
+        retry_count = int(sched_stats.get("retry_count") or 0)
+        decode_ms = round(max(0.0, float(resp.total_ms) - float(resp.ttft_ms)), 2)
+        resp = resp.model_copy(
+            update={
+                "queue_wait_ms": queue_wait_ms,
+                "decode_ms": decode_ms,
+                "retry_count": retry_count,
+            }
+        )
+
+        if self.telemetry is not None:
+            self.telemetry.record_llm_call(
+                session_key=session_key,
+                trace_id=trace_id,
+                round_index=round_index,
+                lane=lane,
+                provider_key=self.provider_key,
+                model=resp.model or str(body.get("model", "")),
+                queue_wait_ms=queue_wait_ms,
+                ttft_ms=resp.ttft_ms,
+                decode_ms=decode_ms,
+                total_ms=resp.total_ms,
+                prompt_tokens=resp.usage.prompt_tokens,
+                cached_tokens=resp.usage.cached_tokens,
+                completion_tokens=resp.usage.completion_tokens,
+                reasoning_tokens=resp.usage.reasoning_tokens,
+                finish_reason=resp.finish_reason,
+                retry_count=retry_count,
+            )
 
         logger.info(
             "LLM stream completed: provider=%s model=%s effort=%s lane=%s ttft_ms=%.1f total_ms=%.1f prompt=%d cached=%d completion=%d reasoning=%d tools=%d finish=%s",

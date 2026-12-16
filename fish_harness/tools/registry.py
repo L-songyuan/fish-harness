@@ -8,8 +8,35 @@ import time
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Sequence
 
+from fish_harness.store.telemetry import extract_tool_error_code
 from fish_harness.store.tool_results import DEFAULT_PREVIEW_CHARS, ToolResultStore
 from fish_harness.types import LLMToolCall, LLMToolSpec, ToolContext, ToolExecutionResult
+
+
+def _extract_error_detail(output: str) -> str:
+    raw = str(output or "").strip()
+    if not raw:
+        return ""
+    if raw.startswith("{"):
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                msg = parsed.get("message") or parsed.get("detail") or parsed.get("reason")
+                if msg:
+                    return str(msg).strip()[:200]
+                attempts = parsed.get("attempts")
+                if isinstance(attempts, list) and attempts:
+                    parts = [
+                        f"{a.get('engine', '?')}:{a.get('error', '?')}"
+                        + (f"({a.get('detail')})" if a.get("detail") else "")
+                        for a in attempts[:3]
+                        if isinstance(a, dict)
+                    ]
+                    if parts:
+                        return "; ".join(parts)[:200]
+        except Exception:
+            pass
+    return raw[:200]
 
 
 ToolHandler = Callable[
@@ -32,12 +59,14 @@ class ToolRegistry:
         *,
         tool_result_store: ToolResultStore | None = None,
         max_inline_chars: int = DEFAULT_PREVIEW_CHARS,
+        telemetry: Any = None,
     ) -> None:
         self._tools: dict[str, RegisteredTool] = {}
         self._order: list[str] = []
         self._frozen = False
         self.tool_result_store = tool_result_store
         self.max_inline_chars = max(256, int(max_inline_chars))
+        self.telemetry = telemetry
 
     @property
     def is_frozen(self) -> bool:
@@ -79,6 +108,7 @@ class ToolRegistry:
         sub = ToolRegistry(
             tool_result_store=self.tool_result_store,
             max_inline_chars=self.max_inline_chars,
+            telemetry=self.telemetry,
         )
         for name in self._order:
             reg = self._tools[name]
@@ -89,16 +119,51 @@ class ToolRegistry:
             sub.register(reg.spec, reg.handler)
         return sub.freeze()
 
+    def _emit_tool_telemetry(
+        self,
+        result: ToolExecutionResult,
+        ctx: ToolContext,
+        *,
+        read_only: bool,
+        round_index: int | None,
+        parallel_group_size: int,
+        spooled: bool = False,
+    ) -> None:
+        tel = self.telemetry or ctx.extra.get("telemetry")
+        if tel is None:
+            return
+        eff_round = round_index if round_index is not None else int(ctx.extra.get("round_index") or 1)
+        err_code = extract_tool_error_code(result.output) if result.is_error else ""
+        err_detail = _extract_error_detail(result.output) if result.is_error else ""
+        tel.record_tool(
+            session_key=ctx.session_key.canonical,
+            trace_id=ctx.trace_id,
+            round_index=eff_round,
+            tool_name=result.name,
+            read_only=read_only,
+            is_terminal=result.is_terminal,
+            parallel_group_size=parallel_group_size,
+            duration_ms=result.duration_ms,
+            is_error=result.is_error,
+            error_code=err_code,
+            error_detail=err_detail,
+            output_chars=len(result.output or ""),
+            spooled=spooled,
+        )
+
     async def execute(
         self,
         tool_call: LLMToolCall,
         ctx: ToolContext,
+        *,
+        round_index: int | None = None,
+        parallel_group_size: int = 1,
     ) -> ToolExecutionResult:
         """Execute a single tool call safely, spooling oversized outputs to ToolResultStore."""
         started = time.perf_counter()
         reg = self._tools.get(tool_call.name)
         if reg is None:
-            return ToolExecutionResult(
+            res = ToolExecutionResult(
                 tool_call_id=tool_call.id,
                 name=tool_call.name,
                 output=json.dumps(
@@ -109,10 +174,18 @@ class ToolRegistry:
                 is_terminal=False,
                 duration_ms=round((time.perf_counter() - started) * 1000.0, 2),
             )
+            self._emit_tool_telemetry(
+                res,
+                ctx,
+                read_only=False,
+                round_index=round_index,
+                parallel_group_size=parallel_group_size,
+            )
+            return res
 
         args = tool_call.parsed_arguments()
         if args.get("_parse_error"):
-            return ToolExecutionResult(
+            res = ToolExecutionResult(
                 tool_call_id=tool_call.id,
                 name=tool_call.name,
                 output=json.dumps(
@@ -127,6 +200,14 @@ class ToolRegistry:
                 is_terminal=False,
                 duration_ms=round((time.perf_counter() - started) * 1000.0, 2),
             )
+            self._emit_tool_telemetry(
+                res,
+                ctx,
+                read_only=reg.spec.read_only,
+                round_index=round_index,
+                parallel_group_size=parallel_group_size,
+            )
+            return res
 
         try:
             raw_result = reg.handler(args, ctx)
@@ -137,7 +218,7 @@ class ToolRegistry:
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            return ToolExecutionResult(
+            res = ToolExecutionResult(
                 tool_call_id=tool_call.id,
                 name=tool_call.name,
                 output=json.dumps(
@@ -152,10 +233,19 @@ class ToolRegistry:
                 is_terminal=False,
                 duration_ms=round((time.perf_counter() - started) * 1000.0, 2),
             )
+            self._emit_tool_telemetry(
+                res,
+                ctx,
+                read_only=reg.spec.read_only,
+                round_index=round_index,
+                parallel_group_size=parallel_group_size,
+            )
+            return res
 
         elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
         output_text = result.output
         payload = dict(result.payload) if isinstance(result.payload, dict) else result.payload
+        spooled = False
 
         if (
             not result.is_terminal
@@ -173,8 +263,9 @@ class ToolRegistry:
             if result_id is not None:
                 payload = dict(payload or {})
                 payload["spooled_result_id"] = result_id
+                spooled = True
 
-        return result.model_copy(
+        final = result.model_copy(
             update={
                 "tool_call_id": tool_call.id,
                 "name": tool_call.name,
@@ -183,11 +274,22 @@ class ToolRegistry:
                 "duration_ms": elapsed_ms,
             }
         )
+        self._emit_tool_telemetry(
+            final,
+            ctx,
+            read_only=reg.spec.read_only,
+            round_index=round_index,
+            parallel_group_size=parallel_group_size,
+            spooled=spooled,
+        )
+        return final
 
     async def execute_batch(
         self,
         tool_calls: Sequence[LLMToolCall],
         ctx: ToolContext,
+        *,
+        round_index: int | None = None,
     ) -> list[ToolExecutionResult]:
         """Dispatch all read-only calls concurrently via asyncio.gather; side-effect/terminal sequentially."""
         if not tool_calls:
@@ -205,13 +307,27 @@ class ToolRegistry:
         results: dict[int, ToolExecutionResult] = {}
 
         if read_indices:
+            par_size = len(read_indices)
             read_outputs = await asyncio.gather(
-                *(self.execute(tool_calls[i], ctx) for i in read_indices)
+                *(
+                    self.execute(
+                        tool_calls[i],
+                        ctx,
+                        round_index=round_index,
+                        parallel_group_size=par_size,
+                    )
+                    for i in read_indices
+                )
             )
             for idx, res in zip(read_indices, read_outputs):
                 results[idx] = res
 
         for idx in serial_indices:
-            results[idx] = await self.execute(tool_calls[idx], ctx)
+            results[idx] = await self.execute(
+                tool_calls[idx],
+                ctx,
+                round_index=round_index,
+                parallel_group_size=1,
+            )
 
         return [results[i] for i in range(len(tool_calls))]

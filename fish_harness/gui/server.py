@@ -23,6 +23,13 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from pydantic import BaseModel, Field
 
 from fish_harness.config import HarnessConfig
+from fish_harness.diagnostics import (
+    DiagnosticsReport,
+    HarnessDiagnosticsAnalyzer,
+    mine_regression_cases,
+)
+from fish_harness.replay import ReplayDataset
+from fish_harness.store.telemetry import TelemetryStore
 from fish_harness.types import (
     InboundEvent,
     MediaAttachment,
@@ -330,6 +337,14 @@ class SleepTimeRunRequest(BaseModel):
     session_key: str | None = None
 
 
+class ExportRegressionsRequest(BaseModel):
+    hours: float = Field(default=168.0, ge=0.05, le=2160.0)
+    limit: int = Field(default=30, ge=1, le=200)
+    redact: bool = Field(default=True)
+    session_key: str | None = None
+    categories: list[str] | None = None
+
+
 class SandboxSendRequest(BaseModel):
     chat_type: str = Field(default="private")
     chat_id: str = Field(default="")
@@ -349,6 +364,7 @@ def create_gui_app(
     runtime: Any,
     *,
     event_bus: TraceEventBus | None = None,
+    telemetry: TelemetryStore | None = None,
     sse_keepalive_sec: float = 15.0,
 ) -> FastAPI:
     """Create the FastAPI application bound to a FishHarness runtime instance."""
@@ -392,6 +408,34 @@ def create_gui_app(
 
     def _db() -> Any:
         return getattr(runtime, "db", None)
+
+    resolved_telemetry: TelemetryStore | None = telemetry or getattr(runtime, "telemetry", None)
+    if resolved_telemetry is None and _db() is not None:
+        cfg_obj = _cfg()
+        eng_cfg = getattr(cfg_obj, "engine", None)
+        resolved_telemetry = TelemetryStore(
+            _db(),
+            enabled=bool(getattr(eng_cfg, "telemetry_enabled", True)),
+            retention_days=int(getattr(eng_cfg, "telemetry_retention_days", 30)),
+            max_rows=int(getattr(eng_cfg, "telemetry_max_rows", 200_000)),
+        )
+    app.state.telemetry = resolved_telemetry
+
+    def _telemetry() -> TelemetryStore | None:
+        nonlocal resolved_telemetry
+        if resolved_telemetry is not None:
+            return resolved_telemetry
+        rt_tel = getattr(runtime, "telemetry", None)
+        if rt_tel is not None:
+            resolved_telemetry = rt_tel
+            app.state.telemetry = rt_tel
+            return rt_tel
+        db_obj = _db()
+        if db_obj is not None:
+            resolved_telemetry = TelemetryStore(db_obj)
+            app.state.telemetry = resolved_telemetry
+            return resolved_telemetry
+        return None
 
     def _memory() -> Any:
         return getattr(runtime, "memory_engine", None) or getattr(runtime, "memory", None)
@@ -771,10 +815,33 @@ def create_gui_app(
     @app.get("/api/traces")
     async def api_traces(
         session_key: str | None = Query(default=None),
+        trace_id: str | None = Query(default=None),
         limit: int = Query(default=50, ge=1, le=500),
     ) -> dict[str, Any]:
         db = _db()
-        sk = session_key.strip() if session_key else None
+        sk = session_key.strip() if (session_key and session_key.strip()) else None
+        tid = trace_id.strip() if (trace_id and trace_id.strip()) else None
+        if tid:
+            traces: list[dict[str, Any]] = []
+            if db is not None:
+                row = db.connect().execute(
+                    "SELECT trace_json FROM turn_traces WHERE trace_id = ? LIMIT 1",
+                    (tid,),
+                ).fetchone()
+                if row is not None:
+                    try:
+                        parsed = json.loads(row["trace_json"])
+                        if isinstance(parsed, dict):
+                            traces.append(serialize_trace(parsed, secret_values=_secrets()))
+                    except Exception:
+                        pass
+            if not traces:
+                for item in bus.recent_traces(limit=200):
+                    if item.get("trace_id") == tid:
+                        traces.append(sanitize_secrets(item, secret_values=_secrets()))
+                        break
+            return {"traces": traces}
+
         if db is not None:
             raw = db.list_turn_traces(session_key=sk, limit=limit)
             traces = [serialize_trace(item, secret_values=_secrets()) for item in raw]
@@ -1576,5 +1643,117 @@ def create_gui_app(
             },
             secret_values=_secrets(),
         )
+
+    # ------------------------------------------------------------------
+    # Diagnostics, Telemetry Events & Failure-to-Regression Export
+    # ------------------------------------------------------------------
+
+    def _diag_db() -> Any:
+        tel = _telemetry()
+        if tel is not None and getattr(tel, "db", None) is not None:
+            return tel.db
+        return _db()
+
+    @app.get("/api/diagnostics/report")
+    async def api_diagnostics_report(
+        hours: float = Query(default=24.0, ge=0.05, le=2160.0),
+        session_key: str | None = Query(default=None),
+    ) -> dict[str, Any]:
+        db = _diag_db()
+        sk = session_key.strip() if (session_key and session_key.strip()) else None
+        if db is None:
+            now = time.time()
+            report = DiagnosticsReport(
+                generated_at=now,
+                window_hours=float(hours),
+                since_ts=now - float(hours) * 3600.0,
+                until_ts=now,
+                session_key=sk,
+            )
+        else:
+            analyzer = HarnessDiagnosticsAnalyzer(db)
+            report = analyzer.analyze(hours=float(hours), session_key=sk)
+        payload = report.to_dict()
+        payload["markdown"] = report.to_markdown()
+        payload["generated_at_iso"] = _to_iso(report.generated_at)
+        return sanitize_secrets(payload, secret_values=_secrets())
+
+    @app.get("/api/diagnostics/events")
+    async def api_diagnostics_events(
+        event_type: str | None = Query(default=None),
+        severity: str | None = Query(default=None),
+        category: str | None = Query(default=None),
+        session_key: str | None = Query(default=None),
+        trace_id: str | None = Query(default=None),
+        hours: float | None = Query(default=None, ge=0.05, le=2160.0),
+        limit: int = Query(default=100, ge=1, le=1000),
+    ) -> dict[str, Any]:
+        db = _diag_db()
+        if db is None:
+            return {"events": [], "total": 0}
+        et = event_type.strip() if (event_type and event_type.strip()) else None
+        sev = severity.strip().lower() if (severity and severity.strip()) else None
+        cat = category.strip() if (category and category.strip()) else None
+        sk = session_key.strip() if (session_key and session_key.strip()) else None
+        tid = trace_id.strip() if (trace_id and trace_id.strip()) else None
+        since_ts = (time.time() - float(hours) * 3600.0) if hours is not None else None
+
+        raw_events = db.list_telemetry_events(
+            event_type=et,
+            session_key=sk,
+            trace_id=tid,
+            severity=sev,
+            category=cat,
+            since_ts=since_ts,
+            limit=limit,
+        )
+        events = [
+            {
+                **ev,
+                "ts_iso": _to_iso(ev.get("ts")),
+            }
+            for ev in raw_events
+        ]
+        return sanitize_secrets(
+            {"events": events, "total": len(events)},
+            secret_values=_secrets(),
+        )
+
+    @app.post("/api/diagnostics/export-regressions")
+    async def api_diagnostics_export_regressions(
+        body: ExportRegressionsRequest | None = None,
+    ) -> dict[str, Any]:
+        req = body or ExportRegressionsRequest()
+        sk = req.session_key.strip() if (req.session_key and req.session_key.strip()) else None
+        db = _diag_db()
+        if db is None:
+            now = time.time()
+            empty_ds = ReplayDataset(
+                exported_at=now,
+                source_db="harness.db" if req.redact else "memory",
+                total_source_messages=0,
+                category_counts={},
+                scenarios=[],
+            ).model_dump(mode="json")
+            empty_ds["mined_summary"] = {
+                "total_mined": 0,
+                "scanned_traces": 0,
+                "window_hours": float(req.hours),
+                "redacted": bool(req.redact),
+                "anomaly_code_counts": {},
+                "anomaly_category_counts": {},
+                "replay_category_counts": {},
+            }
+            return sanitize_secrets(empty_ds, secret_values=_secrets())
+
+        dataset = mine_regression_cases(
+            db,
+            hours=float(req.hours),
+            limit=int(req.limit),
+            redact=bool(req.redact),
+            categories=req.categories,
+            session_key=sk,
+        )
+        return sanitize_secrets(dataset, secret_values=_secrets())
 
     return app
