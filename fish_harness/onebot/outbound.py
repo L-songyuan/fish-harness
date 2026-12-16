@@ -226,6 +226,7 @@ def _load_emoji_bytes(
 
 
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[。！？；.!?;])\s*")
+_MD_TABLE_SEP_RE = re.compile(r"^\s*\|?(?:\s*:?-{3,}:?\s*\|)+\s*:?-{3,}:?\s*\|?\s*$")
 
 
 def _split_oversized_prose(prose: str, max_chars: int) -> List[str]:
@@ -287,7 +288,7 @@ def _split_oversized_prose(prose: str, max_chars: int) -> List[str]:
 
 
 def split_text_for_forward_nodes(text: str, *, node_max_chars: int = 500) -> List[str]:
-    """Split long reply text into readable QQ forward nodes without breaking fenced code blocks."""
+    """Split long reply text into readable QQ forward nodes without breaking code blocks or Markdown tables."""
     cleaned = text.strip()
     if not cleaned:
         return []
@@ -295,7 +296,8 @@ def split_text_for_forward_nodes(text: str, *, node_max_chars: int = 500) -> Lis
     if len(cleaned) <= max_chars:
         return [cleaned]
 
-    # Parse into atomic (is_code, block_text) blocks preserving fenced ``` code blocks intact.
+    # Parse into atomic (is_atomic, block_text) blocks preserving fenced ``` code blocks
+    # and Markdown table blocks intact inside a single forward node.
     blocks: List[tuple[bool, str]] = []
     prose_buf: List[str] = []
     code_buf: List[str] = []
@@ -308,7 +310,11 @@ def split_text_for_forward_nodes(text: str, *, node_max_chars: int = 500) -> Lis
                 blocks.append((False, block))
             prose_buf.clear()
 
-    for line in cleaned.splitlines():
+    lines = cleaned.splitlines()
+    n_lines = len(lines)
+    idx = 0
+    while idx < n_lines:
+        line = lines[idx]
         is_fence_marker = line.lstrip().startswith("```")
         if in_fence:
             code_buf.append(line)
@@ -316,16 +322,46 @@ def split_text_for_forward_nodes(text: str, *, node_max_chars: int = 500) -> Lis
                 blocks.append((True, "\n".join(code_buf).strip()))
                 code_buf.clear()
                 in_fence = False
+            idx += 1
             continue
         if is_fence_marker:
             _flush_prose()
             code_buf = [line]
             in_fence = True
+            idx += 1
             continue
+
+        # Detect Markdown table blocks (header + separator row, or separator + pipe row).
+        is_table_start = False
+        if idx + 1 < n_lines:
+            next_line = lines[idx + 1]
+            next_is_fence = next_line.lstrip().startswith("```")
+            if not next_is_fence and "|" in line and _MD_TABLE_SEP_RE.match(next_line):
+                is_table_start = True
+            elif not next_is_fence and _MD_TABLE_SEP_RE.match(line) and "|" in next_line:
+                is_table_start = True
+
+        if is_table_start:
+            _flush_prose()
+            table_buf = [line, lines[idx + 1]]
+            j = idx + 2
+            while (
+                j < n_lines
+                and lines[j].strip()
+                and "|" in lines[j]
+                and not lines[j].lstrip().startswith("```")
+            ):
+                table_buf.append(lines[j])
+                j += 1
+            blocks.append((True, "\n".join(table_buf).strip()))
+            idx = j
+            continue
+
         if not line.strip():
             _flush_prose()
         else:
             prose_buf.append(line)
+        idx += 1
 
     if in_fence and code_buf:
         blocks.append((True, "\n".join(code_buf).strip()))
@@ -342,17 +378,17 @@ def split_text_for_forward_nodes(text: str, *, node_max_chars: int = 500) -> Lis
             current_parts.clear()
             current_len = 0
 
-    for is_code, block in blocks:
+    for is_atomic, block in blocks:
         if not block:
             continue
-        if is_code:
+        if is_atomic:
             if current_parts and (current_len + 2 + len(block) <= max_chars):
                 current_parts.append(block)
                 current_len += 2 + len(block)
             else:
                 _flush_current()
                 if len(block) >= max_chars:
-                    # Keep large fenced code blocks completely intact in their own node.
+                    # Keep large fenced code blocks and Markdown tables intact in their own node.
                     chunks.append(block)
                 else:
                     current_parts.append(block)

@@ -12,7 +12,11 @@ import pytest
 
 from fish_harness.config import HarnessConfig
 from fish_harness.engine.loop import _bubbles_from_terminal_result
-from fish_harness.engine.sq_eq import OutboundDeliveryWorker, should_deliver_as_forward
+from fish_harness.engine.sq_eq import (
+    OutboundDeliveryWorker,
+    contains_code_block_or_table,
+    should_deliver_as_forward,
+)
 from fish_harness.engine.surface import build_frozen_system_prompt
 from fish_harness.onebot import (
     OneBotActions,
@@ -594,10 +598,13 @@ def test_frozen_system_prompt_config_and_gui_badge(tmp_path: Path) -> None:
     safe = cfg.to_safe_dict()
     engine_safe = safe["engine"]
     assert engine_safe["long_reply_forward_enabled"] is True
+    assert engine_safe["long_reply_forward_on_code_or_table"] is True
     assert engine_safe["long_reply_forward_char_threshold"] == 360
     assert engine_safe["long_reply_forward_bubble_threshold"] == 5
     assert engine_safe["long_reply_forward_line_threshold"] == 10
     assert engine_safe["long_reply_forward_node_max_chars"] == 500
+    assert "Markdown" in p1
+    assert "并行" in p1
 
     html_path = Path(__file__).resolve().parents[1] / "fish_harness" / "gui" / "static" / "index.html"
     html_text = html_path.read_text(encoding="utf-8")
@@ -638,3 +645,53 @@ async def test_fish_harness_app_wires_forward_sender_and_enforces_allowlist(tmp_
         assert out.first_bubble_shipped is True
     finally:
         await harness.stop()
+
+
+def test_short_code_block_and_markdown_table_auto_forward_and_stay_intact(tmp_path: Path) -> None:
+    cfg = _make_config(tmp_path)
+    assert cfg.long_reply_forward_on_code_or_table is True
+
+    # 1) Short reply (<100 chars) with fenced code block triggers auto-forward.
+    short_code = "示例：\n```python\nprint(42)\n```"
+    assert len(short_code) < 100
+    assert contains_code_block_or_table(short_code) is True
+    assert should_deliver_as_forward([BubbleSpec(text=short_code)], cfg) is True
+
+    # Inline single backticks or plain pipes must NOT false-positive.
+    assert contains_code_block_or_table("直接用 `print(42)` 就行啦") is False
+    assert contains_code_block_or_table("选 A | 选 B 都可以") is False
+    assert should_deliver_as_forward([BubbleSpec(text="直接用 `print(42)` 就行啦")], cfg) is False
+
+    # 2) Short reply (<150 chars) with Markdown table triggers auto-forward.
+    short_table = (
+        "对比如下：\n"
+        "| 模型 | 延迟 |\n"
+        "| --- | ---: |\n"
+        "| V4.1 | 0.8s |"
+    )
+    assert len(short_table) < 150
+    assert contains_code_block_or_table(short_table) is True
+    assert should_deliver_as_forward([BubbleSpec(text=short_table)], cfg) is True
+
+    # Toggle off disables short code/table auto-forward (while long threshold still works).
+    cfg_no_code_fwd = _make_config(tmp_path, long_reply_forward_on_code_or_table=False)
+    assert should_deliver_as_forward([BubbleSpec(text=short_code)], cfg_no_code_fwd) is False
+    assert should_deliver_as_forward([BubbleSpec(text=short_table)], cfg_no_code_fwd) is False
+
+    # 3) split_text_for_forward_nodes keeps an entire Markdown table intact inside ONE node!
+    intro = "下面是几种常见方案的详细参数与适用场景对比，方便你直接参考。" * 4
+    md_table = (
+        "| 方案名称 | 吞吐表现 | 延迟特征 | 适用场景说明 |\n"
+        "| :--- | :---: | :---: | :--- |\n"
+        "| 方案A-直连 | 高吞吐 | 超低延迟 | 适合实时交互与短响应 |\n"
+        "| 方案B-批处理 | 极高吞吐 | 中等延迟 | 适合离线汇总与大批量计算 |\n"
+        "| 方案C-流式代理 | 均衡吞吐 | 低首字延迟 | 适合长回答与多轮工具调用 |"
+    )
+    outro = "总体建议优先选流式方案，既稳又不刷屏。" * 4
+    full_reply = f"{intro}\n\n{md_table}\n\n{outro}"
+    chunks = split_text_for_forward_nodes(full_reply, node_max_chars=180)
+    assert len(chunks) >= 3
+    table_chunks = [c for c in chunks if "| 方案名称 |" in c]
+    assert len(table_chunks) == 1
+    assert md_table in table_chunks[0]
+    assert "| 方案C-流式代理 |" in table_chunks[0]

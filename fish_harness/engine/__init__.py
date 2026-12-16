@@ -17,6 +17,7 @@ from fish_harness.engine.sq_eq import (
     OutboundDeliveryWorker,
     SessionActor,
     SessionManager,
+    contains_code_block_or_table,
     evaluate_pre_gate,
     should_deliver_as_forward,
 )
@@ -44,6 +45,7 @@ __all__ = [
     "TraceBus",
     "TurnOutcome",
     "build_frozen_system_prompt",
+    "contains_code_block_or_table",
     "estimate_messages_tokens",
     "estimate_text_tokens",
     "evaluate_pre_gate",

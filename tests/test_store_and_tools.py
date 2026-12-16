@@ -1652,8 +1652,10 @@ async def test_emoji_multi_keyword_search_prefix_lookup_and_unfiltered_fallback(
         )
         assert r_bad.is_error is True
         bad_out = json.loads(r_bad.output)
-        assert bad_out["error"] == "emoji_not_found"
+        assert bad_out["error"] == "invalid_emoji_id_format"
         assert "show_emoji_list" in bad_out["message"]
+        assert isinstance(bad_out.get("suggested_candidates"), list)
+        assert len(bad_out["suggested_candidates"]) >= 1
 
 
 @pytest.mark.asyncio

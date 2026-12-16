@@ -454,11 +454,12 @@ class EngineConfig(BaseModel):
     debounce_max_batch_seconds: float = 7.0
     stale_message_cutoff_seconds: float = 60.0
     ambient_rate_window_seconds: float = 60.0
-    ambient_rate_max_turns: int = 4
+    ambient_rate_max_turns: int = 6
     bubble_delay_min_s: float = 0.6
     bubble_delay_max_s: float = 2.2
     sleep_time_idle_seconds: float = 300.0
     long_reply_forward_enabled: bool = True
+    long_reply_forward_on_code_or_table: bool = True
     long_reply_forward_char_threshold: int = 360
     long_reply_forward_bubble_threshold: int = 5
     long_reply_forward_line_threshold: int = 10
@@ -524,6 +525,7 @@ _FLAT_FIELD_MAP: dict[str, tuple[str, str]] = {
     "bubble_delay_max_s": ("engine", "bubble_delay_max_s"),
     "sleep_time_idle_seconds": ("engine", "sleep_time_idle_seconds"),
     "long_reply_forward_enabled": ("engine", "long_reply_forward_enabled"),
+    "long_reply_forward_on_code_or_table": ("engine", "long_reply_forward_on_code_or_table"),
     "long_reply_forward_char_threshold": ("engine", "long_reply_forward_char_threshold"),
     "long_reply_forward_bubble_threshold": ("engine", "long_reply_forward_bubble_threshold"),
     "long_reply_forward_line_threshold": ("engine", "long_reply_forward_line_threshold"),
@@ -836,6 +838,10 @@ class HarnessConfig(BaseModel):
     @property
     def long_reply_forward_enabled(self) -> bool:
         return self.engine.long_reply_forward_enabled
+
+    @property
+    def long_reply_forward_on_code_or_table(self) -> bool:
+        return self.engine.long_reply_forward_on_code_or_table
 
     @property
     def long_reply_forward_char_threshold(self) -> int:
@@ -1200,11 +1206,12 @@ debounce_at_bot_seconds = 0.8
 debounce_max_batch_seconds = 7.0
 stale_message_cutoff_seconds = 60.0
 ambient_rate_window_seconds = 60.0
-ambient_rate_max_turns = 4
+ambient_rate_max_turns = 6
 bubble_delay_min_s = 0.6
 bubble_delay_max_s = 2.2
 sleep_time_idle_seconds = 300.0
 long_reply_forward_enabled = true
+long_reply_forward_on_code_or_table = true
 long_reply_forward_char_threshold = 360
 long_reply_forward_bubble_threshold = 5
 long_reply_forward_line_threshold = 10

@@ -6,6 +6,7 @@ import asyncio
 import inspect
 import logging
 import random
+import re
 import time
 from collections import deque
 from dataclasses import dataclass
@@ -71,6 +72,26 @@ ForwardSenderFn = Callable[
 ]
 
 
+_CODE_FENCE_OPEN_RE = re.compile(r"```[A-Za-z0-9_+-]*\r?\n")
+_MD_TABLE_SEP_RE = re.compile(r"^\s*\|?(?:\s*:?-{3,}:?\s*\|)+\s*:?-{3,}:?\s*\|?\s*$")
+
+
+def contains_code_block_or_table(text: str) -> bool:
+    """Return True if text contains a fenced code block or a Markdown table."""
+    if not text or not isinstance(text, str):
+        return False
+    if text.count("```") >= 2 or _CODE_FENCE_OPEN_RE.search(text):
+        return True
+    lines = text.splitlines()
+    for idx, line in enumerate(lines):
+        if "|" in line and _MD_TABLE_SEP_RE.match(line):
+            prev_has_pipe = idx > 0 and "|" in lines[idx - 1]
+            next_has_pipe = idx + 1 < len(lines) and "|" in lines[idx + 1]
+            if prev_has_pipe or next_has_pipe:
+                return True
+    return False
+
+
 def _is_voice_bubble(bubble: BubbleSpec) -> bool:
     return bool(bubble.voice_bytes or bubble.voice_path)
 
@@ -96,6 +117,10 @@ def should_deliver_as_forward(
 
     if any(b.as_forward for b, _ in eligible):
         return True
+
+    if getattr(config, "long_reply_forward_on_code_or_table", True):
+        if any(contains_code_block_or_table(cleaned) for _, cleaned in eligible if cleaned):
+            return True
 
     total_chars = sum(len(cleaned) for _, cleaned in eligible)
     text_bubble_count = sum(1 for _, cleaned in eligible if cleaned)
@@ -867,6 +892,12 @@ class SessionActor:
             self._active_turn_speakers.clear()
             self._schedule_pending_flush()
             return
+
+        if trigger_reason == "ambient_human_group" and outcome.action_taken in (
+            "stay_silent",
+            "stay_silent_empty",
+        ):
+            self._refund_ambient_ts()
 
         if not outcome.bubbles:
             self._clear_turn_context()

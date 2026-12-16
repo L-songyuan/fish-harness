@@ -377,6 +377,7 @@ class AgentLoop:
         self._on_trace_persisted = on_trace_persisted
         self.enrichment_deadline_s = max(0.1, float(enrichment_deadline_s))
         self._session_image_cutoff: dict[str, int] = {}
+        self._session_shown_emoji_ids: dict[str, set[str]] = {}
 
     async def _maybe_await(self, value: Any) -> Any:
         if asyncio.iscoroutine(value) or isinstance(value, asyncio.Future):
@@ -436,25 +437,32 @@ class AgentLoop:
             _, pending = await asyncio.wait(tasks, timeout=self.enrichment_deadline_s)
         else:
             cancel_task = asyncio.create_task(cancel_event.wait())
+            pending_data: set[asyncio.Task[Any]] = set(tasks)
+            deadline = time.monotonic() + self.enrichment_deadline_s
             try:
-                done, pending = await asyncio.wait(
-                    [*tasks, cancel_task],
-                    timeout=self.enrichment_deadline_s,
-                )
-                if cancel_task in done and cancel_event.is_set():
-                    for t in tasks:
-                        if not t.done():
-                            t.cancel()
-                            try:
-                                await t
-                            except BaseException:
-                                pass
-                    raise StreamCancelledError("Turn preempted during enrichment")
-                pending_data = {t for t in tasks if not t.done()}
-                if pending_data:
-                    deadline_left = 0.05
-                    _, pending_after = await asyncio.wait(pending_data, timeout=deadline_left)
-                    pending = pending_after
+                while pending_data:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    done, _ = await asyncio.wait(
+                        [*pending_data, cancel_task],
+                        timeout=remaining,
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    if not done:
+                        break
+                    if cancel_task in done and cancel_event.is_set():
+                        for t in tasks:
+                            if not t.done():
+                                t.cancel()
+                                try:
+                                    await t
+                                except BaseException:
+                                    pass
+                            elif not t.cancelled():
+                                _ = t.exception()
+                        raise StreamCancelledError("Turn preempted during enrichment")
+                    pending_data.difference_update(done)
             finally:
                 if not cancel_task.done():
                     cancel_task.cancel()
@@ -627,6 +635,7 @@ class AgentLoop:
 
         static_tools = list(self.tool_registry.specs())
         specs_by_name = {spec.name: spec for spec in static_tools}
+        shown_emoji_ids = self._session_shown_emoji_ids.setdefault(session_key.canonical, set())
         tool_ctx = ToolContext(
             session_key=session_key,
             turn_id=turn_id,
@@ -637,6 +646,7 @@ class AgentLoop:
             outbound_enabled=effective_outbound,
             trace_id=trace_id,
             peer_bot_msg_ids=known_peer_msgs,
+            extra={"shown_emoji_ids": shown_emoji_ids},
         )
 
         bubbles: list[BubbleSpec] = []

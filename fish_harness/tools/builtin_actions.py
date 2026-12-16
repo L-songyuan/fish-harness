@@ -53,6 +53,7 @@ TTS_MAX_AUDIO_SECONDS = 40
 TTS_MAX_RESPONSE_BYTES = 4 * 1024 * 1024
 TTS_TIMEOUT_SECONDS = 30.0
 TTS_SUPPORTED_SAMPLE_RATES = frozenset((16000, 22050, 24000, 32000, 44100, 48000))
+_HEX_EMOJI_ID_RE = re.compile(r"^[0-9a-fA-F]{8,64}$")
 
 
 class VoiceSynthesisError(ValueError):
@@ -615,8 +616,8 @@ def register_action_tools(
     async def handle_send_emoji(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionResult:
         if emoji_store is None:
             return _err("send_emoji", "emoji_store_unavailable", "Emoji store is not configured.")
-        emoji_id = str(args.get("emoji_id") or "").strip()
-        if not emoji_id:
+        raw_id = str(args.get("emoji_id") or "").strip()
+        if not raw_id:
             return _err("send_emoji", "missing_emoji_id", "emoji_id is required.")
         quote_id = str(args.get("quote_msg_id") or "").strip() or None
         if quote_id and ctx.is_peer_bot_msg(quote_id):
@@ -625,22 +626,124 @@ def register_action_tools(
                 "peer_bot_target_forbidden",
                 f"Cannot quote peer-bot message {quote_id}.",
             )
-        item = emoji_store.get(emoji_id)
+        if not _HEX_EMOJI_ID_RE.fullmatch(raw_id):
+            listing = emoji_store.list_emojis(
+                query=raw_id,
+                registered_only=False,
+                include_banned=False,
+                page=1,
+                page_size=5,
+            )
+            cand_items = listing.get("items") or []
+            if not cand_items:
+                cjk_tokens = re.findall(r"[\u4e00-\u9fff]{2}|[A-Za-z0-9]+", raw_id)
+                if len(cjk_tokens) > 1:
+                    listing = emoji_store.list_emojis(
+                        query=" ".join(cjk_tokens[:8]),
+                        registered_only=False,
+                        include_banned=False,
+                        page=1,
+                        page_size=5,
+                    )
+                    cand_items = listing.get("items") or []
+            if not cand_items:
+                listing = emoji_store.list_emojis(
+                    query="",
+                    registered_only=False,
+                    include_banned=False,
+                    page=1,
+                    page_size=5,
+                )
+                cand_items = listing.get("items") or []
+            suggested_candidates = [
+                {
+                    "emoji_id": str(cand["emoji_id"])[:8],
+                    "description": str(cand.get("description") or ""),
+                }
+                for cand in cand_items[:5]
+                if cand.get("emoji_id")
+            ]
+            return ToolExecutionResult(
+                tool_call_id="",
+                name="send_emoji",
+                output=json.dumps(
+                    {
+                        "ok": False,
+                        "error": "invalid_emoji_id_format",
+                        "message": (
+                            f"Invalid emoji_id '{raw_id}': must be an 8-64 character hex ID from show_emoji_list "
+                            "(never pass Chinese descriptions or invented words). "
+                            "Call show_emoji_list or pick one of suggested_candidates."
+                        ),
+                        "suggested_candidates": suggested_candidates,
+                    },
+                    ensure_ascii=False,
+                ),
+                is_error=True,
+                is_terminal=False,
+            )
+
+        item = emoji_store.get(raw_id) or emoji_store.get(raw_id.lower())
+        raw_shown = ctx.extra.get("shown_emoji_ids")
+        if raw_shown:
+            shown_norm = {str(eid).strip().lower() for eid in raw_shown if str(eid).strip()}
+            valid_ids = sorted({eid[:8] for eid in shown_norm if len(eid) >= 8})[:12]
+            if item is None:
+                return ToolExecutionResult(
+                    tool_call_id="",
+                    name="send_emoji",
+                    output=json.dumps(
+                        {
+                            "ok": False,
+                            "error": "emoji_id_not_in_shown_list",
+                            "message": (
+                                f"Emoji {raw_id} was not shown by show_emoji_list in this session. "
+                                "Pick strictly from valid_emoji_ids or call show_emoji_list again."
+                            ),
+                            "valid_emoji_ids": valid_ids,
+                        },
+                        ensure_ascii=False,
+                    ),
+                    is_error=True,
+                    is_terminal=False,
+                )
+            resolved_full = str(item["emoji_id"]).strip().lower()
+            resolved_short = resolved_full[:8]
+            if resolved_full not in shown_norm and resolved_short not in shown_norm:
+                return ToolExecutionResult(
+                    tool_call_id="",
+                    name="send_emoji",
+                    output=json.dumps(
+                        {
+                            "ok": False,
+                            "error": "emoji_id_not_in_shown_list",
+                            "message": (
+                                f"Emoji {raw_id} ({resolved_short}) was not shown by show_emoji_list in this session. "
+                                "Pick strictly from valid_emoji_ids or call show_emoji_list again."
+                            ),
+                            "valid_emoji_ids": valid_ids,
+                        },
+                        ensure_ascii=False,
+                    ),
+                    is_error=True,
+                    is_terminal=False,
+                )
+
         if item is None:
             return _err(
                 "send_emoji",
                 "emoji_not_found",
                 (
-                    f"Emoji {emoji_id} was not found. "
+                    f"Emoji {raw_id} was not found. "
                     "Call show_emoji_list(query='') or use a single short keyword first, "
-                    "then pass one of the returned items[].emoji_id hashes (not descriptive words)."
+                    "then pass one of the returned valid_emoji_ids (not descriptive words)."
                 ),
             )
         if item["is_banned"]:
-            return _err("send_emoji", "emoji_banned", f"Emoji {emoji_id} is banned and cannot be sent.")
+            return _err("send_emoji", "emoji_banned", f"Emoji {raw_id} is banned and cannot be sent.")
         fpath = Path(item["file_path"])
         if not fpath.is_file():
-            return _err("send_emoji", "emoji_file_missing", f"Emoji file for {emoji_id} is missing.")
+            return _err("send_emoji", "emoji_file_missing", f"Emoji file for {raw_id} is missing.")
 
         if ctx.outbound_enabled:
             emoji_store.record_usage(item["emoji_id"])
@@ -679,7 +782,7 @@ def register_action_tools(
                 "properties": {
                     "emoji_id": {
                         "type": "string",
-                        "description": "表情包精确 ID（来自 show_emoji_list 返回的 items[].emoji_id，如 64位或8位十六进制ID）",
+                        "description": "必须使用 show_emoji_list 返回的 8 位十六进制 ID（禁止传入中文描述或自行编造 ID）",
                     },
                     "quote_msg_id": {"type": "string", "description": "可选：引用的真人消息msg_id"},
                 },

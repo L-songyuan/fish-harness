@@ -603,3 +603,288 @@ async def test_sleep_time_skips_global_survives_session_error_and_persists_seq(t
         assert llm_calls == []
     finally:
         db.close()
+
+
+@pytest.mark.asyncio
+async def test_enrichment_with_cancel_event_returns_immediately_without_dead_sleep(tmp_path: Path) -> None:
+    cfg = _make_cfg(tmp_path)
+    sk = SessionKey(chat_type="group", chat_id=GROUP_ID)
+
+    class DummyProvider:
+        async def chat(self, messages: Sequence[LLMMessage], **kwargs: Any) -> LLMResponse:
+            return LLMResponse(content="ok")
+
+    async def fast_pinned(_sk: SessionKey) -> list[Any]:
+        await asyncio.sleep(0.002)
+        return []
+
+    async def fast_profiles(_sk: SessionKey, _uids: list[str]) -> list[Any]:
+        await asyncio.sleep(0.002)
+        return []
+
+    async def fast_aliases(_sk: SessionKey, _batch: list[InboundEvent]) -> list[str]:
+        await asyncio.sleep(0.002)
+        return ["命中别称"]
+
+    loop = AgentLoop(
+        cfg,
+        DummyProvider(),  # type: ignore[arg-type]
+        _build_registry(cfg),
+        event_store=InMemoryEventStore(),
+        pinned_facts_loader=fast_pinned,
+        profile_loader=fast_profiles,
+        alias_hit_loader=fast_aliases,
+        enrichment_deadline_s=1.5,
+    )
+    cancel_ev = asyncio.Event()
+    t0 = time.monotonic()
+    pinned, profiles, aliases = await loop._load_enrichment_bounded(
+        sk,
+        [_make_inbound(msg_id="fast_1", text="测试")],
+        cancel_event=cancel_ev,
+    )
+    elapsed = time.monotonic() - t0
+    assert elapsed < 0.15, f"Enrichment dead-slept for {elapsed:.3f}s instead of returning immediately!"
+    assert pinned == []
+    assert profiles == []
+    assert aliases == ["命中别称"]
+
+    # Also verify cancellation during slow enrichment still preempts promptly!
+    slow_started = asyncio.Event()
+
+    async def slow_pinned(_sk: SessionKey) -> list[Any]:
+        slow_started.set()
+        await asyncio.sleep(5.0)
+        return []
+
+    loop_slow = AgentLoop(
+        cfg,
+        DummyProvider(),  # type: ignore[arg-type]
+        _build_registry(cfg),
+        event_store=InMemoryEventStore(),
+        pinned_facts_loader=slow_pinned,
+        enrichment_deadline_s=1.5,
+    )
+    cancel_ev2 = asyncio.Event()
+
+    async def _trigger_cancel() -> None:
+        await asyncio.wait_for(slow_started.wait(), timeout=1.0)
+        cancel_ev2.set()
+
+    canceller = asyncio.create_task(_trigger_cancel())
+    t1 = time.monotonic()
+    with pytest.raises(StreamCancelledError):
+        await loop_slow._load_enrichment_bounded(
+            sk,
+            [_make_inbound(msg_id="slow_1", text="测试取消")],
+            cancel_event=cancel_ev2,
+        )
+    await canceller
+    assert (time.monotonic() - t1) < 0.3
+
+
+@pytest.mark.asyncio
+async def test_emoji_id_contract_rejects_chinese_and_unshown_hex_and_persists_across_turns(
+    tmp_path: Path,
+) -> None:
+    from fish_harness.store.emoji_store import EmojiStore
+    from fish_harness.tools.builtin_media import register_media_tools
+
+    def _make_png_bytes(rgb: tuple[int, int, int]) -> bytes:
+        img = Image.new("RGB", (32, 32), rgb)
+        buf = BytesIO()
+        img.save(buf, format="PNG")
+        return buf.getvalue()
+
+    cfg = _make_cfg(tmp_path, outbound_enabled=True)
+    db = HarnessDB(tmp_path / "data" / "emoji_contract.db")
+    try:
+        emoji_store = EmojiStore(db, tmp_path / "data" / "emoji")
+        e_cat = emoji_store.ingest(
+            _make_png_bytes((240, 120, 40)),
+            description="轻松 猫猫 抱头 打滚",
+            tags=["猫猫", "轻松", "打滚"],
+            is_registered=True,
+        ).emoji
+        e_dog = emoji_store.ingest(
+            _make_png_bytes((40, 160, 240)),
+            description="柴犬 点赞 开心",
+            tags=["柴犬", "点赞"],
+            is_registered=True,
+        ).emoji
+
+        reg = ToolRegistry()
+        register_action_tools(reg, config=cfg, emoji_store=emoji_store)
+        register_media_tools(reg, config=cfg, db=db, emoji_store=emoji_store)
+        reg.freeze()
+
+        sk = SessionKey(chat_type="group", chat_id=GROUP_ID)
+        shared_shown: set[str] = set()
+        ctx = ToolContext(
+            session_key=sk,
+            turn_id="t_em_1",
+            owner_qq=cfg.owner_qq,
+            bot_qq=cfg.bot_qq,
+            outbound_enabled=True,
+            extra={"shown_emoji_ids": shared_shown},
+        )
+
+        # 1) Chinese/hallucinated ID rejected immediately with suggested_candidates!
+        res_bad_fmt = await reg.execute(
+            LLMToolCall(id="c_bad_fmt", name="send_emoji", arguments='{"emoji_id":"轻松猫猫抱头打滚"}'),
+            ctx,
+        )
+        assert res_bad_fmt.is_error is True
+        bad_fmt_payload = json.loads(res_bad_fmt.output)
+        assert bad_fmt_payload["error"] == "invalid_emoji_id_format"
+        assert "show_emoji_list" in bad_fmt_payload["message"]
+        cands = bad_fmt_payload.get("suggested_candidates") or []
+        assert len(cands) >= 1
+        assert any(c["emoji_id"] == e_cat["emoji_id"][:8] for c in cands)
+
+        # 2) show_emoji_list(query="猫猫") populates shown_emoji_ids with ONLY e_cat and emits valid_emoji_ids + contract!
+        res_list = await reg.execute(
+            LLMToolCall(id="c_list", name="show_emoji_list", arguments='{"query":"猫猫"}'),
+            ctx,
+        )
+        assert res_list.is_error is False
+        list_payload = json.loads(res_list.output)
+        assert list_payload["valid_emoji_ids"] == [e_cat["emoji_id"][:8]]
+        assert "valid_emoji_ids" in list_payload["contract"]
+        assert e_cat["emoji_id"] in shared_shown
+        assert e_cat["emoji_id"][:8] in shared_shown
+        assert e_dog["emoji_id"][:8] not in shared_shown
+
+        # 3) Unshown hex ID (e_dog) rejected with emoji_id_not_in_shown_list listing valid_emoji_ids!
+        res_unshown = await reg.execute(
+            LLMToolCall(id="c_unshown", name="send_emoji", arguments=json.dumps({"emoji_id": e_dog["emoji_id"][:8]})),
+            ctx,
+        )
+        assert res_unshown.is_error is True
+        unshown_payload = json.loads(res_unshown.output)
+        assert unshown_payload["error"] == "emoji_id_not_in_shown_list"
+        assert e_cat["emoji_id"][:8] in unshown_payload["valid_emoji_ids"]
+
+        # 4) Picking a shown short_id succeeds!
+        res_ok = await reg.execute(
+            LLMToolCall(id="c_ok", name="send_emoji", arguments=json.dumps({"emoji_id": e_cat["emoji_id"][:8]})),
+            ctx,
+        )
+        assert res_ok.is_error is False
+        assert res_ok.is_terminal is True
+        assert res_ok.payload["emoji_id"] == e_cat["emoji_id"]
+
+        # 5) Multi-turn AgentLoop persists shown_emoji_ids across turns for the same session!
+        class TwoTurnEmojiProvider:
+            def __init__(self) -> None:
+                self.step = 0
+
+            async def chat(self, messages: Sequence[LLMMessage], **kwargs: Any) -> LLMResponse:
+                self.step += 1
+                if self.step == 1:
+                    return LLMResponse(
+                        tool_calls=[LLMToolCall(id="s1", name="show_emoji_list", arguments='{"query":"猫猫"}')]
+                    )
+                if self.step == 2:
+                    return LLMResponse(
+                        tool_calls=[
+                            LLMToolCall(
+                                id="s2",
+                                name="emit_reply",
+                                arguments=json.dumps({"bubbles": [{"text": "看好了"}]}, ensure_ascii=False),
+                            )
+                        ]
+                    )
+                return LLMResponse(
+                    tool_calls=[
+                        LLMToolCall(
+                            id="s3",
+                            name="send_emoji",
+                            arguments=json.dumps({"emoji_id": e_cat["emoji_id"][:8]}),
+                        )
+                    ]
+                )
+
+        loop = AgentLoop(cfg, TwoTurnEmojiProvider(), reg, event_store=InMemoryEventStore())  # type: ignore[arg-type]
+        o1 = await loop.run_turn(sk, [_make_inbound(msg_id="em_t1", text="看表情")], trigger_reason="at_bot")
+        assert o1.action_taken == "emit_reply"
+        assert e_cat["emoji_id"][:8] in loop._session_shown_emoji_ids[sk.canonical]
+
+        o2 = await loop.run_turn(sk, [_make_inbound(msg_id="em_t2", text="发刚才那个")], trigger_reason="at_bot")
+        assert o2.action_taken == "send_emoji"
+        assert len(o2.bubbles) == 1
+        assert o2.bubbles[0].emoji_id == e_cat["emoji_id"]
+    finally:
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_ambient_stay_silent_refunds_speaking_budget_and_default_limit_is_6(tmp_path: Path) -> None:
+    default_cfg = _make_cfg(tmp_path)
+    assert default_cfg.ambient_rate_max_turns == 6
+
+    cfg = _make_cfg(
+        tmp_path,
+        ambient_rate_max_turns=1,
+        ambient_rate_window_seconds=60.0,
+        group_talk_value=1.0,
+        debounce_group_seconds=0.02,
+    )
+    sk = SessionKey(chat_type="group", chat_id=GROUP_ID)
+
+    class SilentThenSpeakProvider:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def chat(self, messages: Sequence[LLMMessage], **kwargs: Any) -> LLMResponse:
+            self.calls += 1
+            if self.calls == 1:
+                return LLMResponse(
+                    tool_calls=[
+                        LLMToolCall(
+                            id="st_1",
+                            name="stay_silent",
+                            arguments=json.dumps({"reason": "群友闲聊无需插话"}, ensure_ascii=False),
+                        )
+                    ]
+                )
+            if self.calls == 2:
+                # Empty output -> stay_silent_empty should ALSO refund ambient budget!
+                return LLMResponse(content="", reasoning_content="skip", tool_calls=[])
+            return LLMResponse(
+                tool_calls=[
+                    LLMToolCall(
+                        id="sp_1",
+                        name="emit_reply",
+                        arguments=json.dumps({"bubbles": [{"text": "这句我来接！"}]}, ensure_ascii=False),
+                    )
+                ]
+            )
+
+    provider = SilentThenSpeakProvider()
+    loop = AgentLoop(cfg, provider, _build_registry(cfg), event_store=InMemoryEventStore())  # type: ignore[arg-type]
+    actor = SessionActor(sk, cfg, loop)
+    try:
+        # Turn 1: ambient -> stay_silent -> refunded (budget stays 0/1)
+        d1 = actor.enqueue(_make_inbound(msg_id="amb_s1", sender_id="u1", text="今晚吃啥"))
+        assert d1.action == "wake" and d1.reason == "ambient_human_group"
+        await actor.wait_idle(timeout=2.0)
+        assert len(actor._ambient_turn_times) == 0
+
+        # Turn 2: ambient -> stay_silent_empty -> refunded (budget stays 0/1)
+        d2 = actor.enqueue(_make_inbound(msg_id="amb_s2", sender_id="u2", text="黄焖鸡吧"))
+        assert d2.action == "wake" and d2.reason == "ambient_human_group"
+        await actor.wait_idle(timeout=2.0)
+        assert len(actor._ambient_turn_times) == 0
+
+        # Turn 3: ambient -> actually speaks -> consumes budget (1/1)
+        d3 = actor.enqueue(_make_inbound(msg_id="amb_s3", sender_id="u3", text="这题太难了"))
+        assert d3.action == "wake" and d3.reason == "ambient_human_group"
+        await actor.wait_idle(timeout=2.0)
+        assert len(actor._ambient_turn_times) == 1
+
+        # Turn 4: ambient now hits budget 1/1 -> ambient_rate_limited!
+        d4 = actor.enqueue(_make_inbound(msg_id="amb_s4", sender_id="u4", text="再聊一句"))
+        assert d4.action == "passive_buffer" and d4.reason == "ambient_rate_limited"
+    finally:
+        await actor.close()

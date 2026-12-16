@@ -281,7 +281,6 @@ def register_media_tools(
 
     # 1. show_emoji_list (read_only=True -> returns collage PNG directly to multimodal vision)
     async def handle_show_emoji_list(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionResult:
-        del ctx
         query = str(args.get("query") or "").strip()
         page = max(1, int(args.get("page") or 1))
         page_size = max(1, min(25, int(args.get("page_size") or 25)))
@@ -336,6 +335,24 @@ def register_media_tools(
             }
             for idx, item in enumerate(collage["items"])
         ]
+        shown_ids = ctx.extra.setdefault("shown_emoji_ids", set())
+        valid_emoji_ids: list[str] = []
+        for item in compact_items:
+            full_hash = str(item["emoji_id"]).strip()
+            if not full_hash:
+                continue
+            short_id = full_hash[:8]
+            if short_id not in valid_emoji_ids:
+                valid_emoji_ids.append(short_id)
+            if isinstance(shown_ids, set):
+                shown_ids.add(full_hash)
+                shown_ids.add(short_id)
+            elif isinstance(shown_ids, list):
+                if full_hash not in shown_ids:
+                    shown_ids.append(full_hash)
+                if short_id not in shown_ids:
+                    shown_ids.append(short_id)
+
         attachments: list[MediaAttachment] = []
         if collage.get("image_b64"):
             attachments.append(
@@ -356,6 +373,8 @@ def register_media_tools(
             "total": collage["total"],
             "total_pages": collage["total_pages"],
             "has_collage_image": bool(attachments),
+            "valid_emoji_ids": valid_emoji_ids,
+            "contract": "send_emoji 的 emoji_id 必须严格从 valid_emoji_ids（8位十六进制）中选取，禁止编造中文描述",
             "items": compact_items,
         }
         if fallback_unfiltered:
