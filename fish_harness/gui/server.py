@@ -384,6 +384,9 @@ def create_gui_app(
             return HarnessConfig()
         return cfg
 
+    from fish_harness.gui.settings import register_settings
+    register_settings(app, _cfg())
+
     def _secrets() -> list[str]:
         return collect_config_secrets(_cfg())
 
@@ -602,7 +605,10 @@ def create_gui_app(
     async def index() -> HTMLResponse:
         if not INDEX_HTML_PATH.is_file():
             raise HTTPException(status_code=500, detail="Web GUI index.html not found")
-        return HTMLResponse(INDEX_HTML_PATH.read_text(encoding="utf-8"))
+        html = INDEX_HTML_PATH.read_text(encoding="utf-8")
+        if getattr(app.state, "settings_enabled", False):
+            html = html.replace('id="chat-edit" hidden', 'id="chat-edit"', 1)
+        return HTMLResponse(html, headers={"Cache-Control": "no-store"})
 
     @app.get("/favicon.ico", include_in_schema=False)
     async def favicon() -> Response:

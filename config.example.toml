@@ -51,6 +51,8 @@ heartbeat_interval_s = 30.0
 [storage]
 data_dir = "./data"
 
+# FISH_GUI_RESTART=systemd requires a supervisor that restarts on exit 75.
+# Optional editor: export FISH_GUI_EDIT_TOKEN in the service environment (see README).
 [gui]
 host = "127.0.0.1"
 port = 18002

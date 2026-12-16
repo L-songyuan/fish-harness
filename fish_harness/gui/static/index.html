@@ -291,6 +291,8 @@
       border-color: rgba(251, 113, 133, 0.45);
     }
 
+    [hidden] { display: none !important; }
+
     .btn {
       display: inline-flex;
       align-items: center;
@@ -1197,6 +1199,120 @@
           </div>
         </div>
 
+        <details class="card" style="margin-bottom:16px" id="chat-edit" hidden>
+          <summary style="cursor:pointer">聊天模型与人格 · 下次启动生效</summary>
+          <p class="page-desc">仅限本机或 SSH 隧道。需在服务进程中设置 FISH_GUI_EDIT_TOKEN。</p>
+          <div style="display:flex;gap:8px;flex-wrap:wrap">
+            <input type="password" class="input" id="edit-token" aria-label="管理令牌" placeholder="管理令牌" autocomplete="off">
+            <button class="btn" id="edit-read">读取配置</button>
+            <button class="btn" id="edit-restart" hidden>重启 Fish Harness</button>
+            <button class="btn" id="edit-lock">锁定并清空</button>
+          </div>
+          <div id="edit-fields" hidden>
+            <div style="display:grid;gap:10px;margin:14px 0">
+              <label>模型名称 <input class="input" style="width:100%" id="edit-model" maxlength="256"></label>
+              <label>API Base URL <input class="input" style="width:100%" id="edit-base_url" maxlength="2048"></label>
+              <label>新 API Key · 留空保留，填写后以明文写入 config.toml 并优先于环境变量
+                <input class="input" type="password" style="width:100%" id="edit-api_key" maxlength="4096" autocomplete="new-password">
+              </label>
+              <label>人格提示词 · 20 至 8192 字符
+                <textarea class="textarea" style="width:100%;min-height:220px" id="edit-persona_core"></textarea>
+              </label>
+              <button class="btn btn-emerald" id="edit-save">保存到配置文件</button>
+            </div>
+          </div>
+          <p role="status" id="edit-status"></p>
+        </details>
+        <script>
+          (() => {
+            if (document.getElementById('chat-edit').hidden) return;
+            const field = id => document.getElementById('edit-' + id);
+            const names = ['model', 'base_url', 'persona_core', 'api_key'];
+            let revision;
+            function lock() {
+              field('fields').hidden = true;
+              for (const name of [...names, 'token']) field(name).value = '';
+              field('status').textContent = '';
+              revision = null;
+            }
+            async function request(action) {
+              const saving = action === 'save';
+              const body = saving ? {revision} : {};
+              if (saving) {
+                for (const name of names) body[name] = field(name).value;
+                if (!confirm('确认保存？重启后聊天内容将发送到 ' + body.base_url)) return;
+              }
+              const status = field('status');
+              field('restart').disabled = field('save').disabled = field('read').disabled = field('lock').disabled = true;
+              try {
+                const response = await fetch('/api/settings/' + action, {
+                  method: 'POST', redirect: 'error',
+                  headers: {'Content-Type': 'application/json', Authorization: 'Bearer ' + field('token').value.trim()},
+                  body: JSON.stringify(body)
+                });
+                const data = await response.json();
+                if (!response.ok) {
+                  status.textContent = response.status === 404 ? '编辑未启用，请检查令牌设置及配置文件路径。' : data.detail;
+                  return;
+                }
+                if (saving) {
+                  lock();
+                  status.textContent = '已保存。请重启 Fish Harness 服务使配置生效。';
+                } else {
+                  revision = data.revision;
+                  for (const name of names) field(name).value = data[name] || '';
+                  field('fields').hidden = false;
+                  status.textContent = data.has_key ? '已配置密钥，原值不显示。' : '尚未配置密钥。';
+                }
+              } catch {
+                status.textContent = '请求失败，请重新读取以确认文件状态。';
+              } finally {
+                field('restart').disabled = field('save').disabled = field('read').disabled = field('lock').disabled = false;
+              }
+            }
+            async function instance() {
+              const r = await fetch('/api/settings-instance', {cache:'no-store', signal:AbortSignal.timeout(4000)});
+              if (!r.ok) throw new Error('unavailable');
+              return r.json();
+            }
+            instance().then(info => { field('restart').hidden = !info.can_restart; }).catch(() => {});
+            field('restart').onclick = async () => {
+              const status = field('status');
+              const key = field('token').value.trim();
+              if (!key) { status.textContent = '请先输入管理令牌'; return; }
+              if (!confirm('确认重启 Fish Harness？未保存的编辑会丢失，正在处理的消息可能中断。')) return;
+              const busy = state => ['restart','save','read','lock'].forEach(n => field(n).disabled = state);
+              busy(true);
+              try {
+                const before = (await instance()).instance;
+                const r = await fetch('/api/settings/restart', {
+                  method:'POST', redirect:'error', body:'{}',
+                  headers:{'Content-Type':'application/json', Authorization:'Bearer '+key, 'X-Confirm-Restart':before}
+                });
+                if (!r.ok) { status.textContent = (await r.json()).detail; return; }
+                lock();
+                status.textContent = '服务正在重启，请稍候…';
+                const end = Date.now()+150000;
+                while (Date.now()<end) {
+                  await new Promise(resolve => setTimeout(resolve, 2000));
+                  try {
+                    const next = (await instance()).instance;
+                    if (next && next !== before) {
+                      status.textContent = '服务已重启，页面即将刷新。';
+                      setTimeout(() => location.reload(), 1800);
+                      return;
+                    }
+                  } catch { /* Expected while the server is down. */ }
+                }
+                status.textContent = '未确认服务恢复，请刷新检查。';
+              } catch { status.textContent = '未确认重启结果，请刷新检查。'; }
+              finally { busy(false); }
+            };
+            field('lock').onclick = lock;
+            field('read').onclick = () => request('read');
+            field('save').onclick = () => request('save');
+          })();
+        </script>
         <div class="grid-2" style="margin-bottom:16px;">
           <div class="card">
             <div class="card-header">

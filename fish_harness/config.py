@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel, Field, SecretStr, field_validator, model_validator
+from pydantic import PrivateAttr, BaseModel, Field, SecretStr, field_validator, model_validator
 
 from fish_harness.types import PeerBotInfo, ReasoningEffort
 
@@ -40,8 +40,8 @@ DEFAULT_EFFORT_MAP: dict[str, str] = {
 _PATCH_BLOCK_START_RE = re.compile(r"\n\s*\[[^\]]+\]")
 
 
-def extract_clean_persona(raw_text: str | None, *, max_chars: int = 320) -> str:
-    """Extract only the core ~150-250 char persona, discarding legacy `[...]` patch blocks."""
+def extract_clean_persona(raw_text: str | None, *, max_chars: int = 8192) -> str:
+    """Extract the configured persona, discarding legacy `[...]` patch blocks."""
     if not raw_text:
         return DEFAULT_PERSONA_CORE
     text = raw_text.strip()
@@ -619,6 +619,7 @@ def _merge_flat_kwargs(values: dict[str, Any]) -> dict[str, Any]:
 class HarnessConfig(BaseModel):
     """Top-level standalone FishHarness configuration with safe shadow defaults."""
 
+    _source_path: Path | None = PrivateAttr(default=None)
     bot: BotConfig = Field(default_factory=BotConfig)
     onebot: OneBotConfig = Field(default_factory=OneBotConfig)
     storage: StorageConfig = Field(default_factory=StorageConfig)
@@ -1147,6 +1148,8 @@ class HarnessConfig(BaseModel):
         cfg = cls.model_validate(data)
         if overrides:
             cfg = cfg.with_overrides(**overrides)
+        if resolved_cfg_path:
+            cfg._source_path = resolved_cfg_path.resolve()
         return cfg
 
     @staticmethod

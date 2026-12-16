@@ -304,6 +304,19 @@ async def _serve_app(args: argparse.Namespace) -> int:
     )
 
     stop_event = asyncio.Event()
+
+    if os.environ.get("FISH_GUI_RESTART") == "systemd":
+        def request_restart() -> None:
+            if stop_event.is_set():
+                return
+            app.gui_app.state.restarting = True
+            if app._uvicorn_server is not None:
+                # Bound the drain time of long-lived SSE connections.
+                app._uvicorn_server.config.timeout_graceful_shutdown = 5
+            stop_event.set()
+
+        app.gui_app.state.request_restart = request_restart
+
     loop = asyncio.get_running_loop()
 
     def _asyncio_exception_handler(
@@ -347,6 +360,8 @@ async def _serve_app(args: argparse.Namespace) -> int:
         await app.serve_forever(stop_event=stop_event)
     finally:
         await app.stop()
+    if getattr(app.gui_app.state, "restarting", False):
+        return 75  # EX_TEMPFAIL triggers systemd Restart=on-failure.
     return 0
 
 
