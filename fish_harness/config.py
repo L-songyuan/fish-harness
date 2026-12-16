@@ -375,13 +375,17 @@ class WebSearchConfig(BaseModel):
     """Standalone web search & SSRF-safe web fetch settings."""
 
     enabled: bool = True
-    provider: Literal["auto", "tavily", "exa", "searxng", "duckduckgo"] = "auto"
+    provider: Literal["auto", "edge", "tavily", "exa", "searxng", "yahoo", "so360", "duckduckgo"] = "auto"
     tavily_api_key: SecretStr = Field(default_factory=lambda: SecretStr(""))
     exa_api_key: SecretStr = Field(default_factory=lambda: SecretStr(""))
     searxng_url: str = ""
     proxy: str = ""
     timeout_s: float = 15.0
     max_per_host: int = 2
+    browser_enabled: bool = False
+    browser_executable: str = ""
+    browser_idle_shutdown_s: float = 180.0
+    browser_max_tabs: int = 2
 
     def get_tavily_api_key(self) -> str:
         return self.tavily_api_key.get_secret_value().strip()
@@ -399,6 +403,9 @@ class WebSearchConfig(BaseModel):
             "has_proxy": bool(self.proxy.strip()),
             "timeout_s": self.timeout_s,
             "max_per_host": self.max_per_host,
+            "browser_enabled": self.browser_enabled,
+            "has_browser_executable": bool(self.browser_executable.strip()),
+            "browser_idle_shutdown_s": self.browser_idle_shutdown_s,
         }
 
 
@@ -1274,13 +1281,17 @@ timeout_s = 20.0
 
 [web_search]
 enabled = true
-provider = "auto"  # "auto" | "tavily" | "exa" | "searxng" | "duckduckgo"
+provider = "auto"  # "auto" | "edge" | "tavily" | "exa" | "searxng" | "yahoo" | "so360" | "duckduckgo"
 # tavily_api_key = ""  # Set TAVILY_API_KEY in .env
 # exa_api_key = ""     # Set EXA_API_KEY in .env
 searxng_url = ""       # Or set SEARXNG_URL in .env
 proxy = ""
 timeout_s = 15.0
 max_per_host = 2
+browser_enabled = false
+browser_executable = ""
+browser_idle_shutdown_s = 180.0
+browser_max_tabs = 2
 
 [engine]
 compaction_trigger_tokens = 48000

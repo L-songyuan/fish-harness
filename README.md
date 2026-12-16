@@ -247,14 +247,31 @@ shadow_max_concurrency = 0
 
 ### 联网搜索与网页抓取（`[web_search]`）
 
-内置基于 `httpx` 的 **SSRF 安全抓取器**（DNS 解析后锁定公网 IP、拒绝回环/内网/链路本地地址、按域名 `max_per_host` 限流），并支持 4 种独立搜索后端（`provider = "auto"` 按已配置项自动择优降级）：
+内置基于 `httpx` 的 **SSRF 安全抓取器**（DNS 解析后锁定公网 IP、拒绝回环/内网/链路本地地址、按域名 `max_per_host` 限流），并支持 7 种搜索后端、`SearchBackendError` 结构化错误码与 `300s` 冷却熔断自动切换（`provider = "auto"` 默认按 `tavily → exa → searxng → edge（启用时） → yahoo → so360 → duckduckgo` 顺次择优；显式设置 `provider` 时将其置顶并保留自动兜底）：
 
 | Provider | 所需配置 | 特点 |
 | --- | --- | --- |
 | **`tavily`** | `TAVILY_API_KEY` | 专为 Agent 设计的结构化搜索摘要 |
-| **`exa`** | `EXA_API_KEY` | 语义神经搜索，适合技术文档与深度检索 |
+| **`exa`** | `EXA_API_KEY`（可选） | 有 Key 走 Exa API，未配置 Key 时自动回退零配置 Exa MCP |
 | **`searxng`** | `SEARXNG_URL` | 自建聚合元搜索，隐私可控、无第三方配额限制 |
-| **`duckduckgo`** | 无需任何 Key | 零配置开箱即用的免费兜底搜索 |
+| **`edge`** | `browser_enabled = true`（可选开启） | **零额外依赖隔离本地 Edge/Chrome CDP 桥接**：驱动 Bing 搜索与动态 JS 页面渲染，默认关闭以兼容无头容器 |
+| **`yahoo`** | 无需任何 Key | 免密钥 Yahoo Search HTML 兜底（自动解包真实公开链接） |
+| **`so360`** | 无需任何 Key | 免密钥 360 搜索（`so.com`）HTML 兜底（中文检索友好） |
+| **`duckduckgo`** | 无需任何 Key | 免密钥 DuckDuckGo HTML 兜底 |
+
+- **冷却熔断与可观测错误**：任一后端触发 `HTTP 429` 或反爬挑战时记录结构化 `SearchBackendError` 并进入冷却（默认 `300s`），后续 `auto` 调用自动跳过冷却中引擎；全部失败时透传逐引擎错误码便于排查。
+- **隔离本地浏览器桥接（可选 `LocalBrowserBridge`）**：`browser_enabled` 默认 `false`。桌面环境开启后复用本机 Microsoft Edge / Chrome 与现有 `httpx`/`websockets`（无需 Playwright 或浏览器扩展），使用 `<data_dir>/browser-search-profile` 独立 Profile（绝不读取个人历史与 Cookie）、临时标签页（`browser_max_tabs = 2`）、空闲自动退出（`browser_idle_shutdown_s = 180.0`）；同时支持 `web_fetch(render_js=true)` 与 JS 占位页自动渲染兜底，并由 CDP `Fetch.requestPaused` 强制执行 SSRF 公网校验与单页子资源上限（`64`）。
+
+```toml
+[web_search]
+enabled = true
+provider = "edge"               # 默认 "auto"；桌面端启用隔离浏览器后可优先走 "edge"
+browser_enabled = true          # 默认 false（无头 Server / Docker 环境保持关闭即可）
+# browser_executable = ""       # 留空自动探测本机 Edge / Chrome
+browser_idle_shutdown_s = 180.0 # 空闲 180s 自动释放浏览器进程
+browser_max_tabs = 2
+# proxy = "http://127.0.0.1:7890"
+```
 
 ---
 

@@ -138,13 +138,17 @@ timeout_s = 20.0
 
 [web_search]
 enabled = true
-provider = "auto"  # "auto" | "tavily" | "exa" | "searxng" | "duckduckgo" (keyless Exa MCP + DuckDuckGo fallback)
+provider = "auto"  # "auto" | "edge" | "tavily" | "exa" | "searxng" | "yahoo" | "so360" | "duckduckgo"
 # tavily_api_key = ""  # Recommended: set TAVILY_API_KEY in .env
 # exa_api_key = ""     # Recommended: set EXA_API_KEY in .env
 searxng_url = ""       # Or set SEARXNG_URL in .env
 proxy = ""
 timeout_s = 15.0
 max_per_host = 2
+browser_enabled = false
+browser_executable = ""
+browser_idle_shutdown_s = 180.0
+browser_max_tabs = 2
 
 [engine]
 compaction_trigger_tokens = 48000

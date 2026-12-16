@@ -17,6 +17,7 @@ import asyncio
 import html as html_lib
 import ipaddress
 import json
+import logging
 import re
 import socket
 import time
@@ -31,6 +32,7 @@ from fish_harness.types import LLMToolSpec, ToolContext, ToolExecutionResult
 
 from .registry import ToolRegistry
 
+logger = logging.getLogger("fish_harness.tools.builtin_web")
 
 SearchBackendFn = Callable[[str, int], Awaitable[list[dict[str, Any]]]]
 FetchBackendFn = Callable[[str, int], Awaitable[dict[str, Any]]]
@@ -39,10 +41,15 @@ HostResolverFn = Callable[[str, int], Awaitable[list[str]]]
 DEFAULT_USER_AGENT = (
     "Mozilla/5.0 (compatible; FishHarness/0.1; +https://github.com/bianwuqiong/fish-harness)"
 )
+BROWSER_USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
 MAX_FETCH_BYTES = 2 * 1024 * 1024
 MAX_REDIRECTS = 3
 EXA_MCP_ENDPOINT = "https://mcp.exa.ai/mcp?tools=web_search_exa"
 MAX_EXA_MCP_BYTES = 1 * 1024 * 1024
+DEFAULT_COOLDOWN_S = 300.0
 
 _SECRET_QUERY_RE = re.compile(
     r"<\s*/?\s*(?:sender|event|message|turn_context|pinned_memory)\b"
@@ -57,6 +64,15 @@ class SSRFBlockedError(ValueError):
 
     def __init__(self, code: str = "url_blocked", detail: str = "") -> None:
         self.code = code
+        super().__init__(detail or code)
+
+
+class SearchBackendError(RuntimeError):
+    """Raised when a search backend fails with a structured code and optional cooldown."""
+
+    def __init__(self, code: str, detail: str = "", *, cooldown_s: float = 0.0) -> None:
+        self.code = code
+        self.cooldown_s = max(0.0, float(cooldown_s))
         super().__init__(detail or code)
 
 
@@ -446,7 +462,10 @@ async def search_tavily(
             headers={"User-Agent": DEFAULT_USER_AGENT},
         )
         if resp.status_code != 200:
-            raise RuntimeError(f"tavily_http_{resp.status_code}")
+            raise SearchBackendError(
+                f"tavily_http_{resp.status_code}",
+                cooldown_s=DEFAULT_COOLDOWN_S if resp.status_code == 429 else 0.0,
+            )
         data = resp.json()
     rows: list[dict[str, Any]] = []
     for item in data.get("results") or []:
@@ -490,7 +509,10 @@ async def search_exa(
             },
         )
         if resp.status_code != 200:
-            raise RuntimeError(f"exa_http_{resp.status_code}")
+            raise SearchBackendError(
+                f"exa_http_{resp.status_code}",
+                cooldown_s=DEFAULT_COOLDOWN_S if resp.status_code == 429 else 0.0,
+            )
         data = resp.json()
     rows: list[dict[str, Any]] = []
     for item in data.get("results") or []:
@@ -647,7 +669,10 @@ async def search_exa_mcp(
     async with httpx.AsyncClient(**client_kwargs) as client:
         async with client.stream("POST", endpoint, json=rpc_payload, headers=headers) as resp:
             if resp.status_code != 200:
-                raise RuntimeError(f"exa_mcp_http_{resp.status_code}")
+                raise SearchBackendError(
+                    f"exa_mcp_http_{resp.status_code}",
+                    cooldown_s=DEFAULT_COOLDOWN_S if resp.status_code == 429 else 0.0,
+                )
             content_type = (resp.headers.get("content-type") or "").lower()
             buf = bytearray()
             async for chunk in resp.aiter_bytes(chunk_size=16384):
@@ -681,17 +706,17 @@ async def search_exa_mcp(
             if isinstance(obj, dict):
                 frames.append(obj)
         except ValueError as exc:
-            raise RuntimeError("exa_mcp_invalid_json") from exc
+            raise SearchBackendError("exa_mcp_invalid_json") from exc
 
     rows: list[dict[str, Any]] = []
     for frame in frames:
         if frame.get("error"):
-            raise RuntimeError("exa_mcp_rpc_error")
+            raise SearchBackendError("exa_mcp_rpc_error")
         result = frame.get("result")
         if not isinstance(result, dict):
             continue
         if result.get("isError"):
-            raise RuntimeError("exa_mcp_tool_error")
+            raise SearchBackendError("exa_mcp_tool_error")
         content = result.get("content")
         if isinstance(content, list):
             for part in content:
@@ -734,7 +759,10 @@ async def search_searxng(
             headers={"User-Agent": DEFAULT_USER_AGENT, "Accept": "application/json"},
         )
         if resp.status_code != 200:
-            raise RuntimeError(f"searxng_http_{resp.status_code}")
+            raise SearchBackendError(
+                f"searxng_http_{resp.status_code}",
+                cooldown_s=DEFAULT_COOLDOWN_S if resp.status_code == 429 else 0.0,
+            )
         data = resp.json()
     rows: list[dict[str, Any]] = []
     for item in (data.get("results") or [])[: max(1, min(10, int(max_results)))]:
@@ -833,10 +861,394 @@ async def search_duckduckgo_html(
                 "Accept": "text/html,application/xhtml+xml",
             },
         )
+        if resp.status_code == 202:
+            raise SearchBackendError("duckduckgo_bot_challenge", cooldown_s=DEFAULT_COOLDOWN_S)
+        if resp.status_code == 429:
+            raise SearchBackendError("duckduckgo_http_429", cooldown_s=DEFAULT_COOLDOWN_S)
         if resp.status_code != 200:
-            raise RuntimeError(f"duckduckgo_http_{resp.status_code}")
+            raise SearchBackendError(f"duckduckgo_http_{resp.status_code}")
         raw_html = resp.text
-    return parse_duckduckgo_html(raw_html)[: max(1, min(10, int(max_results)))]
+    rows = parse_duckduckgo_html(raw_html)
+    lowered = raw_html.lower()
+    if not rows and ("bots use duckduckgo too" in lowered or "anomaly-modal" in lowered):
+        raise SearchBackendError("duckduckgo_bot_challenge", cooldown_s=DEFAULT_COOLDOWN_S)
+    return rows[: max(1, min(10, int(max_results)))]
+
+
+class _YahooHTMLParser(HTMLParser):
+    """Parse organic Yahoo Search HTML result cards and unwrap ``/RU=`` redirects."""
+
+    _SKIP_TAGS = frozenset({"script", "style", "noscript", "svg", "template"})
+    _AD_TOKENS = frozenset({"ad", "ads", "dd-ad", "ads-fr", "algo-ad"})
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.results: list[dict[str, Any]] = []
+        self._skip_depth = 0
+        self._in_card = False
+        self._card_div_depth = 0
+        self._in_h3 = False
+        self._in_snippet = False
+        self._snippet_div_depth = 0
+        self._cur_a_href = ""
+        self._cur_url = ""
+        self._cur_title: list[str] = []
+        self._cur_snippet: list[str] = []
+
+    @staticmethod
+    def _unwrap_yahoo_url(href: str) -> str:
+        raw = html_lib.unescape(href.strip())
+        m = re.search(r"/RU=([^/]+)/", raw)
+        if m:
+            raw = unquote(m.group(1))
+        return raw.strip()
+
+    @staticmethod
+    def _is_valid_public_result_url(url: str) -> bool:
+        if not url:
+            return False
+        parts = urlsplit(url)
+        host = (parts.hostname or "").lower()
+        if host == "rd.search.yahoo.com" or (host == "search.yahoo.com" and parts.path.startswith("/r/")):
+            return False
+        try:
+            validate_public_url(url)
+        except SSRFBlockedError:
+            return False
+        return True
+
+    def _flush_card(self) -> None:
+        title = " ".join("".join(self._cur_title).split())
+        snippet = " ".join("".join(self._cur_snippet).split())
+        url = self._cur_url
+        if url and title and self._is_valid_public_result_url(url):
+            self.results.append(
+                {
+                    "title": title,
+                    "url": url,
+                    "snippet": snippet,
+                    "published_at": None,
+                }
+            )
+        self._in_card = False
+        self._card_div_depth = 0
+        self._in_h3 = False
+        self._in_snippet = False
+        self._snippet_div_depth = 0
+        self._cur_a_href = ""
+        self._cur_url = ""
+        self._cur_title = []
+        self._cur_snippet = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        t = tag.lower()
+        if t in self._SKIP_TAGS:
+            self._skip_depth += 1
+            return
+        if self._skip_depth > 0:
+            return
+
+        attr_map = {k.lower(): (v or "") for k, v in attrs}
+        cls_tokens = set(attr_map.get("class", "").split())
+
+        if not self._in_card:
+            if t == "div" and "algo" in cls_tokens and not (cls_tokens & self._AD_TOKENS):
+                self._in_card = True
+                self._card_div_depth = 1
+                self._in_h3 = False
+                self._in_snippet = False
+                self._snippet_div_depth = 0
+                self._cur_a_href = ""
+                self._cur_url = ""
+                self._cur_title = []
+                self._cur_snippet = []
+            return
+
+        if t == "div":
+            self._card_div_depth += 1
+            if self._in_snippet:
+                self._snippet_div_depth += 1
+            elif "compText" in cls_tokens:
+                self._in_snippet = True
+                self._snippet_div_depth = 1
+        elif t == "a":
+            unwrapped = self._unwrap_yahoo_url(attr_map.get("href", ""))
+            self._cur_a_href = unwrapped
+            if (self._in_h3 or attr_map.get("data-matarget") == "algo") and not self._cur_url and unwrapped:
+                self._cur_url = unwrapped
+        elif t == "h3":
+            self._in_h3 = True
+            if self._cur_a_href and not self._cur_url:
+                self._cur_url = self._cur_a_href
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        if t in self._SKIP_TAGS and self._skip_depth > 0:
+            self._skip_depth -= 1
+            return
+        if self._skip_depth > 0 or not self._in_card:
+            return
+
+        if t == "h3":
+            self._in_h3 = False
+        elif t == "a":
+            self._cur_a_href = ""
+        elif t == "div":
+            if self._in_snippet:
+                self._snippet_div_depth -= 1
+                if self._snippet_div_depth <= 0:
+                    self._in_snippet = False
+                    self._snippet_div_depth = 0
+            self._card_div_depth -= 1
+            if self._card_div_depth <= 0:
+                self._flush_card()
+
+    def handle_data(self, data: str) -> None:
+        if self._skip_depth > 0 or not self._in_card or not data:
+            return
+        if self._in_h3:
+            self._cur_title.append(data)
+        elif self._in_snippet:
+            self._cur_snippet.append(data)
+
+    def close(self) -> None:
+        super().close()
+        if self._in_card:
+            self._flush_card()
+
+
+def parse_yahoo_html(raw_html: str) -> list[dict[str, Any]]:
+    """Extract organic search result rows from Yahoo Search HTML."""
+    parser = _YahooHTMLParser()
+    parser.feed(raw_html)
+    parser.close()
+    return [dict(r) for r in parser.results]
+
+
+async def search_yahoo_html(
+    query: str,
+    max_results: int = 6,
+    *,
+    timeout_s: float = 15.0,
+    proxy: str = "",
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> list[dict[str, Any]]:
+    """Keyless Yahoo Search HTML backend (with single transient 5xx retry)."""
+    headers = {
+        "User-Agent": BROWSER_USER_AGENT,
+        "Accept": "text/html,application/xhtml+xml",
+        "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+    }
+    resp: httpx.Response | None = None
+    async with _make_search_client(timeout_s=timeout_s, proxy=proxy, transport=transport) as client:
+        for attempt in range(2):
+            resp = await client.get(
+                "https://search.yahoo.com/search",
+                params={"p": query},
+                headers=headers,
+            )
+            if resp.status_code in (500, 502, 503, 504) and attempt == 0:
+                await asyncio.sleep(0.35)
+                continue
+            break
+    assert resp is not None
+    if resp.status_code == 429:
+        raise SearchBackendError("yahoo_http_429", cooldown_s=DEFAULT_COOLDOWN_S)
+    if resp.status_code != 200:
+        raise SearchBackendError(f"yahoo_http_{resp.status_code}")
+    return parse_yahoo_html(resp.text)[: max(1, min(10, int(max_results)))]
+
+
+class _So360HTMLParser(HTMLParser):
+    """Parse 360 Search (``so.com``) HTML organic result items."""
+
+    _SKIP_TAGS = frozenset({"script", "style", "noscript", "svg", "template"})
+    _SNIPPET_CLASSES = frozenset({"res-desc", "g-ellipsis", "res-rich-desc"})
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.results: list[dict[str, Any]] = []
+        self._skip_depth = 0
+        self._in_li = False
+        self._li_depth = 0
+        self._in_h3 = False
+        self._in_title_a = False
+        self._in_snippet = False
+        self._snippet_tag = ""
+        self._snippet_depth = 0
+        self._in_cite = False
+        self._cur_url = ""
+        self._cur_title: list[str] = []
+        self._cur_snippet: list[str] = []
+        self._cur_fallback: list[str] = []
+
+    @staticmethod
+    def _is_valid_result_url(url: str) -> bool:
+        if not url:
+            return False
+        parts = urlsplit(url)
+        host = (parts.hostname or "").lower()
+        if host.endswith("so.com") and parts.path.startswith("/link"):
+            return False
+        try:
+            validate_public_url(url)
+        except SSRFBlockedError:
+            return False
+        return True
+
+    def _flush_item(self) -> None:
+        title = " ".join("".join(self._cur_title).split())
+        snippet = " ".join("".join(self._cur_snippet).split())
+        if not snippet:
+            snippet = " ".join("".join(self._cur_fallback).split())[:300]
+        url = self._cur_url
+        if url and title and self._is_valid_result_url(url):
+            self.results.append(
+                {
+                    "title": title,
+                    "url": url,
+                    "snippet": snippet or title,
+                    "published_at": None,
+                }
+            )
+        self._in_li = False
+        self._li_depth = 0
+        self._in_h3 = False
+        self._in_title_a = False
+        self._in_snippet = False
+        self._snippet_tag = ""
+        self._snippet_depth = 0
+        self._in_cite = False
+        self._cur_url = ""
+        self._cur_title = []
+        self._cur_snippet = []
+        self._cur_fallback = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        t = tag.lower()
+        if t in self._SKIP_TAGS:
+            self._skip_depth += 1
+            return
+        if self._skip_depth > 0:
+            return
+
+        attr_map = {k.lower(): (v or "") for k, v in attrs}
+        cls_tokens = set(attr_map.get("class", "").split())
+
+        if not self._in_li:
+            if t == "li" and "res-list" in cls_tokens:
+                self._in_li = True
+                self._li_depth = 1
+                self._in_h3 = False
+                self._in_title_a = False
+                self._in_snippet = False
+                self._snippet_tag = ""
+                self._snippet_depth = 0
+                self._in_cite = False
+                self._cur_url = ""
+                self._cur_title = []
+                self._cur_snippet = []
+                self._cur_fallback = []
+            return
+
+        if t == "li":
+            self._li_depth += 1
+        elif t == "h3" and ("res-title" in cls_tokens or not cls_tokens):
+            self._in_h3 = True
+        elif t == "a" and self._in_h3:
+            self._in_title_a = True
+            mdurl = html_lib.unescape(attr_map.get("data-mdurl", "").strip())
+            href = html_lib.unescape(attr_map.get("href", "").strip())
+            if not self._cur_url:
+                self._cur_url = mdurl or href
+        elif t == "cite" or "res-linkinfo" in cls_tokens:
+            self._in_cite = True
+        elif self._in_snippet and t == self._snippet_tag:
+            self._snippet_depth += 1
+        elif not self._in_snippet and t in ("p", "span", "div") and (cls_tokens & self._SNIPPET_CLASSES):
+            self._in_snippet = True
+            self._snippet_tag = t
+            self._snippet_depth = 1
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        if t in self._SKIP_TAGS and self._skip_depth > 0:
+            self._skip_depth -= 1
+            return
+        if self._skip_depth > 0 or not self._in_li:
+            return
+
+        if t == "a":
+            self._in_title_a = False
+        elif t == "h3":
+            self._in_h3 = False
+        elif t == "cite":
+            self._in_cite = False
+        elif self._in_snippet and t == self._snippet_tag:
+            self._snippet_depth -= 1
+            if self._snippet_depth <= 0:
+                self._in_snippet = False
+                self._snippet_tag = ""
+                self._snippet_depth = 0
+        elif t == "li":
+            self._li_depth -= 1
+            if self._li_depth <= 0:
+                self._flush_item()
+
+    def handle_data(self, data: str) -> None:
+        if self._skip_depth > 0 or not self._in_li or not data:
+            return
+        if self._in_title_a:
+            self._cur_title.append(data)
+        elif self._in_snippet:
+            self._cur_snippet.append(data)
+        elif not self._in_h3 and not self._in_cite:
+            self._cur_fallback.append(data)
+
+    def close(self) -> None:
+        super().close()
+        if self._in_li:
+            self._flush_item()
+
+
+def parse_so360_html(raw_html: str) -> list[dict[str, Any]]:
+    """Extract organic search result rows from 360 Search (``so.com``) HTML."""
+    parser = _So360HTMLParser()
+    parser.feed(raw_html)
+    parser.close()
+    return [dict(r) for r in parser.results]
+
+
+async def search_so360_html(
+    query: str,
+    max_results: int = 6,
+    *,
+    timeout_s: float = 15.0,
+    proxy: str = "",
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> list[dict[str, Any]]:
+    """Keyless 360 Search (``so.com``) HTML fallback backend."""
+    headers = {
+        "User-Agent": BROWSER_USER_AGENT,
+        "Accept": "text/html,application/xhtml+xml",
+        "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+    }
+    async with _make_search_client(timeout_s=timeout_s, proxy=proxy, transport=transport) as client:
+        resp = await client.get(
+            "https://www.so.com/s",
+            params={"q": query},
+            headers=headers,
+        )
+    if resp.status_code == 429:
+        raise SearchBackendError("so360_http_429", cooldown_s=DEFAULT_COOLDOWN_S)
+    if resp.status_code != 200:
+        raise SearchBackendError(f"so360_http_{resp.status_code}")
+    raw_html = resp.text
+    rows = parse_so360_html(raw_html)
+    lowered = raw_html.lower()
+    if not rows and ("antispider" in lowered or "安全验证" in raw_html or "请输入验证码" in raw_html):
+        raise SearchBackendError("so360_bot_challenge", cooldown_s=DEFAULT_COOLDOWN_S)
+    return rows[: max(1, min(10, int(max_results)))]
 
 
 def _normalize_search_rows(
@@ -879,12 +1291,25 @@ def register_web_tools(
     config: HarnessConfig,
     search_backends: dict[str, SearchBackendFn] | None = None,
     fetch_backend: FetchBackendFn | None = None,
+    browser_bridge: Any | None = None,
     max_per_host: int | None = None,
 ) -> None:
     """Register parallel SSRF-safe ``web_search`` and ``web_fetch`` tools."""
     effective_max_per_host = max_per_host if max_per_host is not None else config.web_search.max_per_host
     limiter = PerHostLimiter(max_per_host=effective_max_per_host)
     ws_cfg = config.web_search
+
+    effective_bridge = browser_bridge
+    if effective_bridge is None and ws_cfg.browser_enabled and search_backends is None:
+        from .browser_bridge import LocalBrowserBridge
+
+        effective_bridge = LocalBrowserBridge(
+            profile_dir=config.data_dir / "browser-search-profile",
+            proxy=ws_cfg.proxy,
+            executable_path=ws_cfg.browser_executable,
+            idle_shutdown_s=ws_cfg.browser_idle_shutdown_s,
+            max_tabs=ws_cfg.browser_max_tabs,
+        )
 
     def _build_default_backends() -> dict[str, SearchBackendFn]:
         built: dict[str, SearchBackendFn] = {}
@@ -930,6 +1355,35 @@ def register_web_tools(
                 )
             built["searxng"] = _searxng
 
+        if effective_bridge is not None:
+            async def _edge(query: str, limit: int) -> list[dict[str, Any]]:
+                return await effective_bridge.search_bing(
+                    query,
+                    limit,
+                    timeout_s=ws_cfg.timeout_s,
+                )
+            built["edge"] = _edge
+
+        async def _yahoo(query: str, limit: int) -> list[dict[str, Any]]:
+            return await search_yahoo_html(
+                query,
+                limit,
+                timeout_s=ws_cfg.timeout_s,
+                proxy=ws_cfg.proxy,
+            )
+
+        built["yahoo"] = _yahoo
+
+        async def _so360(query: str, limit: int) -> list[dict[str, Any]]:
+            return await search_so360_html(
+                query,
+                limit,
+                timeout_s=ws_cfg.timeout_s,
+                proxy=ws_cfg.proxy,
+            )
+
+        built["so360"] = _so360
+
         async def _ddg(query: str, limit: int) -> list[dict[str, Any]]:
             return await search_duckduckgo_html(
                 query,
@@ -942,13 +1396,14 @@ def register_web_tools(
         return built
 
     backends = dict(search_backends) if search_backends is not None else _build_default_backends()
+    cooldown_until: dict[str, float] = {}
 
     def _ordered_engines(requested: str) -> list[str]:
         req = (requested or "auto").strip().lower()
         if req != "auto" and req in backends:
             return [req]
         pref = (ws_cfg.provider or "auto").strip().lower()
-        default_order = ["tavily", "exa", "searxng", "duckduckgo"]
+        default_order = ["tavily", "exa", "searxng", "edge", "yahoo", "so360", "duckduckgo"]
         if pref != "auto" and pref in default_order:
             preferred_order = [pref] + [e for e in default_order if e != pref]
         else:
@@ -994,10 +1449,18 @@ def register_web_tools(
 
         max_results = max(1, min(10, int(args.get("max_results") or 6)))
         engine = str(args.get("engine") or "auto").strip().lower()
-        engines_to_try = _ordered_engines(engine)
-        errors: list[dict[str, str]] = []
+        base_order = _ordered_engines(engine)
+        if engine == "auto":
+            now_mono = time.monotonic()
+            active_order = [e for e in base_order if cooldown_until.get(e, 0.0) <= now_mono]
+            engines_to_try = active_order if active_order else base_order
+        else:
+            engines_to_try = base_order
 
-        for eng in engines_to_try:
+        errors: list[dict[str, str]] = []
+        used_fallback = False
+
+        for idx, eng in enumerate(engines_to_try):
             fn = backends[eng]
             sem = limiter.semaphore_for(f"search:{eng}")
             try:
@@ -1005,6 +1468,14 @@ def register_web_tools(
                     raw_rows = await fn(query, max_results)
                 results = _normalize_search_rows(raw_rows, engine_name=eng, max_results=max_results)
                 if results:
+                    cooldown_until.pop(eng, None)
+                    if idx > 0 or used_fallback:
+                        logger.info(
+                            "web_search succeeded via fallback engine=%s count=%d query_len=%d",
+                            eng,
+                            len(results),
+                            len(query),
+                        )
                     return ToolExecutionResult(
                         tool_call_id="",
                         name="web_search",
@@ -1021,11 +1492,28 @@ def register_web_tools(
                         is_error=False,
                     )
                 errors.append({"engine": eng, "error": "empty_results"})
+                logger.warning("web_search backend=%s returned empty_results", eng)
+                used_fallback = True
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                code = getattr(exc, "code", None) or type(exc).__name__
-                errors.append({"engine": eng, "error": str(code)})
+                code = str(getattr(exc, "code", None) or type(exc).__name__)
+                cooldown_s = float(getattr(exc, "cooldown_s", 0.0) or 0.0)
+                if cooldown_s > 0.0:
+                    cooldown_until[eng] = time.monotonic() + cooldown_s
+                logger.warning(
+                    "web_search backend=%s failed code=%s cooldown=%ss",
+                    eng,
+                    code,
+                    int(cooldown_s),
+                )
+                errors.append({"engine": eng, "error": code})
+                used_fallback = True
+
+        if engine == "auto":
+            for eng in base_order:
+                if eng not in engines_to_try:
+                    errors.append({"engine": eng, "error": "cooldown_skipped"})
 
         return ToolExecutionResult(
             tool_call_id="",
@@ -1057,7 +1545,7 @@ def register_web_tools(
                     "max_results": {"type": "integer", "minimum": 1, "maximum": 10, "description": "返回条数（默认6）"},
                     "engine": {
                         "type": "string",
-                        "enum": ["auto", "tavily", "exa", "searxng", "duckduckgo"],
+                        "enum": ["auto", "edge", "tavily", "exa", "searxng", "yahoo", "so360", "duckduckgo"],
                         "description": "可选：指定搜索引擎（默认 auto）",
                     },
                 },
@@ -1082,6 +1570,11 @@ def register_web_tools(
         del ctx
         raw_url = str(args.get("url") or "").strip()
         max_chars = max(500, min(16000, int(args.get("max_chars") or 8000)))
+        raw_render_js = args.get("render_js", False)
+        render_js = (
+            raw_render_js is True
+            or (isinstance(raw_render_js, str) and raw_render_js.strip().lower() in {"1", "true", "yes"})
+        )
         try:
             validated_url = validate_public_url(raw_url)
         except Exception as exc:
@@ -1103,10 +1596,45 @@ def register_web_tools(
 
         host = (urlsplit(validated_url).hostname or "").lower()
         sem = limiter.semaphore_for(f"host:{host}")
-        fetcher = fetch_backend or _default_fetch
+        use_bridge_render = render_js and effective_bridge is not None and fetch_backend is None
+        render_timeout = min(25.0, max(ws_cfg.timeout_s, 15.0))
         try:
             async with sem:
-                doc = await fetcher(validated_url, max_chars)
+                if use_bridge_render:
+                    doc = await effective_bridge.render_page(
+                        validated_url,
+                        max_chars=max_chars,
+                        timeout_s=render_timeout,
+                    )
+                else:
+                    fetcher = fetch_backend or _default_fetch
+                    doc = await fetcher(validated_url, max_chars)
+                    if (
+                        not render_js
+                        and effective_bridge is not None
+                        and fetch_backend is None
+                    ):
+                        raw_content = str(doc.get("content") or "").strip()
+                        low_content = raw_content.lower()
+                        if len(raw_content) < 400 and any(
+                            marker in low_content
+                            for marker in (
+                                "enable javascript",
+                                "javascript is required",
+                                "please turn javascript on",
+                                "you need to enable javascript",
+                            )
+                        ):
+                            try:
+                                doc = await effective_bridge.render_page(
+                                    validated_url,
+                                    max_chars=max_chars,
+                                    timeout_s=render_timeout,
+                                )
+                            except asyncio.CancelledError:
+                                raise
+                            except Exception as exc:
+                                logger.debug("Auto JS-render fallback skipped for %s: %s", validated_url, exc)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -1126,21 +1654,21 @@ def register_web_tools(
                 is_error=True,
             )
 
+        out_payload: dict[str, Any] = {
+            "ok": True,
+            "url": doc.get("url") or validated_url,
+            "title": str(doc.get("title") or ""),
+            "content": str(doc.get("content") or "")[:max_chars],
+            "links": list(doc.get("links") or [])[:12],
+            "truncated": bool(doc.get("truncated", False)),
+            "fetched_at": doc.get("fetched_at"),
+        }
+        if doc.get("rendered_js"):
+            out_payload["rendered_js"] = True
         return ToolExecutionResult(
             tool_call_id="",
             name="web_fetch",
-            output=json.dumps(
-                {
-                    "ok": True,
-                    "url": doc.get("url") or validated_url,
-                    "title": str(doc.get("title") or ""),
-                    "content": str(doc.get("content") or "")[:max_chars],
-                    "links": list(doc.get("links") or [])[:12],
-                    "truncated": bool(doc.get("truncated", False)),
-                    "fetched_at": doc.get("fetched_at"),
-                },
-                ensure_ascii=False,
-            ),
+            output=json.dumps(out_payload, ensure_ascii=False),
             is_error=False,
         )
 
@@ -1155,6 +1683,7 @@ def register_web_tools(
                 "properties": {
                     "url": {"type": "string", "description": "公开 HTTP(S) 网页地址"},
                     "max_chars": {"type": "integer", "minimum": 500, "maximum": 16000, "description": "最多返回正文字符数（默认8000）"},
+                    "render_js": {"type": "boolean", "description": "可选：是否使用隔离本地浏览器渲染动态 JS 页面（默认 false）"},
                 },
                 "required": ["url"],
             },

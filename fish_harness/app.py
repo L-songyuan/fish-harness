@@ -38,7 +38,7 @@ from fish_harness.store.emoji_store import EmojiStore
 from fish_harness.store.events import SessionEventStore
 from fish_harness.store.memory import MemoryEngine
 from fish_harness.store.tool_results import ToolResultStore
-from fish_harness.tools import ToolRegistry, build_default_tool_registry
+from fish_harness.tools import LocalBrowserBridge, ToolRegistry, build_default_tool_registry
 from fish_harness.types import (
     BubbleSpec,
     DeliveryReceipt,
@@ -145,6 +145,16 @@ class FishHarnessApp:
             )
 
         # 6. Frozen Static ToolRegistry
+        self.browser_bridge: LocalBrowserBridge | None = None
+        if tool_registry is None and self.config.web_search.browser_enabled:
+            self.browser_bridge = LocalBrowserBridge(
+                profile_dir=self.config.data_dir / "browser-search-profile",
+                proxy=self.config.web_search.proxy,
+                executable_path=self.config.web_search.browser_executable,
+                idle_shutdown_s=self.config.web_search.browser_idle_shutdown_s,
+                max_tabs=self.config.web_search.browser_max_tabs,
+            )
+
         if tool_registry is not None:
             self.tool_registry: ToolRegistry = tool_registry
         else:
@@ -165,6 +175,8 @@ class FishHarnessApp:
                 registry_kwargs["scheduler"] = self.scheduler
             if "scheduler_provider_key" in reg_params:
                 registry_kwargs["scheduler_provider_key"] = self.config.image_gen_scheduler_key
+            if "browser_bridge" in reg_params and self.browser_bridge is not None:
+                registry_kwargs["browser_bridge"] = self.browser_bridge
             self.tool_registry = build_default_tool_registry(**registry_kwargs)
 
         # 7. Unified Single-Brain AgentLoop & SQ/EQ SessionManager
@@ -737,6 +749,10 @@ class FishHarnessApp:
         if self._owns_embedding_client and self.embedding_client is not None and hasattr(self.embedding_client, "aclose"):
             with contextlib.suppress(Exception):
                 await self.embedding_client.aclose()
+
+        if self.browser_bridge is not None:
+            with contextlib.suppress(Exception):
+                await self.browser_bridge.close()
 
         with contextlib.suppress(Exception):
             self.db.close()

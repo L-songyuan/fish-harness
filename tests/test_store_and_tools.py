@@ -19,7 +19,7 @@ import numpy as np
 import pytest
 from PIL import Image, PngImagePlugin
 
-from fish_harness.config import HarnessConfig
+from fish_harness.config import HarnessConfig, WebSearchConfig
 from fish_harness.engine.surface import SurfaceBuilder
 from fish_harness.importers.maibot import migrate_from_maibot
 from fish_harness.store import (
@@ -34,18 +34,25 @@ from fish_harness.store import (
 from fish_harness.tools import (
     ImageGenerationError,
     SSRFBlockedError,
+    SearchBackendError,
     ToolRegistry,
     build_default_tool_registry,
     extract_readable_html,
     fetch_public_url,
+    find_local_browser_executable,
     generate_openai_compatible_image,
     parse_duckduckgo_html,
+    parse_so360_html,
+    parse_yahoo_html,
     search_duckduckgo_html,
     search_exa,
     search_searxng,
+    search_so360_html,
     search_tavily,
+    search_yahoo_html,
     synthesize_mimo_wav,
     synthesize_openai_speech,
+    unwrap_bing_url,
     validate_pcm_wav,
     validate_public_url,
 )
@@ -1717,3 +1724,349 @@ async def test_generate_image_acl_in_batch_reason_and_cancel_cleanup(tmp_path: P
         assert len(rows) == 1
         assert rows[0]["status"] == "failed"
         assert rows[0]["error"] == "cancelled"
+
+
+@pytest.mark.asyncio
+async def test_yahoo_and_so360_search_parsers_retries_and_bot_challenge() -> None:
+    yahoo_html = """
+    <html><body>
+      <div class="dd algo ad">
+        <a data-matarget="algo" href="https://ads.example.com/ad"><h3>Sponsored Ad</h3></a>
+        <div class="compText"><p>Ad text</p></div>
+      </div>
+      <div class="dd algo algo-sr">
+        <div class="compTitle">
+          <a data-matarget="algo" href="https://rd.search.yahoo.com/_ylt=1/RU=http%3A%2F%2F127.0.0.1%2Fadmin/RK=0">
+            <div>127.0.0.1</div>
+            <h3>Private SSRF</h3>
+          </a>
+        </div>
+        <div class="compText"><p>Should be blocked</p></div>
+      </div>
+      <div class="dd fst algo algo-sr">
+        <div class="compTitle">
+          <a data-matarget="algo" href="https://rd.search.yahoo.com/_ylt=2/RU=https%3A%2F%2Fantigravity.google%2Fdocs%2Fcontext/RK=0">
+            <div>antigravity.google › docs</div>
+            <h3>Context windows | Google Antigravity</h3>
+          </a>
+        </div>
+        <div class="compText"><p>Learn how <b>tokens</b> and context windows work.</p></div>
+      </div>
+    </body></html>
+    """
+    parsed_y = parse_yahoo_html(yahoo_html)
+    assert len(parsed_y) == 1
+    assert parsed_y[0]["url"] == "https://antigravity.google/docs/context"
+    assert parsed_y[0]["title"] == "Context windows | Google Antigravity"
+    assert "antigravity.google › docs" not in parsed_y[0]["title"]
+    assert "Learn how tokens" in parsed_y[0]["snippet"]
+
+    yahoo_calls = {"n": 0}
+
+    def yahoo_handler(req: httpx.Request) -> httpx.Response:
+        del req
+        yahoo_calls["n"] += 1
+        if yahoo_calls["n"] == 1:
+            return httpx.Response(500, text="temporary error")
+        return httpx.Response(200, text=yahoo_html)
+
+    y_rows = await search_yahoo_html(
+        "antigravity context",
+        4,
+        transport=httpx.MockTransport(yahoo_handler),
+    )
+    assert yahoo_calls["n"] == 2
+    assert len(y_rows) == 1 and y_rows[0]["url"] == "https://antigravity.google/docs/context"
+
+    so360_html = """
+    <html><body>
+      <ul>
+        <li class="res-list">
+          <style>.ads{display:none}</style>
+          <script>var x=1;</script>
+          <h3 class="res-title">
+            <a href="https://www.so.com/link?m=opaque1" data-mdurl="http://192.168.1.1/login">Router Admin</a>
+          </h3>
+          <p class="res-desc">Private IP blocked</p>
+        </li>
+        <li class="res-list" data-result-type="richsum">
+          <h3 class="res-title">
+            <a href="https://www.so.com/link?m=opaque2" data-mdurl="https://docs.python.org/3.13/">Python <em>3.13</em> Docs</a>
+          </h3>
+          <div class="res-rich">
+            <p class="res-desc">Official Python 3.13 release documentation.</p>
+          </div>
+        </li>
+      </ul>
+    </body></html>
+    """
+    parsed_so = parse_so360_html(so360_html)
+    assert len(parsed_so) == 1
+    assert parsed_so[0]["url"] == "https://docs.python.org/3.13/"
+    assert parsed_so[0]["title"] == "Python 3.13 Docs"
+    assert ".ads" not in parsed_so[0]["snippet"]
+    assert "Official Python 3.13" in parsed_so[0]["snippet"]
+
+    so_rows = await search_so360_html(
+        "python 3.13",
+        4,
+        transport=httpx.MockTransport(lambda _req: httpx.Response(200, text=so360_html)),
+    )
+    assert len(so_rows) == 1 and so_rows[0]["url"] == "https://docs.python.org/3.13/"
+
+    with pytest.raises(SearchBackendError) as so_exc:
+        await search_so360_html(
+            "python",
+            4,
+            transport=httpx.MockTransport(lambda _req: httpx.Response(200, text="<html>antispider 安全验证</html>")),
+        )
+    assert so_exc.value.code == "so360_bot_challenge"
+    assert so_exc.value.cooldown_s > 0
+
+    with pytest.raises(SearchBackendError) as ddg_exc:
+        await search_duckduckgo_html(
+            "python",
+            4,
+            transport=httpx.MockTransport(lambda _req: httpx.Response(202, text="bots use DuckDuckGo too")),
+        )
+    assert ddg_exc.value.code == "duckduckgo_bot_challenge"
+    assert ddg_exc.value.cooldown_s > 0
+
+
+@pytest.mark.asyncio
+async def test_web_search_fallback_cooldown_and_error_codes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import fish_harness.tools.builtin_web as builtin_web
+
+    cfg = _make_config(tmp_path)
+    calls: list[str] = []
+
+    async def fake_exa_mcp(query: str, max_results: int, **_kwargs: Any) -> list[dict[str, Any]]:
+        del query, max_results
+        calls.append("exa")
+        raise SearchBackendError("exa_mcp_http_429", cooldown_s=300.0)
+
+    async def fake_yahoo(query: str, max_results: int, **_kwargs: Any) -> list[dict[str, Any]]:
+        del max_results
+        calls.append("yahoo")
+        return [{"title": f"Yahoo hit: {query}", "url": "https://example.org/y", "snippet": "Yahoo snippet"}]
+
+    async def fake_so360(query: str, max_results: int, **_kwargs: Any) -> list[dict[str, Any]]:
+        del query, max_results
+        calls.append("so360")
+        return [{"title": "360 hit", "url": "https://example.org/so", "snippet": "360 snippet"}]
+
+    async def fake_ddg(query: str, max_results: int, **_kwargs: Any) -> list[dict[str, Any]]:
+        del query, max_results
+        calls.append("duckduckgo")
+        raise SearchBackendError("duckduckgo_bot_challenge", cooldown_s=300.0)
+
+    monkeypatch.setattr(builtin_web, "search_exa_mcp", fake_exa_mcp)
+    monkeypatch.setattr(builtin_web, "search_yahoo_html", fake_yahoo)
+    monkeypatch.setattr(builtin_web, "search_so360_html", fake_so360)
+    monkeypatch.setattr(builtin_web, "search_duckduckgo_html", fake_ddg)
+
+    with HarnessDB(tmp_path / "ws_fb.db") as db:
+        reg = build_default_tool_registry(
+            config=cfg,
+            db=db,
+            memory_engine=MemoryEngine(db),
+            emoji_store=EmojiStore(db, tmp_path / "emojis"),
+            tool_result_store=ToolResultStore(db),
+            freeze=True,
+        )
+        ctx = _make_ctx(inbound=[_inbound(msg_id="m_ws_1", text="搜一下")], outbound_enabled=False)
+
+        # Call 1: exa hits 429 cooldown -> falls back to yahoo and succeeds.
+        r1 = await reg.execute(
+            LLMToolCall(id="ws1", name="web_search", arguments=json.dumps({"query": "Antigravity context"})),
+            ctx,
+        )
+        assert not r1.is_error
+        p1 = json.loads(r1.output)
+        assert p1["ok"] is True and p1["engine"] == "yahoo"
+        assert calls == ["exa", "yahoo"]
+
+        # Call 2: exa is cooled down -> skipped cleanly (0 calls to exa!), goes straight to yahoo.
+        calls.clear()
+        r2 = await reg.execute(
+            LLMToolCall(id="ws2", name="web_search", arguments=json.dumps({"query": "Gemini 1M"})),
+            ctx,
+        )
+        assert not r2.is_error
+        p2 = json.loads(r2.output)
+        assert p2["ok"] is True and p2["engine"] == "yahoo"
+        assert calls == ["yahoo"]
+
+        # All engines failing surfaces exact error codes instead of generic "RuntimeError".
+        async def fail_yahoo(*_a: Any, **_kw: Any) -> list[dict[str, Any]]:
+            calls.append("yahoo")
+            raise SearchBackendError("yahoo_http_503")
+
+        async def fail_so360(*_a: Any, **_kw: Any) -> list[dict[str, Any]]:
+            calls.append("so360")
+            raise SearchBackendError("so360_bot_challenge", cooldown_s=300.0)
+
+        monkeypatch.setattr(builtin_web, "search_yahoo_html", fail_yahoo)
+        monkeypatch.setattr(builtin_web, "search_so360_html", fail_so360)
+        calls.clear()
+        r3 = await reg.execute(
+            LLMToolCall(id="ws3", name="web_search", arguments=json.dumps({"query": "failure codes"})),
+            ctx,
+        )
+        assert r3.is_error is True
+        p3 = json.loads(r3.output)
+        assert p3["error"] == "search_failed_all_engines"
+        attempt_map = {a["engine"]: a["error"] for a in p3["attempts"]}
+        assert attempt_map["yahoo"] == "yahoo_http_503"
+        assert attempt_map["so360"] == "so360_bot_challenge"
+        assert attempt_map["duckduckgo"] == "duckduckgo_bot_challenge"
+        assert attempt_map["exa"] == "cooldown_skipped"
+
+
+def test_browser_bridge_unwrap_bing_url_and_executable_discovery(tmp_path: Path) -> None:
+    encoded = base64.urlsafe_b64encode(b"https://antigravity.google/docs/learn/context-and-tokens/").decode("ascii").rstrip("=")
+    tracked = f"https://www.bing.com/ck/a?!&&p=abc&u=a1{encoded}&ntb=1"
+    assert unwrap_bing_url(tracked) == "https://antigravity.google/docs/learn/context-and-tokens/"
+
+    invalid_b64 = "https://www.bing.com/ck/a?!&&u=a1%%%bad%%%"
+    assert unwrap_bing_url(invalid_b64) == invalid_b64
+
+    direct = "https://docs.python.org/3/"
+    assert unwrap_bing_url(direct) == direct
+
+    fake_exe = tmp_path / "msedge.exe"
+    fake_exe.write_bytes(b"stub")
+    assert find_local_browser_executable(str(fake_exe)) == fake_exe
+    assert find_local_browser_executable(str(tmp_path / "missing_edge.exe")) is None
+
+
+@pytest.mark.asyncio
+async def test_edge_browser_bridge_search_priority_fallback_and_render_js(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import fish_harness.tools.builtin_web as builtin_web
+
+    calls: list[str] = []
+    render_calls: list[str] = []
+    edge_state = {"fail": False}
+
+    class FakeBrowserBridge:
+        async def search_bing(self, query: str, max_results: int = 6, *, timeout_s: float = 15.0) -> list[dict[str, Any]]:
+            del max_results, timeout_s
+            calls.append("edge")
+            if edge_state["fail"]:
+                raise SearchBackendError("edge_bot_challenge", cooldown_s=300.0)
+            return [{"title": f"Edge result: {query}", "url": "https://antigravity.google/docs/", "snippet": "Rendered via Edge"}]
+
+        async def render_page(self, url: str, max_chars: int = 8000, *, timeout_s: float = 20.0) -> dict[str, Any]:
+            del max_chars, timeout_s
+            render_calls.append(url)
+            return {
+                "url": url,
+                "title": "SPA App",
+                "content": "Rendered dynamic JS content",
+                "links": ["https://spa.example.org/docs"],
+                "truncated": False,
+                "fetched_at": 1.0,
+                "rendered_js": True,
+            }
+
+    async def fake_exa_mcp(query: str, max_results: int, **_kwargs: Any) -> list[dict[str, Any]]:
+        del query, max_results
+        calls.append("exa")
+        raise SearchBackendError("exa_mcp_http_429", cooldown_s=300.0)
+
+    async def fake_yahoo(query: str, max_results: int, **_kwargs: Any) -> list[dict[str, Any]]:
+        del max_results
+        calls.append("yahoo")
+        return [{"title": f"Yahoo fallback: {query}", "url": "https://example.org/y", "snippet": "Yahoo snippet"}]
+
+    async def fake_so360(query: str, max_results: int, **_kwargs: Any) -> list[dict[str, Any]]:
+        del query, max_results
+        calls.append("so360")
+        raise SearchBackendError("so360_bot_challenge", cooldown_s=300.0)
+
+    async def fake_ddg(query: str, max_results: int, **_kwargs: Any) -> list[dict[str, Any]]:
+        del query, max_results
+        calls.append("duckduckgo")
+        raise SearchBackendError("duckduckgo_bot_challenge", cooldown_s=300.0)
+
+    monkeypatch.setattr(builtin_web, "search_exa_mcp", fake_exa_mcp)
+    monkeypatch.setattr(builtin_web, "search_yahoo_html", fake_yahoo)
+    monkeypatch.setattr(builtin_web, "search_so360_html", fake_so360)
+    monkeypatch.setattr(builtin_web, "search_duckduckgo_html", fake_ddg)
+
+    cfg = HarnessConfig(
+        data_dir=tmp_path / "data_edge",
+        web_search=WebSearchConfig(enabled=True, provider="edge", browser_enabled=True),
+    )
+    cfg.ensure_runtime_dirs()
+
+    with HarnessDB(cfg.db_path) as db:
+        reg = build_default_tool_registry(
+            config=cfg,
+            db=db,
+            memory_engine=MemoryEngine(db),
+            emoji_store=EmojiStore(db, cfg.emoji_dir),
+            tool_result_store=ToolResultStore(db),
+            browser_bridge=FakeBrowserBridge(),
+            freeze=True,
+        )
+        ctx = _make_ctx(inbound=[_inbound(msg_id="m_edge_1", text="搜一下")], outbound_enabled=False)
+
+        # 1. provider="edge" prioritizes edge first when healthy.
+        r1 = await reg.execute(
+            LLMToolCall(id="e1", name="web_search", arguments=json.dumps({"query": "Antigravity 1M"})),
+            ctx,
+        )
+        assert not r1.is_error
+        p1 = json.loads(r1.output)
+        assert p1["ok"] is True and p1["engine"] == "edge"
+        assert calls == ["edge"]
+
+        # 2. When edge and exa hit cooldown errors, falls back to yahoo and cools down both.
+        edge_state["fail"] = True
+        calls.clear()
+        r2 = await reg.execute(
+            LLMToolCall(id="e2", name="web_search", arguments=json.dumps({"query": "Gemini 4"})),
+            ctx,
+        )
+        assert not r2.is_error
+        p2 = json.loads(r2.output)
+        assert p2["ok"] is True and p2["engine"] == "yahoo"
+        assert calls == ["edge", "exa", "yahoo"]
+
+        # 3. Cooled-down edge and exa are skipped on the following auto call (0 calls to either).
+        calls.clear()
+        r3 = await reg.execute(
+            LLMToolCall(id="e3", name="web_search", arguments=json.dumps({"query": "Python 3.13"})),
+            ctx,
+        )
+        assert not r3.is_error
+        p3 = json.loads(r3.output)
+        assert p3["ok"] is True and p3["engine"] == "yahoo"
+        assert calls == ["yahoo"]
+
+        # 4. web_fetch(render_js=True) routes to bridge.render_page for public URLs.
+        f1 = await reg.execute(
+            LLMToolCall(id="f1", name="web_fetch", arguments=json.dumps({"url": "https://spa.example.org/app", "render_js": True})),
+            ctx,
+        )
+        assert not f1.is_error
+        fp1 = json.loads(f1.output)
+        assert fp1["ok"] is True and fp1["rendered_js"] is True and "Rendered dynamic JS" in fp1["content"]
+        assert render_calls == ["https://spa.example.org/app"]
+
+        # 5. Private/loopback SSRF URL is blocked BEFORE render_page is ever invoked.
+        render_calls.clear()
+        f2 = await reg.execute(
+            LLMToolCall(id="f2", name="web_fetch", arguments=json.dumps({"url": "http://127.0.0.1/secret", "render_js": True})),
+            ctx,
+        )
+        assert f2.is_error is True
+        assert json.loads(f2.output)["error"] == "url_blocked"
+        assert render_calls == []
