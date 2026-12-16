@@ -797,10 +797,13 @@ class SessionActor:
             return
 
         now_wall = time.time()
+        # Keep passive history visible without carrying an earlier @bot into
+        # this turn's tool authorization. An active redelivery takes priority.
+        active_ids = {ev.msg_id for ev in self._pending_burst if ev.msg_id}
         passive_context = [
-            ev
+            ev.model_copy(update={"context_only": True})
             for ev in self._passive_buffer
-            if ev.timestamp <= 0 or (now_wall - ev.timestamp) <= 600.0
+            if ev.msg_id not in active_ids and (ev.timestamp <= 0 or (now_wall - ev.timestamp) <= 600.0)
         ]
         self._passive_buffer.clear()
 

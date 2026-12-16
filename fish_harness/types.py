@@ -225,6 +225,7 @@ class InboundEvent(BaseModel):
     attachments: list[MediaAttachment] = Field(default_factory=list)
     mentions_bot: bool = False
     mentioned_ids: list[str] = Field(default_factory=list)
+    context_only: bool = False  # Actor-buffered background, never proof for a tool action.
     quote: QuoteInfo | None = None
     is_forward: bool = False
     forward_preview: str | None = None

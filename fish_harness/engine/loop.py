@@ -637,6 +637,7 @@ class AgentLoop:
                     "text": ev.text[:200],
                     "attachments": len(ev.attachments),
                     "mentions_bot": ev.mentions_bot,
+                    "context_only": ev.context_only,
                 }
                 for ev in inbound_batch
             ],
@@ -674,7 +675,7 @@ class AgentLoop:
         tool_ctx = ToolContext(
             session_key=session_key,
             turn_id=turn_id,
-            inbound_batch=in_mem_batch,
+            inbound_batch=[ev for ev in in_mem_batch if not ev.context_only],
             owner_qq=self.config.owner_qq,
             bot_qq=self.config.bot_qq,
             peer_bot_ids=peer_ids,
@@ -717,6 +718,7 @@ class AgentLoop:
                 turn_ctx_text = format_turn_context(
                     session_key=session_key,
                     now_ts=started_at,
+                    trigger_reason=trigger_reason,
                     profiles=speaker_profiles,
                     exact_alias_hits=alias_hits,
                 )

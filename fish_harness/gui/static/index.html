@@ -1707,6 +1707,7 @@
           <div class="inbound-item">
             <div class="flex" style="margin-bottom:4px;">
               ${roleBadge(m.sender_role)}
+              ${m.context_only ? '<span class="badge badge-slate">仅作背景</span>' : ''}
               <strong>${esc(m.sender_name || m.sender_id)}</strong>
               <span class="mono muted" style="font-size:11px;">#${esc(m.msg_id || '')}</span>
               ${m.mentions_bot ? `<span class="badge badge-cyan">@${esc(botName)}</span>` : ''}
