@@ -136,6 +136,16 @@ ws_url = "ws://127.0.0.1:3001"  # NapCat 正向 WebSocket 地址
 outbound_enabled = false        # 默认 Shadow 模式，绝不误发消息
 ```
 
+**升级提示**　群聊默认只发送显式回复工具生成的消息。没有工具调用时，模型的普通正文可能夹带草稿。可在 `[engine]` 设置 `plain_text_fallback`。
+
+| 值 | 允许纯文本兜底的场景 |
+| --- | --- |
+| `"private"`（默认） | 仅私聊，旧配置未指定时也采用此值 |
+| `"off"` | 所有会话都要求显式回复工具 |
+| `"all"` | 群聊和私聊，适用于依赖纯文本的模型。无标记的草稿也可能被发送 |
+
+开启兜底时，含内部上下文或思考标签的正文、明确被截断或过滤的正文都会整条拦截。Traces 中的 `stay_silent_fallback_blocked` 会显示原因，不会重试或消耗群聊自主发言额度。建议先在 Sandbox 检查模型能否调用 `emit_reply`。
+
 ### 3. 配置 NapCat OneBot v11（正向 WebSocket）
 
 在 NapCat WebUI 的网络配置中新增一条 **WebSocket 服务器（Forward WS）**：

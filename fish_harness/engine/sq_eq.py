@@ -896,6 +896,7 @@ class SessionActor:
         if trigger_reason == "ambient_human_group" and outcome.action_taken in (
             "stay_silent",
             "stay_silent_empty",
+            "stay_silent_fallback_blocked",
         ):
             self._refund_ambient_ts()
 

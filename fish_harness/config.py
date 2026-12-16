@@ -443,6 +443,7 @@ class EngineConfig(BaseModel):
     compaction_keep_tokens: int = 16000
     max_tool_rounds: int = 8
     recent_image_turns_keep: int = 6
+    plain_text_fallback: Literal["off", "private", "all"] = "private"
 
     group_talk_value: float = 0.7
     group_image_auto_analyze: bool = True
@@ -510,6 +511,7 @@ _FLAT_FIELD_MAP: dict[str, tuple[str, str]] = {
     "compaction_keep_tokens": ("engine", "compaction_keep_tokens"),
     "max_tool_rounds": ("engine", "max_tool_rounds"),
     "recent_image_turns_keep": ("engine", "recent_image_turns_keep"),
+    "plain_text_fallback": ("engine", "plain_text_fallback"),
     "group_talk_value": ("engine", "group_talk_value"),
     "group_image_auto_analyze": ("engine", "group_image_auto_analyze"),
     "group_chat_paused": ("engine", "group_chat_paused"),
@@ -774,6 +776,10 @@ class HarnessConfig(BaseModel):
     @property
     def recent_image_turns_keep(self) -> int:
         return self.engine.recent_image_turns_keep
+
+    @property
+    def plain_text_fallback(self) -> Literal["off", "private", "all"]:
+        return self.engine.plain_text_fallback
 
     @property
     def group_talk_value(self) -> float:
@@ -1196,6 +1202,7 @@ compaction_trigger_tokens = 48000
 compaction_keep_tokens = 16000
 max_tool_rounds = 8
 recent_image_turns_keep = 6
+plain_text_fallback = "private"  # "off" | "private" | "all" (includes groups)
 group_talk_value = 0.7
 group_image_auto_analyze = true
 group_chat_paused = false

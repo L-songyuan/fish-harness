@@ -35,6 +35,7 @@ from fish_harness.types import (
     ToolContext,
     ToolExecutionResult,
     TurnTrace,
+    contains_internal_markup,
     strip_internal_tags,
 )
 
@@ -812,6 +813,9 @@ class AgentLoop:
                     },
                 )
 
+                if cancel_event is not None and cancel_event.is_set():
+                    raise StreamCancelledError("Turn preempted after model response")
+
                 if resp.tool_calls:
                     tool_results = await self._dispatch_tools(
                         resp.tool_calls,
@@ -903,8 +907,22 @@ class AgentLoop:
                     continue
 
                 _commit_pending_inbound()
+                # No terminal action: content can be a draft mixed with echoed input.
+                # Check the raw response, since stripping the tags keeps their body.
+                mode = self.config.plain_text_fallback
                 cleaned = strip_internal_tags(resp.content)
-                if cleaned:
+                if not cleaned:
+                    action_taken = "stay_silent_empty"
+                    break
+                if contains_internal_markup(resp.content):
+                    trace.fallback_block_reason = "internal_markup"
+                elif resp.finish_reason not in ("", "stop"):
+                    trace.fallback_block_reason = "incomplete"
+                elif mode == "off" or (mode == "private" and session_key.is_group):
+                    trace.fallback_block_reason = "policy"
+                if trace.fallback_block_reason:
+                    action_taken = "stay_silent_fallback_blocked"
+                else:
                     self.event_store.append(
                         SessionEvent(
                             session_key=session_key,
@@ -923,10 +941,6 @@ class AgentLoop:
                     )
                     action_taken = "emit_reply_fallback"
                     bubbles = _split_fallback_bubbles(cleaned)
-                else:
-                    # Fail-closed on empty/tag-only output without appending an empty assistant_turn.
-                    action_taken = "stay_silent_empty"
-                    bubbles = []
                 break
             else:
                 action_taken = "max_rounds_stopped"
