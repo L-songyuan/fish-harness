@@ -256,6 +256,40 @@ def _externalize_inbound_batch(
     return in_mem_events, persisted_dicts
 
 
+def _collect_recent_media_attachments(
+    events: Sequence[SessionEvent],
+    *,
+    max_batches: int = 25,
+) -> list[MediaAttachment]:
+    """Scan the last ~25 inbound_batch events for media attachment metadata (newest first, zero disk I/O)."""
+    inbound_events = [ev for ev in events if ev.kind == "inbound_batch"]
+    recent: list[MediaAttachment] = []
+    seen_ids: set[str] = set()
+    for se in reversed(inbound_events[-max_batches:]):
+        raw_events = se.payload.get("events") or []
+        for raw_ev in reversed(raw_events):
+            if isinstance(raw_ev, InboundEvent):
+                raw_atts = raw_ev.attachments
+            elif isinstance(raw_ev, dict):
+                raw_atts = raw_ev.get("attachments") or []
+            else:
+                continue
+            for raw_att in reversed(raw_atts):
+                try:
+                    att = (
+                        raw_att
+                        if isinstance(raw_att, MediaAttachment)
+                        else MediaAttachment.model_validate(raw_att)
+                    )
+                except Exception:
+                    continue
+                if att.media_id in seen_ids:
+                    continue
+                seen_ids.add(att.media_id)
+                recent.append(att)
+    return recent
+
+
 def _split_fallback_bubbles(cleaned: str, *, max_bubbles: int = 3) -> list[BubbleSpec]:
     """Split plain-text fallback output on paragraph/newline breaks into 1-3 concise bubbles."""
     if not cleaned:
@@ -646,7 +680,10 @@ class AgentLoop:
             outbound_enabled=effective_outbound,
             trace_id=trace_id,
             peer_bot_msg_ids=known_peer_msgs,
-            extra={"shown_emoji_ids": shown_emoji_ids},
+            extra={
+                "shown_emoji_ids": shown_emoji_ids,
+                "recent_media_attachments": [],
+            },
         )
 
         bubbles: list[BubbleSpec] = []
@@ -704,6 +741,10 @@ class AgentLoop:
                 )
 
             base_events = self.event_store.list_events(session_key)
+            tool_ctx.extra["recent_media_attachments"] = _collect_recent_media_attachments(
+                base_events,
+                max_batches=25,
+            )
             base_compactions = self.event_store.list_compactions(session_key)
             current_turn_first_seq = (base_events[-1].seq + 1) if base_events else 1
             preview_events = list(base_events)

@@ -44,6 +44,7 @@ from fish_harness.onebot.media import (
     MediaResolver,
     NormalizedImage,
     normalize_image_for_storage,
+    slice_long_image,
 )
 from fish_harness.onebot.qq_face_map import describe_qq_face
 
@@ -478,13 +479,13 @@ class OneBotInboundCodec:
                 continue
 
             if seg_type == "image":
-                att, fallback_label = await self._decode_image_segment(
+                atts, fallback_label = await self._decode_image_segment(
                     seg_data,
                     msg_id=msg_id,
                     seg_index=idx,
                 )
-                if att is not None:
-                    attachments.append(att)
+                if atts:
+                    attachments.extend(atts)
                 elif fallback_label:
                     text_parts.append(fallback_label)
                 continue
@@ -684,7 +685,7 @@ class OneBotInboundCodec:
         *,
         msg_id: str,
         seg_index: int,
-    ) -> Tuple[Optional[MediaAttachment], str]:
+    ) -> Tuple[List[MediaAttachment], str]:
         is_sticker = _is_sticker_image_segment(data)
         summary = _clean_text(data.get("summary"))
         url = _clean_text(data.get("url")) or None
@@ -692,7 +693,7 @@ class OneBotInboundCodec:
 
         if raw_bytes is None:
             fallback = summary or ("[动画表情]" if is_sticker else "[图片]")
-            return None, fallback
+            return [], fallback
 
         try:
             norm: NormalizedImage = await asyncio.to_thread(
@@ -702,7 +703,7 @@ class OneBotInboundCodec:
             )
         except ValueError as exc:
             self._logger.warning("Failed to normalize inbound image msg=%s: %s", msg_id, exc)
-            return None, summary or "[图片]"
+            return [], summary or "[图片]"
 
         kind: MediaKind
         if norm.animated and norm.storyboard is not None:
@@ -712,7 +713,87 @@ class OneBotInboundCodec:
         else:
             kind = "image"
 
+        base_media_id = f"{msg_id}_img_{seg_index}_{norm.sha256[:8]}"
         storage_local_path = await self._maybe_cache_media(norm.storage_bytes, norm.sha256, norm.mime_type)
+
+        # Smart auto-overlap tiling for static long vertical / wide horizontal images.
+        if kind == "image" and not norm.animated:
+            try:
+                slice_result = await asyncio.to_thread(slice_long_image, norm.storage_bytes)
+            except ValueError as exc:
+                self._logger.warning("Failed to slice long image msg=%s: %s", msg_id, exc)
+                slice_result = None
+
+            if slice_result is not None and len(slice_result.tiles) >= 2:
+                tile_attachments: List[MediaAttachment] = []
+                axis_label = "y" if slice_result.orientation == "vertical" else "x"
+                omitted_desc = ", ".join(
+                    f"{axis_label}={lo}..{hi}" for lo, hi in slice_result.omitted_ranges
+                )
+                for tile_pos, tile in enumerate(slice_result.tiles):
+                    tile_local_path = await self._maybe_cache_media(
+                        tile.vision_bytes,
+                        f"{norm.sha256}_tile_{tile.index}_vision",
+                        tile.mime_type,
+                    )
+                    tile_b64 = base64.b64encode(tile.vision_bytes).decode("ascii")
+                    tile_sha256 = hashlib.sha256(tile.vision_bytes).hexdigest()
+                    tile_media_id = f"{base_media_id}_tile_{tile.index}"
+                    box_desc = (
+                        f"y={tile.box[1]}..{tile.box[3]}"
+                        if slice_result.orientation == "vertical"
+                        else f"x={tile.box[0]}..{tile.box[2]}"
+                    )
+                    tile_caption = (
+                        f"长图切片 {tile.index}/{slice_result.total_tiles} "
+                        f"(原图 media_id={base_media_id}, {slice_result.orig_width}x{slice_result.orig_height}, "
+                        f"区域 {box_desc})"
+                    )
+                    if tile_pos == len(slice_result.tiles) - 1 and omitted_desc:
+                        tile_caption += (
+                            f"；中间省略区域 {omitted_desc} 未自动展示，"
+                            f'如需查看请调用 crop_zoom(media_id="{base_media_id}", ...) 读取无损原图'
+                        )
+
+                    tile_extra: Dict[str, Any] = {
+                        "source": "image",
+                        "source_format": norm.source_format,
+                        "is_sticker": False,
+                        "storage_mime_type": norm.mime_type,
+                        "source_media_id": base_media_id,
+                        "source_sha256": norm.sha256,
+                        "orig_width": slice_result.orig_width,
+                        "orig_height": slice_result.orig_height,
+                        "tile_index": tile.index,
+                        "tile_total": slice_result.total_tiles,
+                        "tile_box": list(tile.box),
+                        "is_long_image_tile": True,
+                        "long_image_orientation": slice_result.orientation,
+                    }
+                    if storage_local_path:
+                        tile_extra["storage_path"] = str(storage_local_path)
+                    if slice_result.omitted_ranges:
+                        tile_extra["omitted_ranges"] = [list(r) for r in slice_result.omitted_ranges]
+
+                    tile_attachments.append(
+                        MediaAttachment(
+                            media_id=tile_media_id,
+                            kind="image",
+                            mime_type=tile.mime_type,
+                            local_path=tile_local_path,
+                            data_b64=tile_b64,
+                            animated=False,
+                            frame_count=1,
+                            caption=tile_caption,
+                            width=tile.width,
+                            height=tile.height,
+                            sha256=tile_sha256,
+                            url=url,
+                            extra=tile_extra,
+                        )
+                    )
+                return tile_attachments, ""
+
         if norm.vision_bytes == norm.storage_bytes and norm.vision_mime_type == norm.mime_type:
             vision_local_path = storage_local_path
         else:
@@ -729,8 +810,10 @@ class OneBotInboundCodec:
             "source_format": norm.source_format,
             "is_sticker": is_sticker,
             "storage_mime_type": norm.mime_type,
+            "orig_width": norm.width,
+            "orig_height": norm.height,
         }
-        if storage_local_path and storage_local_path != vision_local_path:
+        if storage_local_path:
             extra["storage_path"] = storage_local_path
         if norm.storyboard is not None:
             extra["storyboard_frames"] = list(norm.storyboard.frame_indices)
@@ -738,21 +821,23 @@ class OneBotInboundCodec:
             extra["duration_ms"] = norm.storyboard.duration_ms
 
         return (
-            MediaAttachment(
-                media_id=f"{msg_id}_img_{seg_index}_{norm.sha256[:8]}",
-                kind=kind,
-                mime_type=norm.vision_mime_type,
-                local_path=vision_local_path,
-                data_b64=vision_b64,
-                animated=norm.animated,
-                frame_count=norm.frame_count,
-                caption=caption,
-                width=norm.vision_width or norm.width,
-                height=norm.vision_height or norm.height,
-                sha256=norm.sha256,
-                url=url,
-                extra=extra,
-            ),
+            [
+                MediaAttachment(
+                    media_id=base_media_id,
+                    kind=kind,
+                    mime_type=norm.vision_mime_type,
+                    local_path=vision_local_path,
+                    data_b64=vision_b64,
+                    animated=norm.animated,
+                    frame_count=norm.frame_count,
+                    caption=caption,
+                    width=norm.vision_width or norm.width,
+                    height=norm.vision_height or norm.height,
+                    sha256=norm.sha256,
+                    url=url,
+                    extra=extra,
+                )
+            ],
             "",
         )
 

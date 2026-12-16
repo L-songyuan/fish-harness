@@ -13,9 +13,10 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable
 
 import httpx
-from PIL import Image
+from PIL import Image, ImageOps
 
 from fish_harness.config import HarnessConfig
+from fish_harness.onebot.media import MAX_STATIC_SOURCE_PIXELS
 from fish_harness.store.db import HarnessDB
 from fish_harness.store.emoji_store import EmojiStore, MAX_SOURCE_PIXELS
 from fish_harness.types import (
@@ -233,6 +234,30 @@ def verify_drawing_batch_proof(
     return False, "no_drawing_request_in_inbound_batch", None
 
 
+def _extract_attachment_bytes(att: MediaAttachment) -> bytes | None:
+    """Read attachment bytes, ALWAYS preferring lossless original `extra['storage_path']` first."""
+    extra = att.extra if isinstance(att.extra, dict) else {}
+    storage_path = str(extra.get("storage_path") or "").strip()
+    if storage_path:
+        sp = Path(storage_path)
+        try:
+            if sp.is_file():
+                return sp.read_bytes()
+        except OSError:
+            pass
+    if att.local_path:
+        lp = Path(att.local_path)
+        try:
+            if lp.is_file():
+                return lp.read_bytes()
+        except OSError:
+            pass
+    if att.data_b64:
+        raw_b64 = att.data_b64.split(",", 1)[1] if att.data_b64.startswith("data:") else att.data_b64
+        return base64.b64decode(raw_b64)
+    return None
+
+
 def _resolve_media_attachment_bytes(
     media_id: str,
     ctx: ToolContext,
@@ -241,14 +266,33 @@ def _resolve_media_attachment_bytes(
     target = str(media_id or "").strip()
     if not target:
         return None
-    for ev in ctx.inbound_batch:
-        for att in ev.attachments:
-            if att.media_id == target:
-                if att.local_path and Path(att.local_path).is_file():
-                    return Path(att.local_path).read_bytes()
-                if att.data_b64:
-                    raw_b64 = att.data_b64.split(",", 1)[1] if att.data_b64.startswith("data:") else att.data_b64
-                    return base64.b64decode(raw_b64)
+
+    candidates: list[MediaAttachment] = []
+    # 1. Search current-turn inbound_batch first (newest first).
+    for ev in reversed(ctx.inbound_batch):
+        for att in reversed(ev.attachments):
+            candidates.append(att)
+
+    # 2. Then search recent historical turns (already ordered newest first by AgentLoop).
+    recent_raw = ctx.extra.get("recent_media_attachments") or []
+    for item in recent_raw:
+        if isinstance(item, MediaAttachment):
+            candidates.append(item)
+        elif isinstance(item, dict):
+            try:
+                candidates.append(MediaAttachment.model_validate(item))
+            except Exception:
+                continue
+
+    for att in candidates:
+        extra = att.extra if isinstance(att.extra, dict) else {}
+        source_id = str(extra.get("source_media_id") or "").strip()
+        if att.media_id == target or (source_id and source_id == target):
+            raw = _extract_attachment_bytes(att)
+            if raw:
+                return raw
+
+    # 3. Fallback lookup in media cache directory by safe basename stem.
     safe_stem = re.sub(r"[^A-Za-z0-9._-]", "", target)
     if safe_stem and media_cache_dir.is_dir():
         for ext in ("", ".png", ".jpg", ".jpeg", ".webp", ".gif"):
@@ -440,14 +484,19 @@ def register_media_tools(
                 is_error=True,
             )
 
-        def _do_crop() -> tuple[str, int, int, tuple[int, int, int, int]]:
+        def _do_crop() -> tuple[str, int, int, int, int, tuple[int, int, int, int]]:
             old_limit = Image.MAX_IMAGE_PIXELS
-            Image.MAX_IMAGE_PIXELS = MAX_SOURCE_PIXELS
+            Image.MAX_IMAGE_PIXELS = MAX_STATIC_SOURCE_PIXELS
             try:
-                with Image.open(io.BytesIO(raw_bytes)) as img:
-                    iw, ih = img.size
-                    if iw <= 0 or ih <= 0 or iw * ih > MAX_SOURCE_PIXELS:
+                with Image.open(io.BytesIO(raw_bytes)) as opened:
+                    raw_w, raw_h = opened.size
+                    if raw_w <= 0 or raw_h <= 0 or raw_w * raw_h > MAX_STATIC_SOURCE_PIXELS:
                         raise ValueError("image_dimensions_exceeded")
+                    img = ImageOps.exif_transpose(opened)
+                    iw, ih = img.size
+                    if iw <= 0 or ih <= 0 or iw * ih > MAX_STATIC_SOURCE_PIXELS:
+                        raise ValueError("image_dimensions_exceeded")
+                    # Support normalized [0..1] coordinates OR absolute pixel coordinates.
                     normalized = (0.0 <= x <= 1.0 and 0.0 <= y <= 1.0 and 0.0 < w <= 1.0 and 0.0 < h <= 1.0)
                     px = int(round(x * iw)) if normalized else int(round(x))
                     py = int(round(y * ih)) if normalized else int(round(y))
@@ -457,23 +506,31 @@ def register_media_tools(
                     top = max(0, min(ih - 1, py))
                     right = max(left + 1, min(iw, left + max(1, pw)))
                     bottom = max(top + 1, min(ih, top + max(1, ph)))
-                    cropped = img.convert("RGB").crop((left, top, right, bottom))
+                    if img.mode in ("RGBA", "LA", "PA") or "transparency" in (img.info or {}):
+                        rgba = img.convert("RGBA")
+                        bg = Image.new("RGBA", rgba.size, "white")
+                        bg.alpha_composite(rgba)
+                        rgb_img = bg.convert("RGB")
+                    else:
+                        rgb_img = img.convert("RGB")
+                    cropped = rgb_img.crop((left, top, right, bottom))
                     cw, ch = cropped.size
+                    # Upscale tiny crops gently for OCR legibility; cap max side at 1536px lossless PNG.
                     max_side = max(cw, ch)
                     if max_side < 360:
                         scale = min(3.0, 480.0 / max(1, max_side))
                         cropped = cropped.resize((int(cw * scale), int(ch * scale)), Image.Resampling.LANCZOS)
-                    elif max_side > 1280:
-                        cropped.thumbnail((1280, 1280), Image.Resampling.LANCZOS)
+                    elif max_side > 1536:
+                        cropped.thumbnail((1536, 1536), Image.Resampling.LANCZOS)
                     out = io.BytesIO()
                     cropped.save(out, format="PNG")
                     b64 = base64.b64encode(out.getvalue()).decode("ascii")
-                    return b64, cropped.width, cropped.height, (left, top, right, bottom)
+                    return b64, cropped.width, cropped.height, iw, ih, (left, top, right, bottom)
             finally:
                 Image.MAX_IMAGE_PIXELS = old_limit
 
         try:
-            b64, out_w, out_h, box = await asyncio.to_thread(_do_crop)
+            b64, out_w, out_h, orig_w, orig_h, box = await asyncio.to_thread(_do_crop)
         except Exception as exc:
             return ToolExecutionResult(
                 tool_call_id="",
@@ -490,7 +547,7 @@ def register_media_tools(
             data_b64=b64,
             width=out_w,
             height=out_h,
-            caption=f"局部放大裁剪 box={box}",
+            caption=f"局部放大裁剪 orig={orig_w}x{orig_h} box={box}",
         )
         return ToolExecutionResult(
             tool_call_id="",
@@ -500,6 +557,8 @@ def register_media_tools(
                     "ok": True,
                     "source_media_id": media_id,
                     "crop_media_id": zoom_id,
+                    "orig_width": orig_w,
+                    "orig_height": orig_h,
                     "box_pixels": list(box),
                     "width": out_w,
                     "height": out_h,
@@ -513,15 +572,18 @@ def register_media_tools(
     registry.register(
         LLMToolSpec(
             name="crop_zoom",
-            description="对当前会话收到的图片/截图做局部裁剪放大，便于看清小字或细节（坐标支持0-1归一化比例或像素值）。",
+            description=(
+                "直接读取无损原图对图片/长截图做局部裁剪放大（支持当前轮及近期历史轮次的原图 media_id 或切片 media_id），"
+                "适合看清小字、细节或查看超长图省略的中间区域（坐标支持0~1归一化比例或原图像素值）。"
+            ),
             parameters={
                 "type": "object",
                 "properties": {
-                    "media_id": {"type": "string", "description": "消息中图片的 media_id"},
-                    "x": {"type": "number", "description": "左上角 X（0~1比例或像素）"},
-                    "y": {"type": "number", "description": "左上角 Y（0~1比例或像素）"},
-                    "width": {"type": "number", "description": "裁剪宽度（0~1比例或像素）"},
-                    "height": {"type": "number", "description": "裁剪高度（0~1比例或像素）"},
+                    "media_id": {"type": "string", "description": "图片的原图 media_id 或长图切片 media_id（支持近期历史轮次）"},
+                    "x": {"type": "number", "description": "左上角 X（0~1比例或原图像素）"},
+                    "y": {"type": "number", "description": "左上角 Y（0~1比例或原图像素）"},
+                    "width": {"type": "number", "description": "裁剪宽度（0~1比例或原图像素）"},
+                    "height": {"type": "number", "description": "裁剪高度（0~1比例或原图像素）"},
                 },
                 "required": ["media_id", "x", "y", "width", "height"],
             },

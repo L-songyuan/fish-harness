@@ -31,12 +31,17 @@ from fish_harness.onebot.asr import (
 from fish_harness.onebot.inbound import OneBotInboundCodec, QuotePreviewCache
 from fish_harness.onebot.media import (
     AnimationStoryboard,
+    LongImageSliceResult,
+    LongImageTile,
+    MAX_SOURCE_PIXELS,
+    MAX_STATIC_SOURCE_PIXELS,
     MediaResolver,
     NormalizedImage,
     build_animation_storyboard,
     detect_image_mime,
     has_animation_provenance,
     normalize_image_for_storage,
+    slice_long_image,
 )
 from fish_harness.onebot.outbound import (
     OneBotOutboundCodec,
@@ -375,6 +380,10 @@ __all__ = [
     "DEFAULT_ASR_BASE_URL",
     "DEFAULT_ASR_MODEL",
     "DryRunReceipt",
+    "LongImageSliceResult",
+    "LongImageTile",
+    "MAX_SOURCE_PIXELS",
+    "MAX_STATIC_SOURCE_PIXELS",
     "MUTATING_OUTBOUND_ACTIONS",
     "MediaResolver",
     "NormalizedImage",
@@ -403,6 +412,7 @@ __all__ = [
     "merge_adjacent_mentions",
     "normalize_image_for_storage",
     "sanitize_outbound_text",
+    "slice_long_image",
     "split_text_for_forward_nodes",
     "validate_asr_policy",
     "validate_outbound_targets",

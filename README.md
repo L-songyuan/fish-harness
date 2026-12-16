@@ -11,7 +11,7 @@
 >
 > **FishHarness** is an Apache-2.0, single-brain social agent runtime for **OneBot v11 / QQ**, built natively for modern reasoning + multimodal + tool-calling models (such as DeepSeek-V4.1 and OpenAI-compatible endpoints). Instead of chaining 6–12 fragmented micro-LLM calls (`Planner → Memory Judge → VLM Captioner → Replyer → Critic`), FishHarness replaces the entire foreground pipeline with:
 > - A **zero-LLM deterministic Pre-Gate** (`SQ`/`EQ` actor queues, adaptive debounce, preemption/steering, peer-bot loop isolation, `stay_silent` ambient budget refund, and **automatic anti-spam merged forward cards** for long replies, code blocks, and Markdown tables),
-> - A **Token-0 frozen single-brain loop** with append-only `SessionEvent` logs, **85–92% warm KV-Cache hit rates**, native `reasoning_content` replay, and **<=8-frame MSE animated GIF/WebP/APNG storyboards**,
+> - A **Token-0 frozen single-brain loop** with append-only `SessionEvent` logs, **85–92% warm KV-Cache hit rates**, native `reasoning_content` replay, **<=8-frame MSE animated GIF/WebP/APNG storyboards**, and **auto-overlap long-image tiling with lossless original `crop_zoom`** (including cross-turn lookup),
 > - **Frozen parallel read-only tools** (hybrid SQLite FTS5 + NumPy cosine memory, SSRF-safe web search & fetch, visual inspection, isolated high-effort subagent) and **0%-foreground-latency Sleep-Time memory consolidation**,
 > - A built-in **6-tab FastAPI Local Web GUI** (`http://127.0.0.1:18002`) featuring SSE live trace streaming, full reasoning inspection, Shadow/Live kill-switch, and a guaranteed dry-run Sandbox.
 
@@ -78,7 +78,7 @@ flowchart LR
 | **每回合平均 LLM 调用次数** | `8.56` 次 / turn | **`1.14` 次 / turn** | **降低 86.7%** |
 | **热会话 KV-Cache 命中率** | `< 15%`（每阶段重置 Prompt） | **`85% – 92%`**（Token-0 冻结前缀 + Append-Only） | **显著降低推理延迟与费用** |
 | **多轮推理连续性** | 工具调用后丢失思维链 | **完整回放 `reasoning_content`** | 复杂多步任务一致性大幅提升 |
-| **多模态与动图理解** | 额外 VLM 转述一跳（丢细节） | **原生视觉 + `<=8` 帧 MSE 动图故事板** | 直接看清 GIF/WebP/APNG 动作与文字 |
+| **多模态与长图/动图理解** | 额外 VLM 转述一跳（丢细节）或整图压扁 | **原生视觉 + `<=8` 帧 MSE 动图故事板 + 长图自动重叠切片 & 无损原图 `crop_zoom`** | 直接看清 GIF/WebP/APNG 动作与超长截图小字，支持跨轮次局部无损放大 |
 | **只读工具并发** | 串行逐个执行 | **`asyncio.gather` 并行派发**（写操作串行隔离） | 多查询/查记忆+看表情包单轮并行完成 |
 | **同群机器人防互聊** | 依赖 Prompt 软约束 | **确定性 0-LLM Pre-Gate + 宿主出站过滤** | `0` LLM 消耗、彻底杜绝循环互聊 |
 | **长回答与代码/表格防刷屏** | 多条长文本或散乱表格刷屏 | **自动合并转发卡片**（长回复、代码块及 Markdown 表格自动折叠并完整保留格式、支持主动 `as_forward`、失败自动降级普通气泡） | 技术解答/代码/表格折叠为单条精致卡片，不打断群聊 |

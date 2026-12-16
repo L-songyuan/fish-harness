@@ -41,6 +41,7 @@ logger = logging.getLogger("fish_harness.onebot.media")
 
 MAX_INPUT_BYTES = 16 * 1024 * 1024
 MAX_SOURCE_PIXELS = 16_000_000
+MAX_STATIC_SOURCE_PIXELS = 36_000_000
 MAX_SCAN_FRAMES = 240
 MAX_TOTAL_DECODE_PIXELS = 256_000_000
 MAX_DURATION_MS = 30 * 60 * 1000
@@ -49,6 +50,14 @@ MAX_STORYBOARD_SIDE = 1536
 MAX_VISION_SIDE = 1280
 MAX_VISION_BYTES = 256 * 1024
 VISION_JPEG_QUALITY = 85
+LONG_IMAGE_VERTICAL_MIN_HEIGHT = 1400
+LONG_IMAGE_VERTICAL_MIN_RATIO = 2.2
+LONG_IMAGE_HORIZONTAL_MIN_WIDTH = 1600
+LONG_IMAGE_HORIZONTAL_MIN_RATIO = 2.5
+LONG_IMAGE_MAX_AUTO_TILES = 6
+LONG_IMAGE_OVERLAP_RATIO = 0.12
+LONG_IMAGE_MAX_TILE_SIDE = 1280
+LONG_IMAGE_MAX_TILE_BYTES = 320 * 1024
 DEFAULT_FRAME_DURATION_MS = 100
 SIMILARITY_MSE = 1.0
 LABEL_HEIGHT = 24
@@ -70,6 +79,32 @@ class AnimationStoryboard:
     timestamps_ms: Tuple[int, ...]
     duration_ms: int
     source_frame_count: int
+
+
+@dataclass(frozen=True)
+class LongImageTile:
+    """A single vision-ready overlapping tile sliced from a long static image."""
+
+    index: int
+    total_tiles: int
+    box: Tuple[int, int, int, int]
+    vision_bytes: bytes
+    mime_type: str
+    width: int
+    height: int
+
+
+@dataclass(frozen=True)
+class LongImageSliceResult:
+    """Result of slicing a tall or ultra-wide static image into overlapping tiles."""
+
+    orientation: str  # "vertical" or "horizontal"
+    orig_width: int
+    orig_height: int
+    total_tiles: int
+    tiles: Tuple[LongImageTile, ...]
+    omitted_ranges: Tuple[Tuple[int, int], ...] = ()
+    overlap_px: int = 0
 
 
 @dataclass(frozen=True)
@@ -137,6 +172,7 @@ def _encode_vision_bounded(
     max_bytes: int = MAX_VISION_BYTES,
     allow_png_if_smaller: bool = False,
     pnginfo: Optional[PngInfo] = None,
+    jpeg_qualities: Tuple[int, ...] = (VISION_JPEG_QUALITY, 75, 65),
 ) -> Tuple[bytes, str, int, int]:
     """Resize and compress a vision-facing image so dimensions <= max_side and bytes <= max_bytes."""
     rgb = _rgb_frame(image) if image.mode != "RGB" else image.copy()
@@ -155,11 +191,13 @@ def _encode_vision_bounded(
             png_bytes = cand_png
 
     best_jpeg: Optional[bytes] = None
-    for quality in (VISION_JPEG_QUALITY, 75, 65):
+    best_w, best_h = rgb.width, rgb.height
+    for quality in jpeg_qualities:
         jbuf = BytesIO()
         rgb.save(jbuf, format="JPEG", quality=quality, optimize=True)
         cand = jbuf.getvalue()
         best_jpeg = cand
+        best_w, best_h = rgb.width, rgb.height
         if len(cand) <= max_bytes:
             if png_bytes is not None and len(png_bytes) <= len(cand):
                 return png_bytes, "image/png", rgb.width, rgb.height
@@ -168,7 +206,7 @@ def _encode_vision_bounded(
     if png_bytes is not None:
         return png_bytes, "image/png", rgb.width, rgb.height
 
-    # Progressive resize fallback if even quality=65 exceeded max_bytes.
+    # Progressive resize fallback if even the lowest JPEG quality exceeded max_bytes.
     for side in (960, 720, 512, 384):
         if max(rgb.width, rgb.height) > side:
             scaled = rgb.copy()
@@ -179,11 +217,177 @@ def _encode_vision_bounded(
         scaled.save(jbuf, format="JPEG", quality=70, optimize=True)
         cand = jbuf.getvalue()
         best_jpeg = cand
+        best_w, best_h = scaled.width, scaled.height
         if len(cand) <= max_bytes:
             return cand, "image/jpeg", scaled.width, scaled.height
 
     assert best_jpeg is not None
-    return best_jpeg, "image/jpeg", rgb.width, rgb.height
+    return best_jpeg, "image/jpeg", best_w, best_h
+
+
+def _encode_vision_image(
+    image: Image.Image,
+    *,
+    max_side: int = LONG_IMAGE_MAX_TILE_SIDE,
+    max_bytes: int = LONG_IMAGE_MAX_TILE_BYTES,
+    allow_png_if_smaller: bool = True,
+    pnginfo: Optional[PngInfo] = None,
+) -> Tuple[bytes, str, int, int]:
+    """Encode a high-legibility vision tile (JPEG quality 88 -> 80 -> 72, preferring PNG when smaller)."""
+    return _encode_vision_bounded(
+        image,
+        max_side=max_side,
+        max_bytes=max_bytes,
+        allow_png_if_smaller=allow_png_if_smaller,
+        pnginfo=pnginfo,
+        jpeg_qualities=(88, 80, 72),
+    )
+
+
+def _compute_axis_windows(total_len: int, tile_len: int, overlap: int) -> List[Tuple[int, int]]:
+    """Compute sequential overlapping [start, end] intervals covering [0, total_len]."""
+    if total_len <= tile_len:
+        return [(0, total_len)]
+    stride = max(1, tile_len - overlap)
+    windows: List[Tuple[int, int]] = []
+    start = 0
+    while start < total_len:
+        end = start + tile_len
+        if end >= total_len:
+            clamped_start = max(0, total_len - tile_len)
+            if not windows or windows[-1] != (clamped_start, total_len):
+                windows.append((clamped_start, total_len))
+            break
+        windows.append((start, end))
+        start += stride
+    return windows
+
+
+def slice_long_image(
+    image_bytes: bytes,
+    *,
+    max_auto_tiles: int = LONG_IMAGE_MAX_AUTO_TILES,
+    overlap_ratio: float = LONG_IMAGE_OVERLAP_RATIO,
+    max_tile_side: int = LONG_IMAGE_MAX_TILE_SIDE,
+    max_tile_bytes: int = LONG_IMAGE_MAX_TILE_BYTES,
+) -> Optional[LongImageSliceResult]:
+    """Auto-slice a tall vertical or wide horizontal static image into overlapping vision tiles.
+
+    Returns ``None`` for animated images, storyboards, small/sticker images, or normal aspect ratios.
+    Never mutates ``image_bytes`` (the caller retains full lossless original bytes untouched).
+    """
+    if not isinstance(image_bytes, bytes):
+        raise ValueError("Image input must be bytes")
+    if not image_bytes:
+        return None
+    if isinstance(max_auto_tiles, bool) or not isinstance(max_auto_tiles, int) or max_auto_tiles < 2:
+        raise ValueError("max_auto_tiles must be an integer >= 2")
+    if (
+        isinstance(overlap_ratio, bool)
+        or not isinstance(overlap_ratio, (int, float))
+        or not isfinite(overlap_ratio)
+        or not (0.0 <= float(overlap_ratio) < 0.5)
+    ):
+        raise ValueError("overlap_ratio must be in [0.0, 0.5)")
+
+    try:
+        with Image.open(BytesIO(image_bytes)) as source:
+            source_format = str(source.format or "").upper()
+            info = source.info or {}
+            if (
+                info.get(STORYBOARD_METADATA_KEY) == STORYBOARD_METADATA_VALUE
+                or info.get("comment") == STORYBOARD_METADATA_VALUE.encode("ascii")
+            ):
+                return None
+            if source_format in {"GIF", "WEBP", "PNG"} and getattr(source, "is_animated", False):
+                return None
+
+            raw_w, raw_h = source.size
+            if raw_w <= 0 or raw_h <= 0 or raw_w * raw_h > MAX_STATIC_SOURCE_PIXELS:
+                raise ValueError("Static image pixel dimensions exceed safety limit")
+
+            transposed = ImageOps.exif_transpose(source)
+            orig_w, orig_h = transposed.size
+            if orig_w <= 0 or orig_h <= 0 or orig_w * orig_h > MAX_STATIC_SOURCE_PIXELS:
+                raise ValueError("Static image pixel dimensions exceed safety limit")
+
+            is_vertical = (
+                orig_h > LONG_IMAGE_VERTICAL_MIN_HEIGHT
+                and (orig_h / float(orig_w)) >= LONG_IMAGE_VERTICAL_MIN_RATIO
+            )
+            is_horizontal = (
+                orig_w > LONG_IMAGE_HORIZONTAL_MIN_WIDTH
+                and (orig_w / float(orig_h)) >= LONG_IMAGE_HORIZONTAL_MIN_RATIO
+            )
+            if not is_vertical and not is_horizontal:
+                return None
+
+            orientation = "vertical" if is_vertical else "horizontal"
+            if orientation == "vertical":
+                tile_len = max(900, min(1400, int(round(orig_w * 1.25))))
+                overlap = max(80, int(round(tile_len * float(overlap_ratio))))
+                windows = _compute_axis_windows(orig_h, tile_len, overlap)
+            else:
+                tile_len = max(900, min(1400, int(round(orig_h * 1.25))))
+                overlap = max(80, int(round(tile_len * float(overlap_ratio))))
+                windows = _compute_axis_windows(orig_w, tile_len, overlap)
+
+            total_tiles = len(windows)
+            if total_tiles < 2:
+                return None
+
+            if total_tiles <= max_auto_tiles:
+                selected_zero_indices = list(range(total_tiles))
+                omitted_ranges: Tuple[Tuple[int, int], ...] = ()
+            else:
+                # Emit first (max_auto_tiles - 1) sequential tiles PLUS the final ending tile.
+                head_count = max_auto_tiles - 1
+                selected_zero_indices = [*range(head_count), total_tiles - 1]
+                covered_head_end = windows[head_count - 1][1]
+                tail_start = windows[total_tiles - 1][0]
+                if covered_head_end < tail_start:
+                    omitted_ranges = ((covered_head_end, tail_start),)
+                else:
+                    omitted_ranges = ()
+
+            rgb_full = _rgb_frame(transposed)
+            tiles: List[LongImageTile] = []
+            for zero_idx in selected_zero_indices:
+                lo, hi = windows[zero_idx]
+                if orientation == "vertical":
+                    box = (0, lo, orig_w, hi)
+                else:
+                    box = (lo, 0, hi, orig_h)
+                tile_img = rgb_full.crop(box)
+                v_bytes, v_mime, vw, vh = _encode_vision_image(
+                    tile_img,
+                    max_side=max_tile_side,
+                    max_bytes=max_tile_bytes,
+                    allow_png_if_smaller=True,
+                )
+                tiles.append(
+                    LongImageTile(
+                        index=zero_idx + 1,
+                        total_tiles=total_tiles,
+                        box=box,
+                        vision_bytes=v_bytes,
+                        mime_type=v_mime,
+                        width=vw,
+                        height=vh,
+                    )
+                )
+
+            return LongImageSliceResult(
+                orientation=orientation,
+                orig_width=orig_w,
+                orig_height=orig_h,
+                total_tiles=total_tiles,
+                tiles=tuple(tiles),
+                omitted_ranges=omitted_ranges,
+                overlap_px=overlap,
+            )
+    except (Image.DecompressionBombError, UnidentifiedImageError, OSError, EOFError, SyntaxError):
+        return None
 
 
 def _signature(image: Image.Image) -> np.ndarray:
@@ -361,12 +565,12 @@ def normalize_image_for_storage(
         with Image.open(BytesIO(image_bytes)) as img:
             source_format = str(img.format or "").upper()
             width, height = img.size
-            if width * height <= 0 or width * height > MAX_SOURCE_PIXELS:
-                raise ValueError("Image pixel dimensions exceed safety limit")
-
             is_animated = bool(
                 source_format in {"GIF", "WEBP", "PNG"} and getattr(img, "is_animated", False)
             )
+            max_pixels = MAX_SOURCE_PIXELS if is_animated else MAX_STATIC_SOURCE_PIXELS
+            if width * height <= 0 or width * height > max_pixels:
+                raise ValueError("Image pixel dimensions exceed safety limit")
             n_frames = int(getattr(img, "n_frames", 1) or 1)
             if not is_animated:
                 n_frames = 1

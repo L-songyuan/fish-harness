@@ -144,6 +144,7 @@ def build_frozen_system_prompt(config: HarnessConfig) -> str:
             "- 主人明确要求“记住/写入记忆”时调用 `memory_upsert`，仅在工具确认落盘并读回成功后才简短确认已记住。\n"
             "- 被问到群内简称/别称/历史约定时，优先用 `memory_search` 按该简称原文检索，不要被群友玩笑覆盖主人明确约定。\n"
             "- 需要实时信息、查证新闻/价格/版本时主动用 `web_search`/`web_fetch`（复杂深度调查可用 `spawn_subagent`），如实给出查到的结论与来源。\n"
+            "- 长截图/宽图会自动带重叠切片送入视觉；如需看清极小文字或超长图省略的中间区域，可调用 `crop_zoom(media_id=...)` 直接读取无损原图（支持近期历史轮次）。\n"
             "- 同一人连续发图并追问时，把图片与补充文字合并一次性回应。"
         ),
         STATIC_QQ_EXEMPLARS,
@@ -258,6 +259,8 @@ def _format_single_inbound_event(ev: InboundEvent) -> tuple[str, list[dict[str, 
             body_parts.append(f"[图片 media_id={att.media_id}{cap}]")
             data_url = att.to_data_url()
             if data_url:
+                if att.extra.get("is_long_image_tile") and att.caption:
+                    image_parts.append({"type": "text", "text": f"[{att.caption}]"})
                 image_parts.append({"type": "image_url", "image_url": {"url": data_url}})
         else:
             label = att.caption or att.media_id
