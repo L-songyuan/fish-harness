@@ -249,6 +249,18 @@ fish-harness replay export --db-path /path/to/MaiBot.db --output replay.json --p
 fish-harness replay run --dataset replay.json --config config.toml --mode mock
 ```
 
+### 评估该不该接话
+
+用五个合成场景检查群友已经答完、直接追问、@其他人、引用鱼和机器人互聊。下面的命令不连接 QQ，也不调用外部模型。
+
+```bash
+fish-harness replay run --dataset examples/group-participation.json --config config.example.toml --mode mock --output scorecard.json
+```
+
+在场景上设 `expect_reply: true` 或 `expect_silent_or_passive: true`，未标注的场景不计分。查看 `participation_counts` 和逐条 `participation`。主动沉默、门控跳过和无法判断（空输出、拦截、报错等）分别计数。该指标只评价是否接话，不评价内容正确性，也不影响硬性约束检查的退出码。
+
+内置 mock 固定回复真人，预期会出现两次 `unexpected_reply`。评估实际模型需配置密钥并切换到 `--mode live`，会消耗模型额度。静态回放不模拟消息到达时序，异步接话场景见 `tests/test_group_participation.py`。
+
 常用 CLI 子命令一览：
 - `fish-harness init [--output config.toml] [--force]` — 生成带完整注释的初始配置文件
 - `fish-harness run [--config config.toml] [--live|--shadow] [--no-onebot] [--no-sleep-time] [--host 127.0.0.1] [--port 18002] [--log-level INFO] [--log-file PATH]` — 启动 FishHarness 主服务与 Web GUI

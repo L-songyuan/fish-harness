@@ -36,7 +36,7 @@ _REASON_PRIORITY: dict[str, int] = {
 }
 
 
-def _pick_highest_priority_reason(reasons: Sequence[str]) -> str:
+def pick_highest_priority_reason(reasons: Sequence[str]) -> str:
     """Return the highest-priority trigger reason across a coalesced burst."""
     if not reasons:
         return "inbound"
@@ -824,7 +824,7 @@ class SessionActor:
                 seen.add(ev.msg_id)
             combined.append(ev)
 
-        trigger_reason = _pick_highest_priority_reason(reasons)
+        trigger_reason = pick_highest_priority_reason(reasons)
         now_mono = time.monotonic()
         self._active_turn_batch = list(burst)
         self._active_turn_burst = burst
