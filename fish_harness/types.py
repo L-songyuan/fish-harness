@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import html
 import json
 import mimetypes
 import re
@@ -40,6 +41,15 @@ _INTERNAL_TAG_RE = re.compile(
     r"</?(?:" + "|".join(_INTERNAL_TAG_NAMES) + r")(?:\s[^<>]*)?/?>",
     re.IGNORECASE,
 )
+_FALLBACK_MARKUP_RE = re.compile(
+    r"<\s*/?\s*(?:" + "|".join(_INTERNAL_TAG_NAMES) + r"|compaction_summary|think|thinking|analysis|reasoning)(?=[\s/>]|$)",
+    re.IGNORECASE,
+)
+
+
+def contains_internal_markup(text: str) -> bool:
+    """Recognize context/reasoning markers even if the closing '>' was truncated."""
+    return bool(_FALLBACK_MARKUP_RE.search(html.unescape(text)))
 
 
 def strip_internal_tags(text: str) -> str:
@@ -215,6 +225,7 @@ class InboundEvent(BaseModel):
     attachments: list[MediaAttachment] = Field(default_factory=list)
     mentions_bot: bool = False
     mentioned_ids: list[str] = Field(default_factory=list)
+    context_only: bool = False  # Actor-buffered background, never proof for a tool action.
     quote: QuoteInfo | None = None
     is_forward: bool = False
     forward_preview: str | None = None
@@ -538,6 +549,7 @@ class TurnTrace(BaseModel):
     reasoning_steps: list[str] = Field(default_factory=list)
     tool_calls_log: list[dict[str, Any]] = Field(default_factory=list)
     action_taken: str = ""
+    fallback_block_reason: Literal["policy", "internal_markup", "incomplete"] | None = None
     bubbles_emitted: list[dict[str, Any]] = Field(default_factory=list)
     bubbles_delivered: list[dict[str, Any]] = Field(default_factory=list)
     shadow_mode: bool = True

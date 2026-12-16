@@ -295,6 +295,7 @@ def serialize_trace(
         "reasoning_steps": list(raw.get("reasoning_steps") or []),
         "tool_calls_log": tool_calls_log,
         "action_taken": str(raw.get("action_taken") or ""),
+        "fallback_block_reason": raw.get("fallback_block_reason"),
         "bubbles_emitted": bubbles_emitted,
         "bubbles_delivered": delivered_count,
         "delivery_receipts": delivery_receipts,

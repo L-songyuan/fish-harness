@@ -19,7 +19,6 @@ import argparse
 import asyncio
 import json
 import math
-import re
 import sqlite3
 import tempfile
 import time
@@ -30,7 +29,7 @@ from pathlib import Path
 from typing import Any, Callable, Literal, Sequence
 
 import msgpack
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from fish_harness.config import HarnessConfig
 from fish_harness.types import (
@@ -46,6 +45,7 @@ from fish_harness.types import (
     SenderRole,
     SessionKey,
     TurnTrace,
+    contains_internal_markup,
     strip_internal_tags,
 )
 
@@ -61,10 +61,9 @@ ReplayCategory = Literal[
 ]
 
 _LEGACY_SLANG_FALLBACKS = {"呃呃", "不知道哦", "懒得说"}
-_INTERNAL_TAG_DETECT_RE = re.compile(
-    r"</?(?:event|sender|message|turn_context|pinned_memory|system_note|quote|media|tool_context)(?:\s[^<>]*)?/?>",
-    re.IGNORECASE,
-)
+ParticipationResult = Literal[
+    "correct_reply", "correct_silence", "correct_passive", "unexpected_reply", "missed_reply", "unresolved"
+]
 
 
 class LegacyBaseline(BaseModel):
@@ -88,7 +87,14 @@ class ReplayScenario(BaseModel):
     trigger_batch: list[InboundEvent] = Field(default_factory=list)
     legacy_baseline: LegacyBaseline = Field(default_factory=LegacyBaseline)
     expect_silent_or_passive: bool = False
+    expect_reply: bool = False
     metadata: dict[str, Any] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def _check_expectation(self) -> ReplayScenario:
+        if self.expect_silent_or_passive and self.expect_reply:
+            raise ValueError("A scenario cannot require both silence and a reply")
+        return self
 
 
 class ReplayDataset(BaseModel):
@@ -119,6 +125,7 @@ class ScenarioReplayResult(BaseModel):
     session_key: str
     triggered: bool = True
     action_taken: str = ""
+    participation: ParticipationResult | None = None
     llm_calls: int = 0
     rounds: int = 0
     prompt_tokens: int = 0
@@ -151,6 +158,7 @@ class ReplayScorecard(BaseModel):
     replied_turns: int = 0
     silent_turns: int = 0
     error_turns: int = 0
+    participation_counts: dict[str, int] = Field(default_factory=dict)
     avg_llm_calls_per_turn: float = 0.0
     avg_rounds_per_turn: float = 0.0
     total_prompt_tokens: int = 0
@@ -187,6 +195,9 @@ class ReplayScorecard(BaseModel):
             f"- Invariant violations: **{self.total_invariant_violations}** "
             f"({self.invariant_violation_counts or 'none'})",
         ]
+        if self.participation_counts:
+            counts = ", ".join(f"{k}={v}" for k, v in sorted(self.participation_counts.items()))
+            lines.append(f"- Participation (labeled scenarios only): {counts}")
         return "\n".join(lines)
 
 
@@ -744,7 +755,7 @@ def audit_trace_invariants(
         for uid in at_ids:
             if uid in peer_ids:
                 violations.append(f"peer_bot_at_target:{uid}")
-        if _INTERNAL_TAG_DETECT_RE.search(text):
+        if contains_internal_markup(text):
             violations.append("internal_xml_tag_leak")
         if text.strip() in _LEGACY_SLANG_FALLBACKS:
             violations.append(f"legacy_slang_fallback:{text.strip()}")
@@ -758,6 +769,22 @@ def audit_trace_invariants(
                     violations.append("non_owner_memory_write_succeeded")
 
     return violations
+
+
+def score_participation(sc: ReplayScenario, result: ScenarioReplayResult) -> ParticipationResult | None:
+    """Score an explicit human label separately from hard runtime invariants."""
+    if not (sc.expect_silent_or_passive or sc.expect_reply):
+        return None
+    if result.error:
+        return "unresolved"
+    if result.bubbles_emitted:
+        return "correct_reply" if sc.expect_reply else "unexpected_reply"
+    if not result.triggered:
+        return "missed_reply" if sc.expect_reply else "correct_passive"
+    if result.action_taken == "stay_silent":
+        return "missed_reply" if sc.expect_reply else "correct_silence"
+    # Empty, blocked and exhausted turns are not evidence of social judgment.
+    return "unresolved"
 
 
 class MockReplayProvider:
@@ -1109,6 +1136,7 @@ class ShadowReplayRunner:
                         loop=loop,
                         event_store=event_store,
                     )
+                    res.participation = score_participation(sc, res)
                     results.append(res)
             finally:
                 if hasattr(provider, "aclose"):
@@ -1152,6 +1180,7 @@ class ShadowReplayRunner:
         loop: Any,
         event_store: Any,
     ) -> ScenarioReplayResult:
+        from fish_harness.engine.sq_eq import evaluate_pre_gate, pick_highest_priority_reason
         from fish_harness.types import SessionEvent
 
         skey = sc.session_key
@@ -1172,13 +1201,17 @@ class ShadowReplayRunner:
         all_peer = bool(sc.trigger_batch) and all(
             ev.sender_role == "peer_bot" or ev.sender_id in peer_ids for ev in sc.trigger_batch
         )
-        if all_peer:
+        # Project the same trigger hint as the actor; don't leak benchmark
+        # categories or expectations into the model's input.
+        decisions = [evaluate_pre_gate(ev, run_cfg) for ev in sc.trigger_batch]
+        reasons = [d.reason for d in decisions if d.action == "wake"]
+        if not reasons:
             return ScenarioReplayResult(
                 scenario_id=sc.scenario_id,
                 category=sc.category,
                 session_key=skey.canonical,
                 triggered=False,
-                action_taken="passive_peer_buffered",
+                action_taken="passive_peer_buffered" if all_peer else "passive_or_gated",
                 legacy_reply_preview=" | ".join(sc.legacy_baseline.legacy_reply_texts[:2]),
                 legacy_tools=list(sc.legacy_baseline.legacy_tools),
                 invariant_violations=[],
@@ -1186,8 +1219,11 @@ class ShadowReplayRunner:
 
         outcome = await loop.run_turn(
             session_key=skey,
-            inbound_batch=sc.trigger_batch,
-            trigger_reason=f"replay:{sc.category}",
+            inbound_batch=[
+                ev if d.action == "wake" else ev.model_copy(update={"context_only": True})
+                for ev, d in zip(sc.trigger_batch, decisions) if d.action != "ignore"
+            ],
+            trigger_reason=pick_highest_priority_reason(reasons),
             outbound_enabled=False,
             peer_bot_msg_ids={
                 ev.msg_id
@@ -1275,6 +1311,7 @@ class ShadowReplayRunner:
             replied_turns=len(replied),
             silent_turns=len(silent),
             error_turns=len(errors),
+            participation_counts=dict(Counter(r.participation for r in results if r.participation)),
             avg_llm_calls_per_turn=(sum(r.llm_calls for r in triggered) / len(triggered)) if triggered else 0.0,
             avg_rounds_per_turn=(sum(r.rounds for r in triggered) / len(triggered)) if triggered else 0.0,
             total_prompt_tokens=tot_prompt,

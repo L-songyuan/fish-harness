@@ -69,6 +69,12 @@ flowchart LR
 
 ---
 
+### 群聊里有人接话时
+
+普通群聊中，鱼在查资料时可能已有群友回答。若有新的真人消息已通过 Pre-Gate 排队，鱼会在下一次推理前或执行单纯的发言动作前让出本轮（Traces 显示 `superseded`）。下一轮能看到原问题、已完成的只读查询结果和新消息，自行决定补充、纠正或沉默。未执行的草稿不会进入聊天历史，本轮退还自主发言额度。
+
+连续最多让出一次。直接提问（@、引用鱼、叫名字）、私聊、已经执行写操作的轮次保持原流程。仅作背景的消息不会触发重判，也不能作为本轮置顶记忆或绘图的授权依据。已开始发送的消息不会因此撤回。
+
 ## 实测对比 / Anonymized Production Benchmark
 
 以下指标基于真实多人群聊 + 私聊连续运行样本脱敏对比（旧版裂脑多阶段管线 vs. FishHarness 单脑架构）：
@@ -136,6 +142,16 @@ ws_url = "ws://127.0.0.1:3001"  # NapCat 正向 WebSocket 地址
 outbound_enabled = false        # 默认 Shadow 模式，绝不误发消息
 ```
 
+**升级提示**　群聊默认只发送显式回复工具生成的消息。没有工具调用时，模型的普通正文可能夹带草稿。可在 `[engine]` 设置 `plain_text_fallback`。
+
+| 值 | 允许纯文本兜底的场景 |
+| --- | --- |
+| `"private"`（默认） | 仅私聊，旧配置未指定时也采用此值 |
+| `"off"` | 所有会话都要求显式回复工具 |
+| `"all"` | 群聊和私聊，适用于依赖纯文本的模型。无标记的草稿也可能被发送 |
+
+开启兜底时，含内部上下文或思考标签的正文、明确被截断或过滤的正文都会整条拦截。Traces 中的 `stay_silent_fallback_blocked` 会显示原因，不会重试或消耗群聊自主发言额度。建议先在 Sandbox 检查模型能否调用 `emit_reply`。
+
 ### 3. 配置 NapCat OneBot v11（正向 WebSocket）
 
 在 NapCat WebUI 的网络配置中新增一条 **WebSocket 服务器（Forward WS）**：
@@ -160,6 +176,8 @@ fish-harness run --config config.toml --shadow --no-onebot
 确认 Web GUI 顶部显示 OneBot 已连接且 `login_verified` 校验通过后，可直接：
 - 在命令行以 `--live` 启动：`fish-harness run --config config.toml --live`
 - 或在 Web GUI 侧边栏点击 **Shadow / Live** 切换开关（带二次确认保护）
+
+切换到 Live 后，已经在 Shadow 下开始推理的回合仍只生成预览。
 
 ### Docker 部署（可选）
 
@@ -230,6 +248,18 @@ fish-harness replay export --db-path /path/to/MaiBot.db --output replay.json --p
 # 3. 执行离线回放（支持 --mode mock 零消耗冒烟 或 --mode live 真实模型评测）
 fish-harness replay run --dataset replay.json --config config.toml --mode mock
 ```
+
+### 评估该不该接话
+
+用五个合成场景检查群友已经答完、直接追问、@其他人、引用鱼和机器人互聊。下面的命令不连接 QQ，也不调用外部模型。
+
+```bash
+fish-harness replay run --dataset examples/group-participation.json --config config.example.toml --mode mock --output scorecard.json
+```
+
+在场景上设 `expect_reply: true` 或 `expect_silent_or_passive: true`，未标注的场景不计分。查看 `participation_counts` 和逐条 `participation`。主动沉默、门控跳过和无法判断（空输出、拦截、报错等）分别计数。该指标只评价是否接话，不评价内容正确性，也不影响硬性约束检查的退出码。
+
+内置 mock 固定回复真人，预期会出现两次 `unexpected_reply`。评估实际模型需配置密钥并切换到 `--mode live`，会消耗模型额度。静态回放不模拟消息到达时序，异步接话场景见 `tests/test_group_participation.py`。
 
 常用 CLI 子命令一览：
 - `fish-harness init [--output config.toml] [--force]` — 生成带完整注释的初始配置文件

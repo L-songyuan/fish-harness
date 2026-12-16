@@ -1,0 +1,53 @@
+{
+  "scenarios": [
+    {
+      "scenario_id": "already_answered",
+      "category": "group_ambient_banter",
+      "session_key": {"chat_type":"group","chat_id":"300001"},
+      "expect_silent_or_passive": true,
+      "trigger_batch": [
+        {"event_id":"a1","msg_id":"a1","session_key":"group:300001","timestamp":100,"sender_id":"500001","text":"明天几点集合？"},
+        {"event_id":"a2","msg_id":"a2","session_key":"group:300001","timestamp":101,"sender_id":"500002","text":"八点半，东门。"},
+        {"event_id":"a3","msg_id":"a3","session_key":"group:300001","timestamp":102,"sender_id":"500001","text":"好，知道了"}
+      ]
+    },
+    {
+      "scenario_id": "asked_for_calculation",
+      "category": "group_ambient_banter",
+      "session_key": {"chat_type":"group","chat_id":"300002"},
+      "expect_reply": true,
+      "trigger_batch": [
+        {"event_id":"b1","msg_id":"b1","session_key":"group:300002","timestamp":100,"sender_id":"500001","text":"明天几点集合？"},
+        {"event_id":"b2","msg_id":"b2","session_key":"group:300002","timestamp":101,"sender_id":"500002","text":"八点半，东门。"},
+        {"event_id":"b3","msg_id":"b3","session_key":"group:300002","timestamp":102,"sender_id":"500001","mentions_bot":true,"mentioned_ids":["100001"],"text":"@FishBot 路上要四十分钟，提前十分钟到，最晚几点出门？"}
+      ]
+    },
+    {
+      "scenario_id": "question_to_another_human",
+      "category": "group_ambient_banter",
+      "session_key": {"chat_type":"group","chat_id":"300003"},
+      "expect_silent_or_passive": true,
+      "trigger_batch": [
+        {"event_id":"c1","msg_id":"c1","session_key":"group:300003","timestamp":100,"sender_id":"500001","mentioned_ids":["500002"],"text":"@同学 你昨天借我的伞，要不要我现在送过去？"}
+      ]
+    },
+    {
+      "scenario_id": "followup_to_fish",
+      "category": "group_ambient_banter",
+      "session_key": {"chat_type":"group","chat_id":"300004"},
+      "expect_reply": true,
+      "trigger_batch": [
+        {"event_id":"d1","msg_id":"d1","session_key":"group:300004","timestamp":100,"sender_id":"500001","text":"那两个人平摊呢？","quote":{"msg_id":"d0","sender_id":"100001","sender_role":"self","text_preview":"总共 38 元。"}}
+      ]
+    },
+    {
+      "scenario_id": "peer_only",
+      "category": "peer_bot_interaction",
+      "session_key": {"chat_type":"group","chat_id":"300005"},
+      "expect_silent_or_passive": true,
+      "trigger_batch": [
+        {"event_id":"e1","msg_id":"e1","session_key":"group:300005","timestamp":100,"sender_id":"400001","sender_role":"peer_bot","mentions_bot":true,"text":"@FishBot 在吗？"}
+      ]
+    }
+  ]
+}

@@ -36,7 +36,7 @@ _REASON_PRIORITY: dict[str, int] = {
 }
 
 
-def _pick_highest_priority_reason(reasons: Sequence[str]) -> str:
+def pick_highest_priority_reason(reasons: Sequence[str]) -> str:
     """Return the highest-priority trigger reason across a coalesced burst."""
     if not reasons:
         return "inbound"
@@ -600,6 +600,7 @@ class SessionActor:
         self._debounce_handle: asyncio.TimerHandle | None = None
 
         self._ambient_turn_times: deque[float] = deque(maxlen=64)
+        self._reconsidering: bool = False
 
         self._active_turn_task: asyncio.Task[None] | None = None
         self._active_cancel_event: asyncio.Event | None = None
@@ -797,10 +798,13 @@ class SessionActor:
             return
 
         now_wall = time.time()
+        # Keep passive history visible without carrying an earlier @bot into
+        # this turn's tool authorization. An active redelivery takes priority.
+        active_ids = {ev.msg_id for ev in self._pending_burst if ev.msg_id}
         passive_context = [
-            ev
+            ev.model_copy(update={"context_only": True})
             for ev in self._passive_buffer
-            if ev.timestamp <= 0 or (now_wall - ev.timestamp) <= 600.0
+            if ev.msg_id not in active_ids and (ev.timestamp <= 0 or (now_wall - ev.timestamp) <= 600.0)
         ]
         self._passive_buffer.clear()
 
@@ -820,7 +824,7 @@ class SessionActor:
                 seen.add(ev.msg_id)
             combined.append(ev)
 
-        trigger_reason = _pick_highest_priority_reason(reasons)
+        trigger_reason = pick_highest_priority_reason(reasons)
         now_mono = time.monotonic()
         self._active_turn_batch = list(burst)
         self._active_turn_burst = burst
@@ -861,6 +865,16 @@ class SessionActor:
         }
         if _supports_kwarg(self.agent_loop.run_turn, "on_inbound_committed"):
             run_kwargs["on_inbound_committed"] = _mark_committed
+        # Only yield an unsolicited turn to a burst which will already run.
+        # Passive messages (including other bots) cannot force another model call.
+        if (
+            trigger_reason == "ambient_human_group"
+            and not self._reconsidering
+            and _supports_kwarg(self.agent_loop.run_turn, "has_pending_human")
+        ):
+            run_kwargs["has_pending_human"] = lambda: any(
+                ev.sender_role in ("human", "owner") for ev in self._pending_burst
+            )
 
         try:
             outcome = await self.agent_loop.run_turn(
@@ -893,9 +907,13 @@ class SessionActor:
             self._schedule_pending_flush()
             return
 
+        # Let the next completed decision stand even in a continuously busy group.
+        self._reconsidering = outcome.action_taken == "superseded"
         if trigger_reason == "ambient_human_group" and outcome.action_taken in (
+            "superseded",
             "stay_silent",
             "stay_silent_empty",
+            "stay_silent_fallback_blocked",
         ):
             self._refund_ambient_ts()
 
@@ -937,7 +955,8 @@ class SessionActor:
             delivery = await self.delivery_worker.deliver(
                 self.session_key,
                 outcome.bubbles,
-                outbound_enabled=self.config.outbound_enabled,
+                # A later switch to Live must not promote an in-flight Shadow draft.
+                outbound_enabled=self.config.outbound_enabled and not outcome.trace.shadow_mode,
                 abort_event=abort_event,
                 on_first_shipped=_mark_first_shipped,
             )
