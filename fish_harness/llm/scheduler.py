@@ -18,10 +18,19 @@ logger = logging.getLogger("fish_harness.llm.scheduler")
 T = TypeVar("T")
 
 
+def _normalize_max_concurrency(value: int | None) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise ValueError("max_concurrency must be an integer or None")
+    iv = int(value)
+    return iv if iv > 0 else None
+
+
 @dataclass
 class _ProviderBucket:
     provider_key: str
-    max_concurrency: int
+    max_concurrency: int | None = None
     active_fg: int = 0
     active_bg: int = 0
     fg_waiters: deque[asyncio.Future[bool]] = field(default_factory=deque)
@@ -37,6 +46,10 @@ class _ProviderBucket:
             self.bg_waiters.popleft()
 
     @property
+    def is_unlimited(self) -> bool:
+        return self.max_concurrency is None
+
+    @property
     def queued_fg(self) -> int:
         return sum(1 for f in self.fg_waiters if not f.done())
 
@@ -45,19 +58,23 @@ class _ProviderBucket:
         return sum(1 for f in self.bg_waiters if not f.done())
 
     def can_grant_fg(self) -> bool:
+        if self.max_concurrency is None:
+            return True
         return (self.active_fg + self.active_bg) < self.max_concurrency
 
     def can_grant_bg(self) -> bool:
+        if self.max_concurrency is None:
+            return True
         if (self.active_fg + self.active_bg) >= self.max_concurrency:
             return False
         if self.active_bg >= 1:
             return False
         q_fg = self.queued_fg
-        if self.max_concurrency <= 1:
-            return self.active_fg == 0 and q_fg == 0
         if q_fg > 0:
             return False
-        return (self.active_fg + q_fg) < 2
+        if self.max_concurrency <= 1:
+            return self.active_fg == 0
+        return self.active_fg < max(1, self.max_concurrency - 1)
 
     def snapshot(self) -> SchedulerSnapshot:
         now = time.monotonic()
@@ -75,24 +92,28 @@ class _ProviderBucket:
 
 
 class ProviderConcurrencyScheduler:
-    """Global account-keyed priority queue protecting shared provider concurrency limits.
+    """Global account-keyed priority queue with optional client-side concurrency limits.
 
     Rules:
-    - Foreground lane may occupy up to ``max_concurrency`` slots (default 3 live, 1 shadow).
-    - Background lane is capped at 1 active slot and yields whenever ``>=2`` foreground
-      requests are active/waiting (or ``>=1`` when ``max_concurrency == 1``).
+    - When ``max_concurrency`` is ``None`` (or ``<= 0``, default unlimited): ``acquire()``
+      never blocks or queues while still tracking active foreground/background counters and
+      providing HTTP 429 cooldown + jittered backoff retries.
+    - When ``max_concurrency >= 1`` (capped mode):
+      * Foreground lane may occupy up to ``max_concurrency`` slots.
+      * Background lane is capped at 1 active slot and yields whenever ``active_fg >= 1``
+        (when ``N == 1``) or ``active_fg >= max(1, N - 1)`` / ``queued_fg > 0`` (when ``N >= 2``).
     - Waiter cancellation cleans up without ever leaking a permit.
     - 429 retry helper releases the slot BEFORE sleeping with jitter (2.0-5.0s).
     """
 
     def __init__(
         self,
-        max_concurrency: int = 3,
+        max_concurrency: int | None = None,
         *,
         default_provider_key: str = "chat",
         jitter_range: tuple[float, float] = (2.0, 5.0),
     ) -> None:
-        self._default_max_concurrency = max(1, int(max_concurrency))
+        self._default_max_concurrency = _normalize_max_concurrency(max_concurrency)
         self.default_provider_key = default_provider_key
         self._jitter_range = jitter_range
         self._buckets: dict[str, _ProviderBucket] = {
@@ -115,11 +136,11 @@ class ProviderConcurrencyScheduler:
 
     def set_max_concurrency(
         self,
-        max_concurrency: int,
+        max_concurrency: int | None,
         *,
         provider_key: str | None = None,
     ) -> None:
-        new_max = max(1, int(max_concurrency))
+        new_max = _normalize_max_concurrency(max_concurrency)
         if provider_key is None:
             self._default_max_concurrency = new_max
             for bucket in self._buckets.values():
@@ -169,7 +190,14 @@ class ProviderConcurrencyScheduler:
         bucket._prune_waiters()
 
         acquired = False
-        if lane == "foreground":
+        if bucket.is_unlimited:
+            if lane == "foreground":
+                bucket.active_fg += 1
+            else:
+                bucket.active_bg += 1
+            bucket.total_requests += 1
+            acquired = True
+        elif lane == "foreground":
             if not bucket.fg_waiters and bucket.can_grant_fg():
                 bucket.active_fg += 1
                 bucket.total_requests += 1

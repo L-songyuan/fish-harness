@@ -10,7 +10,7 @@ import re
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, computed_field, field_validator
 
 ChatType = Literal["private", "group"]
 SenderRole = Literal["owner", "human", "peer_bot", "self", "system"]
@@ -516,7 +516,7 @@ class SchedulerSnapshot(BaseModel):
     """Live telemetry snapshot from ProviderConcurrencyScheduler."""
 
     provider_key: str
-    max_concurrency: int
+    max_concurrency: int | None = None
     active_fg: int = 0
     active_bg: int = 0
     queued_fg: int = 0
@@ -524,6 +524,21 @@ class SchedulerSnapshot(BaseModel):
     total_429s: int = 0
     total_requests: int = 0
     cooldown_remaining_s: float = 0.0
+
+    @field_validator("max_concurrency", mode="before")
+    @classmethod
+    def _normalize_max_concurrency(cls, value: Any) -> int | None:
+        if value is None or value == "":
+            return None
+        if isinstance(value, bool):
+            raise ValueError("max_concurrency must be an integer or None")
+        iv = int(value)
+        return iv if iv > 0 else None
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def limit_enabled(self) -> bool:
+        return self.max_concurrency is not None
 
 
 class TurnTrace(BaseModel):

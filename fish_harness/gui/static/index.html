@@ -913,13 +913,11 @@
         <div class="grid-2" style="margin-bottom:16px;">
           <div class="card">
             <div class="card-header">
-              <div class="card-title" id="sched-card-title">LLM 并发槽位监控 (Primary LLM)</div>
-              <span class="badge badge-cyan" id="sched-cap-badge">cap: 1 / 3</span>
+              <div class="card-title" id="sched-card-title">LLM 并发监控 (Primary LLM)</div>
+              <span class="badge badge-emerald" id="sched-cap-badge">无上限</span>
             </div>
             <div class="slot-grid" id="sched-slots">
-              <div class="slot-box">槽位 1 · 空闲</div>
-              <div class="slot-box reserved">槽位 2 · 影子保护</div>
-              <div class="slot-box reserved">槽位 3 · 影子保护</div>
+              <div class="slot-box" style="grid-column:1 / -1;">活跃 前台 0 / 后台 0 · 未启用客户端并发上限</div>
             </div>
             <div class="grid-4" style="gap:8px;margin-top:10px;">
               <div class="inbound-item" style="text-align:center;">
@@ -1512,6 +1510,10 @@
       const ksDesc = document.getElementById('ks-desc');
       const ksBtn = document.getElementById('ks-toggle-btn');
 
+      const rawCap = sched.max_concurrency;
+      const capNum = (rawCap === null || rawCap === undefined) ? 0 : Number(rawCap);
+      const isUnlimited = !Number.isFinite(capNum) || capNum <= 0;
+
       if (isLocked) {
         pill.className = 'mode-pill locked';
         document.getElementById('sidebar-mode-dot').className = 'dot dot-rose';
@@ -1542,7 +1544,9 @@
         ksBadge.className = 'badge badge-amber';
         ksBadge.textContent = '只读影子模式 · SHADOW SAFE';
         ksTitle.textContent = '所有 QQ 发送/撤回/戳一戳已被硬拦截（仅记录 Dry-Run 轨迹与性能指标）';
-        ksDesc.textContent = '可安全观察入站消息与工具轨迹，零消息干扰，并发上限自动保护。';
+        ksDesc.textContent = isUnlimited
+          ? '可安全观察入站消息与工具轨迹，零消息干扰。'
+          : '可安全观察入站消息与工具轨迹，零消息干扰，并发上限自动保护。';
         ksBtn.className = 'btn btn-amber';
         ksBtn.textContent = '切换到正式发送模式…';
       }
@@ -1557,35 +1561,48 @@
       document.getElementById('badge-emojis').textContent = fmtNum(cnt.emojis_total || 0);
 
       // Dynamic provider concurrency visual gauge
-      const cap = Math.max(1, Number(sched.max_concurrency || 1));
-      const configuredMax = Math.max(cap, Number(sched.configured_max_concurrency || st.chat_max_concurrency || cap));
-      const visualSlots = Math.min(12, configuredMax);
       const fg = Number(sched.active_fg || 0);
       const bg = Number(sched.active_bg || 0);
+      const activeTotal = fg + bg;
       document.getElementById('sched-card-title').textContent = `${providerName} 并发监控${chatModel ? ` (${chatModel})` : ''}`;
-      document.getElementById('sched-cap-badge').textContent = `cap: ${cap} / ${configuredMax}`;
       document.getElementById('sched-fg').textContent = fmtNum(fg);
       document.getElementById('sched-bg').textContent = fmtNum(bg);
       document.getElementById('sched-queued').textContent = fmtNum((sched.queued_fg || 0) + (sched.queued_bg || 0));
       document.getElementById('sched-429').textContent = fmtNum(sched.total_429 || 0);
 
+      const capBadge = document.getElementById('sched-cap-badge');
       const slotsEl = document.getElementById('sched-slots');
-      let fgLeft = fg, bgLeft = bg;
-      let slotsHtml = '';
-      for (let i = 1; i <= visualSlots; i++) {
-        if (i > cap) {
-          slotsHtml += `<div class="slot-box reserved">槽位 ${i}<br/>影子模式保护</div>`;
-        } else if (fgLeft > 0) {
-          fgLeft--;
-          slotsHtml += `<div class="slot-box fg">槽位 ${i}<br/>FG 前台推理中</div>`;
-        } else if (bgLeft > 0) {
-          bgLeft--;
-          slotsHtml += `<div class="slot-box bg">槽位 ${i}<br/>BG 后台任务中</div>`;
-        } else {
-          slotsHtml += `<div class="slot-box">槽位 ${i}<br/>空闲可用</div>`;
+      if (isUnlimited) {
+        capBadge.className = 'badge badge-emerald';
+        capBadge.textContent = '无上限';
+        slotsEl.innerHTML = `<div class="slot-box${activeTotal > 0 ? ' fg' : ''}" style="grid-column:1 / -1;">活跃 前台 ${fmtNum(fg)} / 后台 ${fmtNum(bg)} · 未启用客户端并发上限</div>`;
+      } else {
+        const cap = Math.floor(capNum);
+        const rawConfigured = sched.configured_max_concurrency ?? st.chat_max_concurrency;
+        const configuredNum = (rawConfigured === null || rawConfigured === undefined) ? 0 : Number(rawConfigured);
+        const configuredMax = (Number.isFinite(configuredNum) && configuredNum >= cap) ? Math.floor(configuredNum) : cap;
+        const visualSlots = Math.min(12, configuredMax);
+        capBadge.className = 'badge badge-cyan';
+        capBadge.textContent = configuredMax > cap
+          ? `活跃 ${fmtNum(activeTotal)} / ${cap} 槽 (配置 ${configuredMax})`
+          : `活跃 ${fmtNum(activeTotal)} / ${cap} 槽`;
+        let fgLeft = fg, bgLeft = bg;
+        let slotsHtml = '';
+        for (let i = 1; i <= visualSlots; i++) {
+          if (i > cap) {
+            slotsHtml += `<div class="slot-box reserved">槽位 ${i}<br/>影子模式保护</div>`;
+          } else if (fgLeft > 0) {
+            fgLeft--;
+            slotsHtml += `<div class="slot-box fg">槽位 ${i}<br/>FG 前台推理中</div>`;
+          } else if (bgLeft > 0) {
+            bgLeft--;
+            slotsHtml += `<div class="slot-box bg">槽位 ${i}<br/>BG 后台任务中</div>`;
+          } else {
+            slotsHtml += `<div class="slot-box">槽位 ${i}<br/>空闲可用</div>`;
+          }
         }
+        slotsEl.innerHTML = slotsHtml;
       }
-      slotsEl.innerHTML = slotsHtml;
 
       document.getElementById('kpi-mem-count').textContent = `${fmtNum(cnt.memory_entries || 0)} 条`;
       document.getElementById('kpi-asset-meta').textContent = `置顶 ${cnt.pinned_facts || 0} · 画像 ${cnt.person_profiles || 0} · 表情 ${cnt.emojis_registered || 0}/${cnt.emojis_total || 0}`;
@@ -2281,16 +2298,22 @@
       const modal = document.getElementById('outbound-modal');
       const guard = document.getElementById('modal-live-guard');
       const btn = document.getElementById('modal-confirm-btn');
-      const maxSlots = Number(state.status?.chat_max_concurrency || 3);
+      const rawMaxSlots = state.status?.chat_max_concurrency;
+      const maxSlotsNum = (rawMaxSlots === null || rawMaxSlots === undefined) ? 0 : Number(rawMaxSlots);
+      const hasConcurrencyCap = Number.isFinite(maxSlotsNum) && maxSlotsNum > 0;
       if (isLive) {
         document.getElementById('modal-title').textContent = '紧急切回：只读影子模式';
-        document.getElementById('modal-body').textContent = '将立即关闭所有真实 QQ 出站动作（消息/表情/语音/撤回），并将并发限制切回影子保护档位。';
+        document.getElementById('modal-body').textContent = hasConcurrencyCap
+          ? '将立即关闭所有真实 QQ 出站动作（消息/表情/语音/撤回），并将并发限制切回影子保护档位。'
+          : '将立即关闭所有真实 QQ 出站动作（消息/表情/语音/撤回），切回只读影子模式。';
         guard.style.display = 'none';
         btn.className = 'btn btn-danger';
         btn.textContent = '立即切回影子模式';
       } else {
         document.getElementById('modal-title').textContent = '开启正式发送模式 (LIVE)';
-        document.getElementById('modal-body').textContent = `开启后 FishHarness 将直接通过 OneBot 发送消息至 QQ，同时启用配置的完整并发配额（${maxSlots} 槽位）。`;
+        document.getElementById('modal-body').textContent = hasConcurrencyCap
+          ? `开启后 FishHarness 将直接通过 OneBot 发送消息至 QQ，同时启用配置的完整并发配额（${Math.floor(maxSlotsNum)} 槽位）。`
+          : '开启后 FishHarness 将直接通过 OneBot 发送消息至 QQ（当前未启用客户端并发上限）。';
         guard.style.display = '';
         document.getElementById('modal-confirm-input').value = '';
         btn.className = 'btn btn-emerald';

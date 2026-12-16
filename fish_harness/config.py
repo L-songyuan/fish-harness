@@ -198,9 +198,19 @@ class ChatProviderConfig(ProviderEndpointConfig):
     base_url: str = "https://api.deepseek.com/v1"
     model: str = "deepseek-chat"
     timeout_s: float = 240.0
-    max_concurrency: int = 3
-    shadow_max_concurrency: int = 1
+    max_concurrency: int | None = None
+    shadow_max_concurrency: int | None = None
     effort_map: dict[str, str] = Field(default_factory=lambda: dict(DEFAULT_EFFORT_MAP))
+
+    @field_validator("max_concurrency", "shadow_max_concurrency", mode="before")
+    @classmethod
+    def _normalize_optional_concurrency(cls, value: Any) -> int | None:
+        if value is None or value == "":
+            return None
+        if isinstance(value, bool):
+            raise ValueError("Concurrency limit must be an integer or None")
+        iv = int(value)
+        return iv if iv > 0 else None
     send_reasoning_effort: bool = True
     main_reasoning_effort: ReasoningEffort = "low"
     subagent_reasoning_effort: ReasoningEffort = "high"
@@ -779,10 +789,14 @@ class HarnessConfig(BaseModel):
         return self.image_gen.scheduler_bucket_key("image_gen")
 
     @property
-    def effective_max_concurrency(self) -> int:
+    def effective_max_concurrency(self) -> int | None:
         if self.onebot.outbound_enabled:
-            return max(1, self.chat.max_concurrency)
-        return max(1, self.chat.shadow_max_concurrency)
+            return self.chat.max_concurrency
+        if self.chat.shadow_max_concurrency is not None:
+            return self.chat.shadow_max_concurrency
+        if self.chat.max_concurrency is not None:
+            return min(1, self.chat.max_concurrency)
+        return None
 
     @property
     def main_reasoning_effort(self) -> ReasoningEffort:
@@ -1180,8 +1194,15 @@ base_url = "https://api.deepseek.com/v1"
 # api_key = ""  # Recommended: set DEEPSEEK_API_KEY or OPENAI_API_KEY in .env
 model = "deepseek-chat"
 timeout_s = 240.0
-max_concurrency = 3
-shadow_max_concurrency = 1
+# Optional client-side concurrency limit:
+#   0 or omitted = unlimited (recommended for official APIs / OpenRouter / vLLM)
+#   positive integer N (e.g. 3) = cap in-flight requests for concurrency-capped plans/relays;
+#   endpoints sharing the same origin + api_key (Chat/Embedding/ImageGen) automatically share one pool
+max_concurrency = 0
+# Optional shadow-mode concurrency override:
+#   0 or omitted = follows max_concurrency (unlimited if uncapped, or 1-slot safe default when max_concurrency > 0);
+#   set to 1 explicitly if sharing a concurrency-capped account with another running bot
+shadow_max_concurrency = 0
 direct_no_proxy = false
 no_proxy_hosts = []
 send_reasoning_effort = true

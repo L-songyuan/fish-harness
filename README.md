@@ -213,11 +213,31 @@ FishHarness 自带零外部前端构建依赖的深色实时控制台（默认�
 
 | 能力模块 | 配置段 | 兼容服务 | 说明 |
 | --- | --- | --- | --- |
-| **主聊天 / 视觉 / 推理** | `[chat]` | **DeepSeek 官方 API** (`api.deepseek.com/v1`)、各类 OpenAI 兼容中转、SiliconFlow、自建 **vLLM / SGLang** | 支持自定义 `effort_map`、`send_reasoning_effort`、账户级并发调度 `max_concurrency` 及 `no_proxy_hosts` |
+| **主聊天 / 视觉 / 推理** | `[chat]` | **DeepSeek 官方 API** (`api.deepseek.com/v1`)、各类 OpenAI 兼容中转、SiliconFlow、自建 **vLLM / SGLang** | 支持自定义 `effort_map`、`send_reasoning_effort`、按需客户端并发调度 `max_concurrency`（默认不限）及 `no_proxy_hosts` |
 | **向量检索（可选）** | `[embedding]` | OpenAI `/embeddings`、SiliconFlow（如 Qwen3-Embedding / BGE）、vLLM / Ollama 兼容端点 | 默认关闭，未配置 Key 时**自动无痛降级为纯 SQLite FTS5**；开启后启用 FTS5 + 内存 NumPy Float32 混合检索（`<5ms`） |
 | **语音识别 ASR（可选）** | `[asr]` | OpenAI `/audio/transcriptions` 及兼容端点（Whisper / SenseVoice / FunAudio 等） | 自动将 QQ 语音条转写为文本并注入上下文 |
 | **语音合成 TTS（可选）** | `[tts]` | OpenAI `/audio/speech`（`provider = "openai"`）或 MiMo TTS（`provider = "mimo"`） | 驱动 `send_voice` 终端动作发送语音消息 |
 | **图像生成（可选）** | `[image_gen]` | 任意 OpenAI 兼容 `/images/generations` 端点 | 同时支持 `b64_json` 与经 SSRF 校验的 `url` 返回 |
+
+### 并发限制按需配置（Optional Concurrency Limiting）
+
+不同模型服务的限流机制差异很大，因此 FishHarness 默认**不启用客户端并发上限**（`max_concurrency = 0` 或省略），仅在你需要保护严格并发槽位配额时按需开启：
+
+| 服务类型 | 推荐配置 | 行为说明 |
+| --- | --- | --- |
+| **DeepSeek 官方 API / OpenRouter / 自建 vLLM & SGLang** | 保持默认 `max_concurrency = 0`（或省略） | 不在客户端人为排队阻塞，最大化并发吞吐；如遇偶发 `HTTP 429` 仍会自动触发抖动退避重试（`2–5s` jitter backoff） |
+| **限并发中转 / 固定并发槽套餐 / 团队共享 Key** | 显式设置 `max_concurrency = N`（例如 `3`） | 启用**同源同 Key 共享并发池**（Chat / Embedding / 生图若指向相同 `origin + api_key` 自动合并计数）、**前台优先 / 后台自动让路**调度及 `429` 释放槽位退避 |
+
+```toml
+[chat]
+# 默认不限并发（适合官方 API / OpenRouter / 自建推理服务）：
+max_concurrency = 0
+shadow_max_concurrency = 0
+
+# 若使用严格限并发中转/套餐（例如单账号 3 路并发），改为正整数即可：
+# max_concurrency = 3
+# shadow_max_concurrency = 1  # 0/省略时在 max_concurrency > 0 下自动回落为 1 槽，避免与旧实例争抢配额
+```
 
 ### 联网搜索与网页抓取（`[web_search]`）
 

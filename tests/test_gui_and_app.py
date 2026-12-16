@@ -1168,3 +1168,50 @@ async def test_gui_utf8_json_charset_heartbeat_iso_and_trace_ui_states(gui_env):
         assert "actionBadgeClass" in html
         assert "本轮被新消息打断/抢占 (preempted)" in html
         assert "trace-session-filter" in html
+
+
+@pytest.mark.asyncio
+async def test_gui_unlimited_concurrency_status_config_and_dashboard(tmp_path: Path):
+    from fish_harness.app import FishHarnessApp
+
+    cfg = HarnessConfig(
+        data_dir=tmp_path / "unlimited_rt",
+        bot_qq=BOT_QQ,
+        owner_qq=OWNER_QQ,
+        allowed_group_ids=[GROUP_ID],
+        outbound_enabled=False,
+    )
+    assert cfg.chat.max_concurrency is None
+    assert cfg.effective_max_concurrency is None
+
+    harness = FishHarnessApp(cfg, enable_onebot=False, enable_sleep_time=False)
+    try:
+        transport = httpx.ASGITransport(app=harness.gui_app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:18002") as client:
+            st = (await client.get("/api/status")).json()
+            assert st["chat_max_concurrency"] is None
+            assert st["scheduler"]["max_concurrency"] is None
+            assert st["scheduler"]["limit_enabled"] is False
+            assert st["scheduler"]["configured_max_concurrency"] is None
+
+            cfg_json = (await client.get("/api/config")).json()["config"]
+            assert cfg_json["providers"]["chat"]["max_concurrency"] is None
+            assert cfg_json["providers"]["chat"]["shadow_max_concurrency"] is None
+            assert cfg_json["effective_max_concurrency"] is None
+
+            # Outbound mode toggle in unlimited mode must serialize null cleanly and never fail logging!
+            r_live = await client.post("/api/control/outbound", json={"outbound_enabled": True, "confirm": True})
+            assert r_live.status_code == 200
+            assert r_live.json()["max_concurrency"] is None
+            assert harness.scheduler.snapshot().max_concurrency is None
+
+            r_shadow = await client.post("/api/control/outbound", json={"outbound_enabled": False})
+            assert r_shadow.status_code == 200
+            assert r_shadow.json()["max_concurrency"] is None
+            assert harness.scheduler.snapshot().max_concurrency is None
+
+            html = (await client.get("/")).text
+            assert "无上限" in html
+            assert "未启用客户端并发上限" in html
+    finally:
+        await harness.stop()

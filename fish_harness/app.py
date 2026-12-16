@@ -569,10 +569,11 @@ class FishHarnessApp:
         if self.onebot_gateway is not None:
             self.onebot_gateway.outbound_enabled = target
         self.scheduler.set_max_concurrency(self.config.effective_max_concurrency)
+        eff_conc = self.config.effective_max_concurrency
         logger.info(
-            "Outbound mode switched -> %s (max_concurrency=%d)",
+            "Outbound mode switched -> %s (max_concurrency=%s)",
             "LIVE" if target else "SHADOW",
-            self.config.effective_max_concurrency,
+            "unlimited" if eff_conc is None else eff_conc,
         )
 
     async def run_sleep_time_now(self, *, session_key: str | None = None) -> dict[str, Any]:

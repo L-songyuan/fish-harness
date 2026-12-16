@@ -61,8 +61,12 @@ base_url = "https://api.deepseek.com/v1"
 # api_key = ""  # Recommended: set DEEPSEEK_API_KEY or OPENAI_API_KEY in .env
 model = "deepseek-chat"
 timeout_s = 240.0
-max_concurrency = 3
-shadow_max_concurrency = 1
+# 客户端并发限制（按需配置）：
+#   0 或省略 = 不限制并发；若使用限并发中转/套餐，可设为正整数如 3，将自动按 origin+api_key 合并 Chat/Embedding/生图并发池
+max_concurrency = 0
+# 影子模式并发限制：
+#   0 = 跟随 max_concurrency（当 max_concurrency > 0 时影子模式默认退回 1 槽保护；若与旧机器人共用限并发账号可设为 1）
+shadow_max_concurrency = 0
 direct_no_proxy = false
 no_proxy_hosts = []
 send_reasoning_effort = true

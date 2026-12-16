@@ -464,9 +464,11 @@ def create_gui_app(
         cfg = _cfg()
         sched = _scheduler()
         if sched is None:
+            eff_max = cfg.effective_max_concurrency
             return {
                 "provider": cfg.chat.name or cfg.chat_provider_key,
-                "max_concurrency": cfg.effective_max_concurrency,
+                "max_concurrency": eff_max,
+                "limit_enabled": eff_max is not None and eff_max > 0,
                 "configured_max_concurrency": cfg.chat.max_concurrency,
                 "active_fg": 0,
                 "active_bg": 0,
@@ -481,6 +483,7 @@ def create_gui_app(
             "provider": cfg.chat.name or snap.provider_key,
             "bucket": snap.provider_key,
             "max_concurrency": snap.max_concurrency,
+            "limit_enabled": snap.limit_enabled,
             "configured_max_concurrency": cfg.chat.max_concurrency,
             "active_fg": snap.active_fg,
             "active_bg": snap.active_bg,

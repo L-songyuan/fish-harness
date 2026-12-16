@@ -220,7 +220,9 @@ def test_clean_persona_starter_toml_and_secret_isolation(tmp_path: Path, monkeyp
 
     cfg = HarnessConfig.load(config_path=cfg_file, gui_port=18999)
     assert cfg.outbound_enabled is False
-    assert cfg.effective_max_concurrency == 1
+    assert cfg.chat.max_concurrency is None
+    assert cfg.chat.shadow_max_concurrency is None
+    assert cfg.effective_max_concurrency is None
     assert cfg.gui_port == 18999
     assert cfg.chat.get_api_key() == "OSENV_CHAT_SECRET_OVERRIDE_999"
     assert cfg.embedding.get_api_key() == "DOTENV_EMB_SECRET_002"
@@ -239,11 +241,31 @@ def test_clean_persona_starter_toml_and_secret_isolation(tmp_path: Path, monkeyp
     assert cfg_priv.is_allowed_private_user("500009") is True
     assert cfg_priv.is_allowed_private_user("999999") is False
 
-    # Pure defaults without any key -> embedding disabled & inactive
+    # Pure defaults without any key -> embedding disabled & inactive, concurrency unlimited
     cfg_default = HarnessConfig()
     assert cfg_default.embedding.enabled is False
     assert cfg_default.embedding.is_active is False
     assert cfg_default.onebot_ws_url == "ws://127.0.0.1:3001"
+    assert cfg_default.chat.max_concurrency is None
+    assert cfg_default.chat.shadow_max_concurrency is None
+    assert cfg_default.effective_max_concurrency is None
+
+    # Repo config.example.toml loads cleanly with unlimited default
+    example_toml = Path(__file__).resolve().parents[1] / "config.example.toml"
+    cfg_example = HarnessConfig.load(config_path=example_toml)
+    assert cfg_example.chat.max_concurrency is None
+    assert cfg_example.chat.shadow_max_concurrency is None
+    assert cfg_example.effective_max_concurrency is None
+    assert cfg_example.with_overrides(outbound_enabled=True).effective_max_concurrency is None
+
+    # Capped concurrency semantics: shadow falls back to min(1, max_concurrency) unless overridden
+    cfg_capped = HarnessConfig(max_concurrency=3, outbound_enabled=False)
+    assert cfg_capped.chat.max_concurrency == 3
+    assert cfg_capped.chat.shadow_max_concurrency is None
+    assert cfg_capped.effective_max_concurrency == 1
+    assert cfg_capped.with_overrides(outbound_enabled=True).effective_max_concurrency == 3
+    assert cfg_capped.with_overrides(shadow_max_concurrency=2, outbound_enabled=False).effective_max_concurrency == 2
+    assert HarnessConfig(max_concurrency=0, shadow_max_concurrency=-1).effective_max_concurrency is None
 
     # Secrets MUST NEVER leak in to_safe_dict() or repr()
     safe_json = json.dumps(cfg.to_safe_dict(), ensure_ascii=False)
@@ -296,6 +318,135 @@ async def test_scheduler_priority_and_bg_yield() -> None:
     snap = sched.snapshot()
     assert snap.active_fg == 0 and snap.active_bg == 0
     assert snap.queued_fg == 0 and snap.queued_bg == 0
+
+
+@pytest.mark.asyncio
+async def test_scheduler_unlimited_mode_counters_and_429_retry() -> None:
+    for init_val in (None, 0, -3):
+        sched = ProviderConcurrencyScheduler(max_concurrency=init_val, jitter_range=(0.02, 0.03))
+        snap0 = sched.snapshot()
+        assert snap0.max_concurrency is None
+        assert snap0.limit_enabled is False
+
+        # 6 FG + 2 BG simultaneous callers MUST all enter without blocking/queuing!
+        all_entered = asyncio.Event()
+        release = asyncio.Event()
+        entered = 0
+
+        async def _worker(lane: str) -> None:
+            nonlocal entered
+            async with sched.acquire(lane):  # type: ignore[arg-type]
+                entered += 1
+                if entered == 8:
+                    all_entered.set()
+                await release.wait()
+
+        tasks = [
+            *[asyncio.create_task(_worker("foreground")) for _ in range(6)],
+            *[asyncio.create_task(_worker("background")) for _ in range(2)],
+        ]
+        await asyncio.wait_for(all_entered.wait(), timeout=1.0)
+        snap_mid = sched.snapshot()
+        assert snap_mid.active_fg == 6
+        assert snap_mid.active_bg == 2
+        assert snap_mid.queued_fg == 0
+        assert snap_mid.queued_bg == 0
+        assert snap_mid.total_requests == 8
+        release.set()
+        await asyncio.gather(*tasks)
+        snap_done = sched.snapshot()
+        assert snap_done.active_fg == 0 and snap_done.active_bg == 0
+
+        # 429 retry + cooldown still works cleanly in unlimited mode.
+        attempts = 0
+
+        async def _flaky() -> str:
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise RateLimitError("rate limited", retry_after=0.03)
+            return "recovered"
+
+        res = await sched.run_with_retry(_flaky, lane="foreground", max_retries=2)
+        assert res == "recovered"
+        assert attempts == 2
+        snap_429 = sched.snapshot()
+        assert snap_429.total_429s == 1
+        assert snap_429.active_fg == 0
+
+
+@pytest.mark.asyncio
+async def test_scheduler_dynamic_set_max_concurrency_unlimited_wakes_waiters() -> None:
+    sched = ProviderConcurrencyScheduler(max_concurrency=1)
+    assert sched.snapshot().limit_enabled is True
+
+    hold_first = asyncio.Event()
+    release_all = asyncio.Event()
+    woke_count = 0
+    all_woke = asyncio.Event()
+
+    async def _first_fg() -> None:
+        async with sched.acquire("foreground"):
+            hold_first.set()
+            await release_all.wait()
+
+    async def _waiter(lane: str) -> None:
+        nonlocal woke_count
+        async with sched.acquire(lane):  # type: ignore[arg-type]
+            woke_count += 1
+            if woke_count == 4:
+                all_woke.set()
+            await release_all.wait()
+
+    t0 = asyncio.create_task(_first_fg())
+    await asyncio.wait_for(hold_first.wait(), timeout=1.0)
+    waiters = [
+        asyncio.create_task(_waiter("foreground")),
+        asyncio.create_task(_waiter("foreground")),
+        asyncio.create_task(_waiter("background")),
+        asyncio.create_task(_waiter("background")),
+    ]
+    await asyncio.sleep(0.03)
+    assert sched.snapshot().queued_fg == 2
+    assert sched.snapshot().queued_bg == 2
+
+    # Switching to unlimited (None) MUST immediately wake every queued FG and BG waiter!
+    sched.set_max_concurrency(None)
+    await asyncio.wait_for(all_woke.wait(), timeout=1.0)
+    snap = sched.snapshot()
+    assert snap.max_concurrency is None
+    assert snap.limit_enabled is False
+    assert snap.active_fg == 3
+    assert snap.active_bg == 2
+    assert snap.queued_fg == 0 and snap.queued_bg == 0
+
+    release_all.set()
+    await asyncio.gather(t0, *waiters)
+    assert sched.snapshot().active_fg == 0 and sched.snapshot().active_bg == 0
+
+    # Switching back to capped N=2 preserves fg >= max(1, N - 1) background yield semantics.
+    sched.set_max_concurrency(2)
+    assert sched.snapshot().max_concurrency == 2
+    assert sched.snapshot().limit_enabled is True
+    bg_entered = asyncio.Event()
+    fg_release = asyncio.Event()
+
+    async def _hold_one_fg() -> None:
+        async with sched.acquire("foreground"):
+            await fg_release.wait()
+
+    async def _try_bg() -> None:
+        async with sched.acquire("background"):
+            bg_entered.set()
+
+    tf = asyncio.create_task(_hold_one_fg())
+    await asyncio.sleep(0.02)
+    tb = asyncio.create_task(_try_bg())
+    await asyncio.sleep(0.03)
+    assert not bg_entered.is_set(), "For N=2, background must yield when active_fg >= max(1, N-1) == 1"
+    fg_release.set()
+    await asyncio.gather(tf, tb)
+    assert bg_entered.is_set()
 
 
 @pytest.mark.asyncio

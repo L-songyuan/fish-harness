@@ -334,13 +334,14 @@ async def _serve_app(args: argparse.Namespace) -> int:
             except Exception:
                 pass
 
+    eff_conc = cfg.effective_max_concurrency
     logging.getLogger("fish_harness.cli").info(
-        "FishHarness Web GUI listening on http://%s:%d (mode=%s, onebot=%s, concurrency=%d)",
+        "FishHarness Web GUI listening on http://%s:%d (mode=%s, onebot=%s, concurrency=%s)",
         cfg.gui_host,
         cfg.gui_port,
         "live" if cfg.outbound_enabled else "shadow",
         not args.no_onebot,
-        cfg.effective_max_concurrency,
+        "unlimited" if eff_conc is None else eff_conc,
     )
     try:
         await app.serve_forever(stop_event=stop_event)
