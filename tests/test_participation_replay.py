@@ -21,7 +21,9 @@ async def test_replay_labels_do_not_enter_prompt_or_change_hard_checks(tmp_path)
     assert card.participation_counts == {"correct_reply": 2, "unexpected_reply": 2, "correct_passive": 1}
     assert card.total_invariant_violations == 0 and len(provider.calls) == 4
     assert "unexpected_reply=2" in card.to_markdown_summary()
-    for request, reason in zip(provider.calls, ["ambient_human_group", "at_bot", "ambient_human_group", "reply_to_bot"]):
+    for request, reason in zip(
+        provider.calls, ["ambient_human_group", "at_bot", "ambient_human_group", "reply_to_bot"]
+    ):
         tail = str(request["messages"][-1].content)
         assert f"trigger: {reason}" in tail
         assert "expect_reply" not in tail and "group_ambient_banter" not in tail
@@ -35,7 +37,11 @@ async def test_replay_separates_deliberate_silence_from_blocked_and_empty_output
     runner = ShadowReplayRunner(HarnessConfig(data_dir=tmp_path), mock_provider=provider)
     card = await runner.run(dataset)
     assert [r.participation for r in card.results] == [
-        "correct_silence", "missed_reply", "unresolved", "unresolved", "correct_passive",
+        "correct_silence",
+        "missed_reply",
+        "unresolved",
+        "unresolved",
+        "correct_passive",
     ]
     assert card.results[2].action_taken == "stay_silent_fallback_blocked"
     assert card.results[3].action_taken == "stay_silent_empty"
