@@ -183,3 +183,108 @@ def test_literal_chat_markup_cannot_create_another_speaker():
     assert content.count("<event ") == 1 and content.count("</event>") == 1
     assert 'role="human"' in content and '引用的例子' in content
     assert "a < b" in build_inbound_batch_message([message("m2", "a < b")]).content
+
+
+async def test_pending_answer_replaces_unexecuted_draft_without_extra_model_call(config):
+    class AnswerDuringChat(Script):
+        async def chat(self, messages, **kwargs):
+            if not self.calls:
+                actor.enqueue(message("answer", "八点半", "500002"))
+            return await super().chat(messages, **kwargs)
+
+    provider = AnswerDuringChat(call("emit_reply", bubbles=["旧草稿"]), call("stay_silent", reason="已回答"))
+    loop = agent(config, provider)
+    actor = SessionActor(GROUP, config, loop)
+    try:
+        actor.enqueue(message("question", "明天几点集合？"))
+        await actor.wait_idle(timeout=2)
+    finally:
+        await actor.close()
+
+    traces = loop.trace_bus.recent_traces()
+    assert [t.action_taken for t in traces] == ["stay_silent", "superseded"]
+    assert not any(t.bubbles_emitted or t.bubbles_delivered or t.error for t in traces)
+    assert not traces[-1].tool_calls_log
+    assert len(provider.calls) == 2 and not actor._ambient_turn_times
+    assert provider.calls[0][0] == provider.calls[1][0]
+    assert "旧草稿" not in str(provider.calls[1])
+    assert "明天几点集合" in str(provider.calls[1]) and "八点半" in str(provider.calls[1][-1])
+    assert [ev["msg_id"] for e in loop.event_store.list_events(GROUP)
+            if e.kind == "inbound_batch" for ev in e.payload["events"]] == ["question", "answer"]
+
+
+@pytest.mark.parametrize("read_only", [True, False])
+async def test_message_during_tool_preserves_results_and_never_restarts_writes(config, read_only):
+    registry = ToolRegistry()
+    executions = []
+
+    async def lookup(args, ctx):
+        executions.append(ctx.turn_id)
+        actor.enqueue(message("answer", "我记得是八点", "500002"))
+        return ToolExecutionResult(tool_call_id="", name="lookup", output="集合通知：八点半")
+
+    registry.register(LLMToolSpec(name="lookup", description="fixture", parameters={}, read_only=read_only), lookup)
+    lookup_call = call("lookup")
+    lookup_call.reasoning_content = "查一下通知"
+    provider = Script(lookup_call, call("emit_reply", bubbles=["通知上写的是八点半哦"]), call("stay_silent"))
+    loop = agent(config, provider, registry)
+    actor = SessionActor(GROUP, config, loop)
+    try:
+        actor.enqueue(message("question", "几点集合"))
+        await actor.wait_idle(timeout=2)
+    finally:
+        await actor.close()
+
+    assert len(executions) == 1
+    assert len(provider.calls) == (2 if read_only else 3)
+    second = provider.calls[1]
+    assert ("我记得是八点" in str(second)) == read_only
+    assert second[2].reasoning_content == lookup_call.reasoning_content
+    assert second[3].role == "tool" and second[3].tool_call_id == "call_lookup"
+    assert second[3].content == "集合通知：八点半"
+    replies = [b["text"] for t in loop.trace_bus.recent_traces() for b in t.bubbles_emitted]
+    assert replies == ["通知上写的是八点半哦"]
+
+
+async def test_continuous_chatter_cannot_postpone_every_reply(config):
+    class BusyGroup(Script):
+        async def chat(self, messages, **kwargs):
+            if len(self.calls) < 2:
+                actor.enqueue(message(f"next{len(self.calls)}", "还有呢", f"50000{len(self.calls)+2}"))
+            return await super().chat(messages, **kwargs)
+
+    provider = BusyGroup(call("emit_reply", bubbles=["第一版"]), call("emit_reply", bubbles=["补充"]), call("stay_silent"))
+    loop = agent(config, provider)
+    actor = SessionActor(GROUP, config, loop)
+    try:
+        actor.enqueue(message("start", "刚才说到哪了"))
+        await actor.wait_idle(timeout=2)
+    finally:
+        await actor.close()
+    assert [t.action_taken for t in loop.trace_bus.recent_traces()] == ["stay_silent", "emit_reply", "superseded"]
+    assert len(actor._ambient_turn_times) == 1
+
+
+@pytest.mark.parametrize("case", ["direct", "passive", "late"])
+async def test_direct_questions_still_get_answers_and_background_cannot_force_retries(config, case):
+    class NewInput(Script):
+        async def chat(self, messages, **kwargs):
+            if not self.calls:
+                if case == "direct":
+                    actor.enqueue(message("side", "另一个话题", "500002"))
+                elif case == "passive":
+                    actor.enqueue(message("bot", "机器人", "400001", sender_role="peer_bot"))
+                else:
+                    actor.enqueue(message("old", "旧消息", "500002", timestamp=time.time() - 120))
+            return await super().chat(messages, **kwargs)
+
+    provider = NewInput(call("emit_reply", bubbles=["收到"]), call("stay_silent"))
+    loop = agent(config, provider)
+    actor = SessionActor(GROUP, config, loop)
+    try:
+        actor.enqueue(message("first", "在吗", mentions_bot=case == "direct"))
+        await actor.wait_idle(timeout=2)
+    finally:
+        await actor.close()
+    assert len(provider.calls) == (2 if case == "direct" else 1)
+    assert loop.trace_bus.recent_traces()[-1].action_taken == "emit_reply"

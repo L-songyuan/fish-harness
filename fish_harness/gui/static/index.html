@@ -1001,6 +1001,7 @@
               <option value="stay_silent">stay_silent (沉默)</option>
               <option value="stay_silent_empty">stay_silent_empty (空输出沉默)</option>
               <option value="stay_silent_fallback_blocked">stay_silent_fallback_blocked (拦截纯文本)</option>
+              <option value="superseded">superseded (结合新消息再判断)</option>
               <option value="send_emoji">send_emoji (表情)</option>
               <option value="send_voice">send_voice (语音)</option>
               <option value="preempted">preempted (被抢占)</option>
@@ -1686,7 +1687,7 @@
 
     function actionBadgeClass(action) {
       if (action === 'error') return 'badge-rose';
-      if (action === 'preempted' || action === 'max_rounds_stopped' || action === 'stay_silent_fallback_blocked') return 'badge-amber';
+      if (['preempted', 'max_rounds_stopped', 'stay_silent_fallback_blocked', 'superseded'].includes(action)) return 'badge-amber';
       if (action === 'stay_silent' || action === 'stay_silent_empty') return 'badge-slate';
       return 'badge-emerald';
     }
@@ -1764,6 +1765,8 @@
       } else if (t.action_taken === 'stay_silent_fallback_blocked') {
         const reasons = {policy: '当前会话要求显式回复工具', internal_markup: '正文含内部标记', incomplete: '模型未正常结束输出'};
         html += `<div class="chat-bubble-silent">已拦截纯文本回复（${esc(reasons[t.fallback_block_reason] || '未知原因')}）</div>`;
+      } else if (t.action_taken === 'superseded') {
+        html += `<div class="chat-bubble-silent">有新的群消息，留到下一轮一起判断。本轮未发言。</div>`;
       } else if (t.action_taken === 'preempted') {
         html += `<div class="chat-bubble-silent" style="border-color:rgba(251,191,36,0.45);color:var(--accent-amber);">本轮被新消息打断/抢占 (preempted) — 未发送气泡</div>`;
       } else if (t.action_taken === 'max_rounds_stopped') {

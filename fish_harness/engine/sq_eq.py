@@ -600,6 +600,7 @@ class SessionActor:
         self._debounce_handle: asyncio.TimerHandle | None = None
 
         self._ambient_turn_times: deque[float] = deque(maxlen=64)
+        self._reconsidering: bool = False
 
         self._active_turn_task: asyncio.Task[None] | None = None
         self._active_cancel_event: asyncio.Event | None = None
@@ -864,6 +865,16 @@ class SessionActor:
         }
         if _supports_kwarg(self.agent_loop.run_turn, "on_inbound_committed"):
             run_kwargs["on_inbound_committed"] = _mark_committed
+        # Only yield an unsolicited turn to a burst which will already run.
+        # Passive messages (including other bots) cannot force another model call.
+        if (
+            trigger_reason == "ambient_human_group"
+            and not self._reconsidering
+            and _supports_kwarg(self.agent_loop.run_turn, "has_pending_human")
+        ):
+            run_kwargs["has_pending_human"] = lambda: any(
+                ev.sender_role in ("human", "owner") for ev in self._pending_burst
+            )
 
         try:
             outcome = await self.agent_loop.run_turn(
@@ -896,7 +907,10 @@ class SessionActor:
             self._schedule_pending_flush()
             return
 
+        # Let the next completed decision stand even in a continuously busy group.
+        self._reconsidering = outcome.action_taken == "superseded"
         if trigger_reason == "ambient_human_group" and outcome.action_taken in (
+            "superseded",
             "stay_silent",
             "stay_silent_empty",
             "stay_silent_fallback_blocked",

@@ -598,6 +598,7 @@ class AgentLoop:
         dry_run: bool = False,
         record_inbound_event: bool = True,
         on_inbound_committed: Callable[[], None] | None = None,
+        has_pending_human: Callable[[], bool] | None = None,
     ) -> TurnOutcome:
         """Execute a complete single-brain turn and return bubbles for async EQ delivery."""
         started_at = time.time()
@@ -766,6 +767,10 @@ class AgentLoop:
             for round_idx in range(1, self.config.max_tool_rounds + 1):
                 if cancel_event is not None and cancel_event.is_set():
                     raise StreamCancelledError("Turn preempted before LLM round")
+                if round_idx > 1 and has_pending_human and has_pending_human():
+                    # The next burst can reuse the completed read-only tool pairs.
+                    action_taken = "superseded"
+                    break
 
                 events = self.event_store.list_events(session_key)
                 if pending_inbound_event is not None and not inbound_committed:
@@ -819,6 +824,16 @@ class AgentLoop:
                     raise StreamCancelledError("Turn preempted after model response")
 
                 if resp.tool_calls:
+                    if has_pending_human:
+                        specs = [specs_by_name.get(tc.name) for tc in resp.tool_calls]
+                        if has_pending_human() and all(
+                            spec and spec.is_terminal and spec.name != "stay_silent" for spec in specs
+                        ):
+                            action_taken = "superseded"
+                            break
+                        # Once a tool can have side effects, finish this turn normally.
+                        if any(spec is None or not spec.read_only for spec in specs):
+                            has_pending_human = None
                     tool_results = await self._dispatch_tools(
                         resp.tool_calls,
                         tool_ctx,
@@ -924,6 +939,8 @@ class AgentLoop:
                     trace.fallback_block_reason = "policy"
                 if trace.fallback_block_reason:
                     action_taken = "stay_silent_fallback_blocked"
+                elif has_pending_human and has_pending_human():
+                    action_taken = "superseded"
                 else:
                     self.event_store.append(
                         SessionEvent(
@@ -947,6 +964,20 @@ class AgentLoop:
             else:
                 action_taken = "max_rounds_stopped"
                 bubbles = []
+
+            if action_taken == "superseded":
+                # Keep the inbound context but never replay an unexecuted draft as
+                # an assistant message or synthesize tool results for it.
+                _commit_pending_inbound()
+                self.event_store.append(
+                    SessionEvent(
+                        session_key=session_key,
+                        kind="system_note",
+                        timestamp=time.time(),
+                        payload={"turn_id": turn_id, "text": "上轮旁听时有新消息，尚未发言。请结合后续对话判断是否仍需接话。"},
+                        token_estimate=32,
+                    )
+                )
 
         except (StreamCancelledError, asyncio.CancelledError):
             trace.action_taken = "preempted"
