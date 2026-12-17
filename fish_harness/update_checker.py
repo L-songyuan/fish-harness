@@ -35,7 +35,7 @@ MIN_INTERVAL_S = 60.0
 MAX_RELEASE_NOTES_CHARS = 1200
 
 UPGRADE_COMMAND_GIT = "git pull && pip install -e ."
-UPGRADE_COMMAND_DOCKER = "docker compose pull && docker compose up -d"
+UPGRADE_COMMAND_DOCKER = "git pull && docker compose up -d --build"
 
 _SEMVER_RE = re.compile(
     r"^[vV]?(\d+)\.(\d+)(?:\.(\d+))?(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$"

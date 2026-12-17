@@ -1148,10 +1148,13 @@ async def test_gui_utf8_json_charset_heartbeat_iso_and_trace_ui_states(gui_env):
 
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:18002") as client:
-        for path in ("/api/health", "/api/status", "/api/metrics", "/api/sessions", "/api/traces", "/api/config"):
+        for path in ("/api/health", "/api/status", "/api/metrics", "/api/sessions", "/api/traces", "/api/config", "/api/update"):
             resp = await client.get(path)
             assert resp.status_code == 200
             assert resp.headers["content-type"].lower() == "application/json; charset=utf-8"
+
+        upd = (await client.get("/api/update")).json()
+        assert upd["upgrade_command_docker"] == "git pull && docker compose up -d --build"
 
         # 4xx JSON error responses also include explicit charset=utf-8.
         err_resp = await client.post("/api/control/outbound", json={"outbound_enabled": True, "confirm": False})

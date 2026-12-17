@@ -346,6 +346,7 @@ async def test_gui_update_endpoints_banner_and_secret_scrubbing(tmp_path: Path):
         d0 = r_upd.json()
         assert d0["current_version"] == "0.2.0"
         assert d0["upgrade_command_git"] == UPGRADE_COMMAND_GIT
+        assert d0["upgrade_command_docker"] == "git pull && docker compose up -d --build"
         assert d0["upgrade_command_docker"] == UPGRADE_COMMAND_DOCKER
 
         # POST /api/update/check
@@ -425,6 +426,7 @@ def test_cli_check_update_json_and_text(tmp_path: Path, monkeypatch, capsys):
     assert out_json["latest_version"] == "0.2.4"
     assert out_json["update_available"] is True
     assert out_json["upgrade_command_git"] == UPGRADE_COMMAND_GIT
+    assert out_json["upgrade_command_docker"] == "git pull && docker compose up -d --build"
     assert out_json["upgrade_command_docker"] == UPGRADE_COMMAND_DOCKER
 
     rc2 = cli_main(["check-update", "--config", str(cfg_path)])

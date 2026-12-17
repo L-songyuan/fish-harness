@@ -1,5 +1,8 @@
 # FishHarness
 
+[![Release](https://img.shields.io/github/v/release/bianwuqiong/fish-harness)](https://github.com/bianwuqiong/fish-harness/releases)
+[![CI](https://github.com/bianwuqiong/fish-harness/actions/workflows/ci.yml/badge.svg)](https://github.com/bianwuqiong/fish-harness/actions/workflows/ci.yml)
+[![Discussions](https://img.shields.io/github/discussions/bianwuqiong/fish-harness)](https://github.com/bianwuqiong/fish-harness/discussions)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](./LICENSE)
 [![Python](https://img.shields.io/badge/Python-3.12%2B-3776AB.svg)](https://www.python.org/)
 [![Protocol](https://img.shields.io/badge/Protocol-OneBot_v11-00A8E8.svg)](https://github.com/botuniverse/onebot-11)
@@ -101,6 +104,42 @@ flowchart LR
 
 ### 1. 安装 FishHarness
 
+#### 方式 A（推荐稳定版 — 从 GitHub Releases 安装）
+
+直接前往 [GitHub Releases](https://github.com/bianwuqiong/fish-harness/releases) 下载最新稳定版的 `.whl` 安装包（页面附带 `SHA256SUMS.txt` 校验文件）：
+
+```bash
+python -m venv .venv
+# Linux / macOS:
+source .venv/bin/activate
+# Windows (PowerShell):
+# .venv\Scripts\Activate.ps1
+
+pip install fish_harness-*.whl
+```
+
+或者通过 Git 检出对应稳定版 Tag（例如 `v0.2.0`）：
+
+```bash
+git clone --branch v0.2.0 https://github.com/bianwuqiong/fish-harness.git
+cd fish-harness
+
+python -m venv .venv
+# Linux / macOS:
+source .venv/bin/activate
+# Windows (PowerShell):
+# .venv\Scripts\Activate.ps1
+
+pip install -e .
+
+# 后续升级到新稳定版 Tag：
+git fetch --tags && git checkout <tag> && pip install -e .
+```
+
+#### 方式 B（跟踪最新开发版 `main`）
+
+如果你希望体验 `main` 分支的最新改动或参与贡献开发：
+
 ```bash
 git clone https://github.com/bianwuqiong/fish-harness.git
 cd fish-harness
@@ -112,6 +151,9 @@ source .venv/bin/activate
 # .venv\Scripts\Activate.ps1
 
 pip install -e .
+
+# 后续拉取 main 最新提交升级：
+git pull && pip install -e .
 ```
 
 ### 2. 初始化配置与密钥
@@ -185,10 +227,13 @@ fish-harness run --config config.toml --shadow --no-onebot
 cp config.example.toml config.toml
 cp .env.example .env
 # 编辑 config.toml（如需连接宿主机 NapCat，将 ws_url 设为 ws://host.docker.internal:3001）
-docker compose up -d
+docker compose up -d --build
+
+# 后续拉取新代码并重建镜像升级：
+git pull && docker compose up -d --build
 ```
 
-容器默认以安全 `--shadow` 模式启动，仅将 Web GUI 绑定在宿主机 `127.0.0.1:18002`，数据持久化挂载在 `./data`。
+容器默认以安全 `--shadow` 模式启动，仅将 Web GUI 绑定在宿主机 `127.0.0.1:18002`，数据持久化挂载在 `./data`（`docker-compose.yml` 采用本地 `build: .` 构建，升级时需通过 `git pull && docker compose up -d --build` 重新构建镜像）。
 
 ---
 
@@ -326,11 +371,14 @@ FishHarness 内置**100% 零打扰、纯拉取（Pull-Based）、零遥测**的 
   # 手动检查最新版本（支持 --json 输出）
   fish-harness check-update --config config.toml
 
-  # Git 源码部署升级：
+  # 稳定版 Tag 升级（推荐）：
+  git fetch --tags && git checkout <tag> && pip install -e .
+
+  # Git 开发版（main）升级：
   git pull && pip install -e .
 
   # Docker Compose 部署升级：
-  docker compose pull && docker compose up -d
+  git pull && docker compose up -d --build
   ```
 - **如何关闭自动更新检查（Opt-Out）**：在 `config.toml` 的 `[engine]` 段将 `update_check_enabled` 设为 `false` 即可完全关闭后台周期检查（仍可随时手动运行 `fish-harness check-update` 或在 Web GUI「系统与配置 → 版本与更新」中手动检查）：
   ```toml
@@ -339,7 +387,7 @@ FishHarness 内置**100% 零打扰、纯拉取（Pull-Based）、零遥测**的 
   update_check_interval_hours = 12.0  # 默认每 12 小时拉取一次（带 ETag 缓存）
   update_check_repo = "bianwuqiong/fish-harness"
   ```
-- **GitHub 原生订阅推荐**：你也可以直接在本仓库页面点击右上角 **Watch → Custom → Releases**，由 GitHub 原生在每个新版本发布时发送邮件或站内通知。
+- **官方发布通道与订阅推荐**：你可以在 [GitHub Releases](https://github.com/bianwuqiong/fish-harness/releases) 下载包含 `.whl` / `.tar.gz` 与 `SHA256SUMS.txt` 的正式发布包，在 [Discussions 公告区](https://github.com/bianwuqiong/fish-harness/discussions/categories/announcements) 浏览版本公告与讨论，并点击本仓库右上角 **Watch → Custom → Releases** 接收 GitHub 原生新版本通知。
 
 ---
 
