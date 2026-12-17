@@ -58,7 +58,7 @@ fish-harness run --config config.toml --shadow --no-onebot --port 18002
 
 - [ ] **全部单元测试与契约测试通过**：运行 `pytest -v` 零失败，并为你新增或修复的行为补充对应测试。
 - [ ] **零隐私与零密钥**：确保代码、测试夹具和文档中不包含真实 QQ 号、群号、个人昵称、API Key、Token 或本机绝对路径（请统一使用 `100001`、`200001`、`300001` 等合成占位 ID）。
-- [ ] **配置与文档同步**：如果新增或变更了 `HarnessConfig` 字段、环境变量或 CLI 参数，请同步更新 `config.example.toml`、`.env.example` 与 `README.md`。
+- [ ] **配置与文档同步**：如果新增或变更了 `HarnessConfig` 字段、环境变量或 CLI 参数，请同步更新 `config.example.toml`、`.env.example`、`README.md` 与 `README_EN.md`。
 - [ ] **许可证合规**：所有提交的代码须为你原创或兼容 Apache-2.0 的开源实现。根据 [Apache License 2.0](./LICENSE) 第 5 条，你向本仓库提交的 Contribution 默认按 Apache-2.0 协议授权。
 
 ---

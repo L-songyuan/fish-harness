@@ -8,19 +8,15 @@
 [![Protocol](https://img.shields.io/badge/Protocol-OneBot_v11-00A8E8.svg)](https://github.com/botuniverse/onebot-11)
 [![Model](https://img.shields.io/badge/Model-DeepSeek--V4.1_Native-6366F1.svg)](https://api-docs.deepseek.com/)
 
+**简体中文** | [English](./README_EN.md)
+
 **DeepSeek-V4.1 原生单脑社交 Agent Harness（OneBot v11 / QQ）——告别 `Planner → Replyer` 裂脑流水线，面向现代推理与多模态大模型的极简高缓存社交智能体运行时。**
 
-> **English Quick Overview**
->
-> **FishHarness** is an Apache-2.0, single-brain social agent runtime for **OneBot v11 / QQ**, built natively for modern reasoning + multimodal + tool-calling models (such as DeepSeek-V4.1 and OpenAI-compatible endpoints). Instead of chaining 6–12 fragmented micro-LLM calls (`Planner → Memory Judge → VLM Captioner → Replyer → Critic`), FishHarness replaces the entire foreground pipeline with:
-> - A **zero-LLM deterministic Pre-Gate** (`SQ`/`EQ` actor queues, adaptive debounce, preemption/steering, peer-bot loop isolation, `stay_silent` ambient budget refund, and **automatic anti-spam merged forward cards** for long replies, code blocks, and Markdown tables),
-> - A **Token-0 frozen single-brain loop** with append-only `SessionEvent` logs, **85–92% warm KV-Cache hit rates**, native `reasoning_content` replay, **<=8-frame MSE animated GIF/WebP/APNG storyboards**, and **auto-overlap long-image tiling with lossless original `crop_zoom`** (including cross-turn lookup),
-> - **Frozen parallel read-only tools** (hybrid SQLite FTS5 + NumPy cosine memory, SSRF-safe web search & fetch, visual inspection, isolated high-effort subagent) and **0%-foreground-latency Sleep-Time memory consolidation**,
-> - A built-in **7-tab FastAPI Local Web GUI** (`http://127.0.0.1:18002`) featuring SSE live trace streaming, full reasoning inspection, Shadow/Live kill-switch, a guaranteed dry-run Sandbox, and a zero-LLM **Insights** diagnostics tab with one-click anonymized regression export.
+> **English**: Single-brain social agent runtime for **OneBot v11 / QQ** built natively for modern reasoning, multimodal, and tool-calling models (DeepSeek-V4.1 & OpenAI-compatible APIs), with an 85–92% KV-Cache hit rate, zero-LLM Pre-Gate, 7-tab local Web GUI, and continuous telemetry diagnostics. Read the full documentation in **[README_EN.md](./README_EN.md)**.
 
 ---
 
-## 为什么做 FishHarness？/ Core Motivation
+## 为什么做 FishHarness？
 
 传统 QQ / 社交 Bot 框架大多诞生于“小模型弱推理 + 外部硬编排”时代，每条消息往往要穿过冗长的裂脑流水线（`Planner → 意图路由 → 记忆改写 → VLM 转述图片 → Replyer → 风格重写 → 后台摘要`）。在 DeepSeek-V4.1 等新一代原生推理、原生视觉、原生并行工具调用大模型普及之后，这种旧架构反而成了最大瓶颈：
 
@@ -33,7 +29,7 @@
 
 ---
 
-## 系统架构 / Architecture
+## 系统架构
 
 ```mermaid
 flowchart LR
@@ -78,7 +74,7 @@ flowchart LR
 
 连续最多让出一次。直接提问（@、引用鱼、叫名字）、私聊、已经执行写操作的轮次保持原流程。仅作背景的消息不会触发重判，也不能作为本轮置顶记忆或绘图的授权依据。已开始发送的消息不会因此撤回。
 
-## 实测对比 / Anonymized Production Benchmark
+## 实测对比
 
 以下指标基于真实多人群聊 + 私聊连续运行样本脱敏对比（旧版裂脑多阶段管线 vs. FishHarness 单脑架构）：
 
@@ -95,7 +91,7 @@ flowchart LR
 
 ---
 
-## 5 分钟快速开始 / 5-Minute Quickstart
+## 5 分钟快速开始
 
 ### 环境要求
 - **Python 3.12+**
@@ -237,7 +233,7 @@ git pull && docker compose up -d --build
 
 ---
 
-## 内置 7-Tab Web GUI 与交互式沙盒 / Built-in Web GUI
+## 内置 7-Tab Web GUI 与交互式沙盒
 
 **可选配置编辑器（默认关闭）** 在启动服务的进程环境中设置 `FISH_GUI_EDIT_TOKEN`（至少 32 个字符，建议用 `python -c "import secrets; print(secrets.token_urlsafe(32))"` 单独生成，勿使用模型密钥）。仅在回环地址监听且加载了实际 TOML 文件时开放。请通过本机或 SSH 隧道访问，勿公开代理。仅在项目 .env 中填写不会自动导出此变量。
 
@@ -259,7 +255,7 @@ FishHarness 自带零外部前端构建依赖的深色实时控制台（默认�
 
 ---
 
-## 模型与搜索后端兼容表 / Provider Compatibility
+## 模型与搜索后端兼容表
 
 ### LLM & 多模态后端
 
@@ -271,7 +267,7 @@ FishHarness 自带零外部前端构建依赖的深色实时控制台（默认�
 | **语音合成 TTS（可选）** | `[tts]` | OpenAI `/audio/speech`（`provider = "openai"`）或 MiMo TTS（`provider = "mimo"`） | 驱动 `send_voice` 终端动作发送语音消息 |
 | **图像生成（可选）** | `[image_gen]` | 任意 OpenAI 兼容 `/images/generations` 端点 | 同时支持 `b64_json` 与经 SSRF 校验的 `url` 返回 |
 
-### 并发限制按需配置（Optional Concurrency Limiting）
+### 并发限制按需配置
 
 不同模型服务的限流机制差异很大，因此 FishHarness 默认**不启用客户端并发上限**（`max_concurrency = 0` 或省略），仅在你需要保护严格并发槽位配额时按需开启：
 
@@ -321,7 +317,7 @@ browser_max_tabs = 2
 
 ---
 
-## 可选：从旧版 MaiBot 迁移与离线回放 / Optional Migration & Replay CLI
+## 可选：从旧版 MaiBot 迁移与离线回放 CLI
 
 如果你此前运行过旧版 MaiBot，可使用内置命令行工具将已有记忆、人物画像、别名与表情包无损导入 FishHarness 的 SQLite 库，并导出脱敏样本进行 Shadow 回放评测：
 
@@ -360,7 +356,7 @@ fish-harness replay run --dataset examples/group-participation.json --config con
 
 ---
 
-## 版本更新检查与发布订阅 / Non-Intrusive Updates & Release Watch
+## 版本更新检查与发布订阅
 
 FishHarness 内置**100% 零打扰、纯拉取（Pull-Based）、零遥测**的 GitHub Releases 更新检查机制，方便你及时获知新版本与安全修复：
 
@@ -421,7 +417,7 @@ FishHarness 内置**零侵入双层埋点 → 自动化诊断 → 失败用例�
 
 ---
 
-## 设计灵感与致谢 / Architecture Inspirations
+## 设计灵感与致谢
 
 FishHarness 的核心架构深受以下前沿 Agent Harness 工程实践启发：
 
@@ -431,15 +427,13 @@ FishHarness 的核心架构深受以下前沿 Agent Harness 工程实践启发�
 
 ---
 
-## 支持项目 / Support the project
+## 支持项目
 
 本项目始终免费、开源。如果它帮助到了你，可以通过[支付宝、微信支付或 PayPal 自愿赞助后续维护](./SUPPORT.md)。赞助不影响软件功能、授权或问题处理。
 
-This project will remain free and open source. If it helped you, you may [voluntarily support continued maintenance through Alipay, WeChat Pay, or PayPal](./SUPPORT.md). Sponsorship does not affect software functionality, licensing, or issue handling.
-
 ---
 
-## 开源协议 / License
+## 开源协议
 
 本项目基于 **[Apache License, Version 2.0](./LICENSE)** 开源，详见 [LICENSE](./LICENSE) 与 [NOTICE](./NOTICE)。
 
