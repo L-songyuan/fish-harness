@@ -232,6 +232,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="Disable PII redaction for --llm-review and --export-regressions (not recommended for sharing)",
     )
 
+    # 6. check-update
+    p_upd = sub.add_parser(
+        "check-update",
+        help="Check GitHub Releases for newer FishHarness versions (pull-only, zero telemetry)",
+    )
+    p_upd.add_argument("--config", type=Path, default=None, help="Path to config.toml (or FISH_HARNESS_CONFIG)")
+    p_upd.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON update status")
+
     return parser
 
 
@@ -389,6 +397,62 @@ def _cmd_diagnose(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_check_update(args: argparse.Namespace) -> int:
+    from fish_harness.update_checker import UpdateChecker
+
+    cfg = HarnessConfig.load(config_path=args.config)
+    checker = UpdateChecker(
+        data_dir=cfg.data_dir,
+        enabled=True,
+        interval_hours=float(cfg.update_check_interval_hours),
+        repo=str(cfg.update_check_repo),
+        proxy=str(cfg.web_search.proxy or ""),
+    )
+    status = asyncio.run(checker.check_now(force=True))
+    if args.as_json:
+        print(json.dumps(status.to_api_dict(), ensure_ascii=False, indent=2))
+        return 0
+
+    lines = [
+        f"FishHarness Update Check ({status.repo})",
+        f"  Current version : v{status.current_version}",
+    ]
+    if status.latest_version:
+        rel_title = (
+            f" ({status.release_name})"
+            if status.release_name and status.release_name != f"v{status.latest_version}"
+            else ""
+        )
+        lines.append(f"  Latest release  : v{status.latest_version}{rel_title}")
+    else:
+        lines.append("  Latest release  : unavailable")
+    if status.published_at:
+        lines.append(f"  Published at    : {status.published_at}")
+    if status.last_error:
+        lines.append(f"  Status          : Check failed ({status.last_error})")
+    elif status.update_available:
+        lines.append(f"  Status          : Update available! (v{status.current_version} -> v{status.latest_version})")
+    else:
+        lines.append("  Status          : Up to date")
+    if status.release_url:
+        lines.append(f"  Release URL     : {status.release_url}")
+    if status.release_notes:
+        lines.append("")
+        lines.append("Release Notes:")
+        for note_line in status.release_notes.splitlines():
+            lines.append(f"  {note_line}")
+    lines.extend(
+        [
+            "",
+            "Upgrade commands:",
+            f"  Git / editable : {status.upgrade_command_git}",
+            f"  Docker Compose : {status.upgrade_command_docker}",
+        ]
+    )
+    print("\n".join(lines))
+    return 0
+
+
 async def _serve_app(args: argparse.Namespace) -> int:
     from fish_harness.app import FishHarnessApp
 
@@ -495,6 +559,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _cmd_replay(args)
     if args.command == "diagnose":
         return _cmd_diagnose(args)
+    if args.command == "check-update":
+        return _cmd_check_update(args)
     if args.command == "run":
         try:
             return asyncio.run(_serve_app(args))

@@ -49,7 +49,9 @@ from fish_harness.types import (
     strip_internal_tags,
 )
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
+
+from fish_harness.update_checker import UpdateChecker, UpdateStatus
 
 __all__ = [
     "__version__",
@@ -92,6 +94,8 @@ __all__ = [
     "ToolContext",
     "ToolExecutionResult",
     "TurnTrace",
+    "UpdateChecker",
+    "UpdateStatus",
     "WebSearchConfig",
     "extract_clean_persona",
     "strip_internal_tags",

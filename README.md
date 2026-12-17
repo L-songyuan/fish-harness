@@ -210,7 +210,7 @@ FishHarness 自带零外部前端构建依赖的深色实时控制台（默认�
 | **Emojis** | 表情包画廊预览，支持内容指纹去重、一键注册/取消注册/禁用表情 |
 | **Sandbox** | **强制 Dry-Run 演练沙盒（永远不向真实 QQ 发消息）**：自由切换私聊/群聊、模拟主人/群友/同群其他机器人身份、引用消息、上传图片验证多模态与工具链 |
 | **Insights（改进洞察）** | **零 LLM 成本自动化诊断面板**：健康总评（0–100 / A–D 分级）、8 阶段耗时瀑布图（p50/p95）、Pre-Gate 门控漏斗、KV-Cache 断崖归因（点击 `trace_id` 直达 Traces）、工具健康与并行度、P0/P1/P2 优化建议与一键导出脱敏回归集（`.json`） |
-| **System** | 脱敏配置视图（`/api/config`）、OneBot 心跳与重连诊断、Sleep-Time 守护进程状态及手动触发按钮 |
+| **System** | 版本与更新卡片（支持一键检查更新）、脱敏配置视图（`/api/config`）、OneBot 心跳与重连诊断、Sleep-Time 守护进程状态及手动触发按钮 |
 
 ---
 
@@ -308,9 +308,38 @@ fish-harness replay run --dataset examples/group-participation.json --config con
 常用 CLI 子命令一览：
 - `fish-harness init [--output config.toml] [--force]` — 生成带完整注释的初始配置文件
 - `fish-harness run [--config config.toml] [--live|--shadow] [--no-onebot] [--no-sleep-time] [--host 127.0.0.1] [--port 18002] [--log-level INFO] [--log-file PATH]` — 启动 FishHarness 主服务与 Web GUI
+- `fish-harness check-update [--config config.toml] [--json]` — 主动查询 GitHub Releases 最新版本、更新日志与升级命令（纯拉取、零遥测）
 - `fish-harness diagnose [--config config.toml] [--hours 24] [--session SESSION] [--json] [--output PATH] [--llm-review] [--export-regressions PATH] [--no-redact]` — 零 LLM 成本生成多维诊断报告，支持可选脱敏 LLM 评审与异常回归集挖掘
 - `fish-harness migrate-maibot [--maibot-dir DIR | --db-path DB | --memorix-dir DIR] [--config config.toml] [--no-copy-emojis]` — 导入旧版 MaiBot SQLite 记忆与表情包
 - `fish-harness replay export|run ...` — 导出并运行多场景回归评测
+
+---
+
+## 版本更新检查与发布订阅 / Non-Intrusive Updates & Release Watch
+
+FishHarness 内置**100% 零打扰、纯拉取（Pull-Based）、零遥测**的 GitHub Releases 更新检查机制，方便你及时获知新版本与安全修复：
+
+- **绝不向 QQ / OneBot 发送任何私聊或群提醒**：更新提示仅出现在本地 Web GUI 顶部横幅（可一键复制升级命令或按版本号忽略）、`fish-harness check-update` 命令行与启动日志单行提示中。
+- **零遥测与零用户追踪**：仅向 `https://api.github.com/repos/bianwuqiong/fish-harness/releases/latest` 发送 `User-Agent: FishHarness/<version>`、`Accept: application/vnd.github+json` 与 `If-None-Match`（ETag 缓存，`304 Not Modified` 不消耗 API 配额），绝不上报 QQ 号、安装 ID 或任何隐私信息；离线/防火墙环境下静默跳过，永不阻塞启动或聊天。
+- **命令行检查与升级**：
+  ```bash
+  # 手动检查最新版本（支持 --json 输出）
+  fish-harness check-update --config config.toml
+
+  # Git 源码部署升级：
+  git pull && pip install -e .
+
+  # Docker Compose 部署升级：
+  docker compose pull && docker compose up -d
+  ```
+- **如何关闭自动更新检查（Opt-Out）**：在 `config.toml` 的 `[engine]` 段将 `update_check_enabled` 设为 `false` 即可完全关闭后台周期检查（仍可随时手动运行 `fish-harness check-update` 或在 Web GUI「系统与配置 → 版本与更新」中手动检查）：
+  ```toml
+  [engine]
+  update_check_enabled = false        # 设为 false 关闭后台自动检查
+  update_check_interval_hours = 12.0  # 默认每 12 小时拉取一次（带 ETag 缓存）
+  update_check_repo = "bianwuqiong/fish-harness"
+  ```
+- **GitHub 原生订阅推荐**：你也可以直接在本仓库页面点击右上角 **Watch → Custom → Releases**，由 GitHub 原生在每个新版本发布时发送邮件或站内通知。
 
 ---
 

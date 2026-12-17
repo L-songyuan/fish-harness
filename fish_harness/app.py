@@ -50,6 +50,7 @@ from fish_harness.types import (
     ToolContext,
     TurnTrace,
 )
+from fish_harness.update_checker import UpdateChecker
 
 logger = logging.getLogger("fish_harness.app")
 
@@ -171,9 +172,11 @@ class FishHarnessApp:
         *,
         enable_onebot: bool = True,
         enable_sleep_time: bool = True,
+        enable_update_check: bool | None = None,
         provider: DeepSeekProvider | None = None,
         embedding_client: OpenAIEmbeddingClient | None = None,
         tool_registry: ToolRegistry | None = None,
+        update_checker: UpdateChecker | None = None,
         ws_connector: Optional[Callable[[str, Dict[str, str], Optional[float]], Any]] = None,
     ) -> None:
         self.config = config
@@ -343,10 +346,26 @@ class FishHarnessApp:
             telemetry=self.telemetry,
         )
 
+        # 8b. Non-intrusive pull-based GitHub Releases update checker (zero QQ / zero telemetry)
+        self.update_checker: UpdateChecker = update_checker or UpdateChecker(
+            data_dir=self.config.data_dir,
+            enabled=(
+                bool(enable_update_check)
+                if enable_update_check is not None
+                else bool(self.config.update_check_enabled)
+            ),
+            interval_hours=float(self.config.update_check_interval_hours),
+            repo=str(self.config.update_check_repo),
+            proxy=str(self.config.web_search.proxy or ""),
+        )
+
         # 9. Local FastAPI Web GUI (bound to config.gui.host / port)
         gui_kwargs: dict[str, Any] = {"event_bus": self.trace_bus}
-        if "telemetry" in inspect.signature(create_gui_app).parameters:
+        gui_params = inspect.signature(create_gui_app).parameters
+        if "telemetry" in gui_params:
             gui_kwargs["telemetry"] = self.telemetry
+        if "update_checker" in gui_params:
+            gui_kwargs["update_checker"] = self.update_checker
         self.gui_app = create_gui_app(self, **gui_kwargs)
 
         self._started = False
@@ -875,6 +894,7 @@ class FishHarnessApp:
         self._stopped = False
         if self.sleep_time_enabled:
             self.sleep_time_daemon.start()
+        self.update_checker.start()
         if self.onebot_gateway is not None:
             await self.onebot_gateway.start()
         logger.info(
@@ -935,6 +955,9 @@ class FishHarnessApp:
 
         with contextlib.suppress(Exception):
             await self.sleep_time_daemon.stop()
+
+        with contextlib.suppress(Exception):
+            await self.update_checker.stop()
 
         if self._owns_provider and hasattr(self.provider, "aclose"):
             with contextlib.suppress(Exception):

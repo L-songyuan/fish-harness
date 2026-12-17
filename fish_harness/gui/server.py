@@ -22,6 +22,7 @@ from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 
+from fish_harness import __version__ as FISH_HARNESS_VERSION
 from fish_harness.config import HarnessConfig
 from fish_harness.diagnostics import (
     DiagnosticsReport,
@@ -38,6 +39,7 @@ from fish_harness.types import (
     SessionKey,
     TurnTrace,
 )
+from fish_harness.update_checker import UpdateChecker, UpdateStatus
 
 
 class UTF8JSONResponse(JSONResponse):
@@ -345,6 +347,10 @@ class ExportRegressionsRequest(BaseModel):
     categories: list[str] | None = None
 
 
+class UpdateDismissRequest(BaseModel):
+    version: str = Field(default="")
+
+
 class SandboxSendRequest(BaseModel):
     chat_type: str = Field(default="private")
     chat_id: str = Field(default="")
@@ -365,13 +371,14 @@ def create_gui_app(
     *,
     event_bus: TraceEventBus | None = None,
     telemetry: TelemetryStore | None = None,
+    update_checker: UpdateChecker | None = None,
     sse_keepalive_sec: float = 15.0,
 ) -> FastAPI:
     """Create the FastAPI application bound to a FishHarness runtime instance."""
 
     app = FastAPI(
         title="FishHarness Local Web GUI",
-        version="0.1.0",
+        version=FISH_HARNESS_VERSION,
         docs_url=None,
         redoc_url=None,
         default_response_class=UTF8JSONResponse,
@@ -448,6 +455,51 @@ def create_gui_app(
 
     def _sleep_daemon() -> Any:
         return getattr(runtime, "sleep_time_daemon", None) or getattr(runtime, "sleep_daemon", None)
+
+    resolved_update_checker: UpdateChecker | None = update_checker or getattr(runtime, "update_checker", None)
+    app.state.update_checker = resolved_update_checker
+
+    def _update_checker() -> Any:
+        nonlocal resolved_update_checker
+        if resolved_update_checker is not None:
+            return resolved_update_checker
+        rt_uc = getattr(runtime, "update_checker", None)
+        if rt_uc is not None:
+            resolved_update_checker = rt_uc
+            app.state.update_checker = rt_uc
+            return rt_uc
+        return None
+
+    def _update_summary() -> dict[str, Any] | None:
+        checker = _update_checker()
+        if checker is None:
+            return None
+        try:
+            st = checker.get_status()
+            if hasattr(st, "to_summary_dict"):
+                return sanitize_secrets(st.to_summary_dict(), secret_values=_secrets())
+            if isinstance(st, dict):
+                return sanitize_secrets(st, secret_values=_secrets())
+        except Exception:
+            return None
+        return None
+
+    def _update_full_dict(status_obj: Any | None = None) -> dict[str, Any]:
+        if status_obj is not None:
+            raw = status_obj.to_api_dict() if hasattr(status_obj, "to_api_dict") else dict(status_obj)
+            return sanitize_secrets(raw, secret_values=_secrets())
+        checker = _update_checker()
+        if checker is not None:
+            st = checker.get_status()
+            raw = st.to_api_dict() if hasattr(st, "to_api_dict") else dict(st)
+            return sanitize_secrets(raw, secret_values=_secrets())
+        cfg = _cfg()
+        fallback = UpdateStatus(
+            enabled=bool(cfg.update_check_enabled),
+            repo=str(cfg.update_check_repo),
+            current_version=FISH_HARNESS_VERSION,
+        )
+        return sanitize_secrets(fallback.to_api_dict(), secret_values=_secrets())
 
     def _onebot_status() -> dict[str, Any]:
         cfg = _cfg()
@@ -706,7 +758,38 @@ def create_gui_app(
             "scheduler": _scheduler_status(),
             "counts": _counts(),
             "sleep_time": _sleep_status(),
+            "version": FISH_HARNESS_VERSION,
+            "update": _update_summary(),
         }
+
+    # ------------------------------------------------------------------
+    # Pull-Based GitHub Releases Update Checker (Non-Intrusive, Zero QQ)
+    # ------------------------------------------------------------------
+
+    @app.get("/api/update")
+    async def api_update_status() -> dict[str, Any]:
+        return _update_full_dict()
+
+    @app.post("/api/update/check")
+    async def api_update_check() -> dict[str, Any]:
+        checker = _update_checker()
+        if checker is None:
+            raise HTTPException(status_code=503, detail="Update checker is not configured on runtime")
+        st = await checker.check_now(force=True)
+        payload = _update_full_dict(st)
+        bus.publish_status({"event": "update_checked", "update": _update_summary()})
+        return payload
+
+    @app.post("/api/update/dismiss")
+    async def api_update_dismiss(body: UpdateDismissRequest | None = None) -> dict[str, Any]:
+        checker = _update_checker()
+        if checker is None:
+            raise HTTPException(status_code=503, detail="Update checker is not configured on runtime")
+        req_ver = body.version.strip() if (body and body.version) else ""
+        st = checker.dismiss_version(req_ver or None)
+        payload = _update_full_dict(st)
+        bus.publish_status({"event": "update_dismissed", "update": _update_summary()})
+        return payload
 
     # ------------------------------------------------------------------
     # Metrics & Traces

@@ -533,6 +533,9 @@ class EngineConfig(BaseModel):
     long_reply_forward_bubble_threshold: int = 5
     long_reply_forward_line_threshold: int = 10
     long_reply_forward_node_max_chars: int = 500
+    update_check_enabled: bool = True
+    update_check_interval_hours: float = 12.0
+    update_check_repo: str = "bianwuqiong/fish-harness"
 
 
 # Mapping of legacy/convenience flat constructor kwargs -> (section_name, field_name)
@@ -604,6 +607,9 @@ _FLAT_FIELD_MAP: dict[str, tuple[str, str]] = {
     "long_reply_forward_bubble_threshold": ("engine", "long_reply_forward_bubble_threshold"),
     "long_reply_forward_line_threshold": ("engine", "long_reply_forward_line_threshold"),
     "long_reply_forward_node_max_chars": ("engine", "long_reply_forward_node_max_chars"),
+    "update_check_enabled": ("engine", "update_check_enabled"),
+    "update_check_interval_hours": ("engine", "update_check_interval_hours"),
+    "update_check_repo": ("engine", "update_check_repo"),
     # ASR shortcut
     "asr_enabled": ("asr", "enabled"),
     "asr_model": ("asr", "model"),
@@ -969,6 +975,18 @@ class HarnessConfig(BaseModel):
     @property
     def long_reply_forward_node_max_chars(self) -> int:
         return self.engine.long_reply_forward_node_max_chars
+
+    @property
+    def update_check_enabled(self) -> bool:
+        return self.engine.update_check_enabled
+
+    @property
+    def update_check_interval_hours(self) -> float:
+        return self.engine.update_check_interval_hours
+
+    @property
+    def update_check_repo(self) -> str:
+        return self.engine.update_check_repo
 
     def get_onebot_token(self) -> str:
         return self.onebot.get_access_token()
@@ -1347,4 +1365,8 @@ long_reply_forward_char_threshold = 360
 long_reply_forward_bubble_threshold = 5
 long_reply_forward_line_threshold = 10
 long_reply_forward_node_max_chars = 500
+# Non-intrusive GitHub Releases update check (pull-only, zero telemetry, never sends QQ messages)
+update_check_enabled = true
+update_check_interval_hours = 12.0
+update_check_repo = "bianwuqiong/fish-harness"
 """

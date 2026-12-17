@@ -181,3 +181,7 @@ long_reply_forward_node_max_chars = 500
 telemetry_enabled = true
 telemetry_retention_days = 30
 telemetry_max_rows = 200000
+# Non-intrusive GitHub Releases update check (pull-only, zero telemetry, never sends QQ messages)
+update_check_enabled = true
+update_check_interval_hours = 12.0
+update_check_repo = "bianwuqiong/fish-harness"

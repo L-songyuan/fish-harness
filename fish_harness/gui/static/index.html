@@ -291,6 +291,32 @@
       border-color: rgba(251, 113, 133, 0.45);
     }
 
+    .update-banner {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 16px;
+      padding: 14px 18px;
+      border-radius: var(--radius-lg);
+      background: linear-gradient(120deg, rgba(56, 189, 248, 0.14), rgba(129, 140, 248, 0.10) 48%, rgba(15, 23, 42, 0.88) 85%);
+      border: 1px solid rgba(56, 189, 248, 0.38);
+      box-shadow: var(--shadow-card);
+      margin-bottom: 18px;
+      flex-wrap: wrap;
+    }
+    .update-banner-notes {
+      margin-top: 6px;
+      font-size: 12.5px;
+      color: var(--text-secondary);
+      white-space: pre-wrap;
+      word-break: break-word;
+      display: -webkit-box;
+      -webkit-line-clamp: 3;
+      -webkit-box-orient: vertical;
+      overflow: hidden;
+      max-width: 780px;
+    }
+
     [hidden] { display: none !important; }
 
     .btn {
@@ -1017,6 +1043,23 @@
 
     <!-- Main Content -->
     <main class="main">
+      <!-- Non-Intrusive Pull-Based GitHub Release Update Banner -->
+      <div id="update-banner" class="update-banner" hidden>
+        <div style="min-width:240px;flex:1;">
+          <div class="flex" style="margin-bottom:4px;">
+            <span class="badge badge-cyan">新版本可用</span>
+            <span class="mono muted" id="update-banner-published" style="font-size:11.5px;"></span>
+          </div>
+          <div style="font-size:15px;font-weight:700;" id="update-banner-title">发现新版本</div>
+          <div class="update-banner-notes" id="update-banner-notes"></div>
+        </div>
+        <div class="flex" style="align-self:center;">
+          <a class="btn btn-primary btn-sm" id="update-banner-link" href="https://github.com/bianwuqiong/fish-harness/releases" target="_blank" rel="noopener noreferrer">查看 Release</a>
+          <button class="btn btn-sm" id="btn-copy-upgrade" type="button" onclick="copyUpgradeCommand()">复制升级命令</button>
+          <button class="btn btn-sm" id="btn-dismiss-update" type="button" onclick="dismissUpdateBanner()">忽略此版本</button>
+        </div>
+      </div>
+
       <!-- TAB 1: DASHBOARD -->
       <section class="tab-pane active" id="tab-dashboard">
         <div class="page-header">
@@ -1664,6 +1707,36 @@
             field('save').onclick = () => request('save');
           })();
         </script>
+        <div class="card" id="sys-update-card" style="margin-bottom:16px;">
+          <div class="card-header">
+            <div class="card-title">版本与更新 · Version &amp; Updates</div>
+            <div class="flex">
+              <span class="badge badge-slate" id="sys-update-badge">检测中</span>
+              <button class="btn btn-primary btn-sm" id="btn-check-update" type="button" onclick="checkUpdateNow()">立即检查更新</button>
+            </div>
+          </div>
+          <div class="grid-3" style="gap:12px;margin-bottom:10px;">
+            <div class="inbound-item">
+              <div class="kpi-label">当前版本</div>
+              <div class="mono" style="font-size:16px;font-weight:700;color:var(--accent-cyan);" id="sys-upd-current">v0.2.0</div>
+            </div>
+            <div class="inbound-item">
+              <div class="kpi-label">最新 Release</div>
+              <div class="mono" style="font-size:16px;font-weight:700;" id="sys-upd-latest">—</div>
+            </div>
+            <div class="inbound-item">
+              <div class="kpi-label">上次检查时间</div>
+              <div class="mono" style="font-size:13px;font-weight:600;margin-top:3px;" id="sys-upd-checked">尚未检查</div>
+            </div>
+          </div>
+          <div class="flex-between" style="font-size:12px;">
+            <span class="muted" id="sys-upd-meta">仅拉取 GitHub Releases 公开元数据，零遥测、绝不向 QQ 发送提醒；也可在 GitHub 开启 Watch → Custom → Releases。</span>
+            <div class="flex">
+              <button class="btn btn-sm" type="button" onclick="copyUpgradeCommand()">复制升级命令</button>
+              <a class="btn btn-sm" id="sys-upd-release-link" href="https://github.com/bianwuqiong/fish-harness/releases" target="_blank" rel="noopener noreferrer">GitHub Releases</a>
+            </div>
+          </div>
+        </div>
         <div class="grid-2" style="margin-bottom:16px;">
           <div class="card">
             <div class="card-header">
@@ -1782,6 +1855,7 @@
       emojis: [],
       configData: null,
       insightsReport: null,
+      updateInfo: null,
       sandboxImageB64: null,
       sandboxImageMime: null,
       sandboxInitialized: false,
@@ -1909,6 +1983,18 @@
         renderDashboard();
         populateSessionFilter();
         syncDynamicLabels();
+        if (st && st.update) {
+          const prev = state.updateInfo;
+          if (
+            !prev ||
+            prev.latest_version !== st.update.latest_version ||
+            prev.dismissed !== st.update.dismissed ||
+            prev.last_checked_at !== st.update.last_checked_at ||
+            prev.update_available !== st.update.update_available
+          ) {
+            loadUpdateStatus();
+          }
+        }
       } catch (e) {
         console.error('status load failed', e);
       }
@@ -3179,6 +3265,156 @@
       if (tid) jumpToTrace(tid, sk);
     });
 
+    /* Pull-Based Update Checker UI */
+    async function copyTextToClipboard(text) {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(text);
+        return;
+      }
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand('copy');
+      ta.remove();
+    }
+
+    async function loadUpdateStatus() {
+      try {
+        const info = await api('/api/update');
+        state.updateInfo = info;
+        renderUpdateUI();
+      } catch (e) {
+        console.debug('update status load skipped', e);
+      }
+    }
+
+    function renderUpdateUI() {
+      const info = state.updateInfo;
+      const banner = document.getElementById('update-banner');
+      if (!info) {
+        if (banner) banner.hidden = true;
+        return;
+      }
+
+      const curVer = info.current_version || state.status?.version || '0.2.0';
+      const latestVer = info.latest_version || '';
+      const hasUpdate = Boolean(info.update_available && latestVer);
+      const showBanner = Boolean(hasUpdate && !info.dismissed);
+
+      if (banner) {
+        banner.hidden = !showBanner;
+        if (showBanner) {
+          const titleEl = document.getElementById('update-banner-title');
+          const notesEl = document.getElementById('update-banner-notes');
+          const linkEl = document.getElementById('update-banner-link');
+          const pubEl = document.getElementById('update-banner-published');
+          if (titleEl) titleEl.textContent = `发现新版本 v${latestVer}（当前 v${curVer}）`;
+          if (notesEl) {
+            const notesText = (info.release_notes || '').trim();
+            notesEl.textContent = notesText || (info.release_name || '点击右侧查看完整更新说明或复制升级命令。');
+          }
+          if (linkEl && info.release_url) linkEl.href = info.release_url;
+          if (pubEl) pubEl.textContent = info.published_at ? `发布于 ${fmtTime(info.published_at)}` : '';
+        }
+      }
+
+      const curEl = document.getElementById('sys-upd-current');
+      const latEl = document.getElementById('sys-upd-latest');
+      const chkEl = document.getElementById('sys-upd-checked');
+      const badgeEl = document.getElementById('sys-update-badge');
+      const metaEl = document.getElementById('sys-upd-meta');
+      const relLink = document.getElementById('sys-upd-release-link');
+
+      if (curEl) curEl.textContent = `v${curVer}`;
+      if (latEl) {
+        latEl.textContent = latestVer ? `v${latestVer}` : '暂未获取';
+        latEl.style.color = hasUpdate ? 'var(--accent-amber)' : 'var(--accent-emerald)';
+      }
+      if (chkEl) chkEl.textContent = info.last_checked_at ? fmtTime(info.last_checked_at) : '尚未检查';
+      if (relLink) {
+        relLink.href = info.release_url || `https://github.com/${encodeURIComponent(info.repo || 'bianwuqiong/fish-harness').replace('%2F', '/')}/releases`;
+      }
+      if (badgeEl) {
+        if (info.last_error) {
+          badgeEl.className = 'badge badge-amber';
+          badgeEl.textContent = `检查异常 (${info.last_error})`;
+        } else if (hasUpdate) {
+          badgeEl.className = 'badge badge-cyan';
+          badgeEl.textContent = info.dismissed ? `新版本 v${latestVer}（已忽略）` : `发现新版本 v${latestVer}`;
+        } else if (!info.enabled) {
+          badgeEl.className = 'badge badge-slate';
+          badgeEl.textContent = '自动检查已关闭';
+        } else if (latestVer) {
+          badgeEl.className = 'badge badge-emerald';
+          badgeEl.textContent = '已是最新版本';
+        } else {
+          badgeEl.className = 'badge badge-slate';
+          badgeEl.textContent = '待检查';
+        }
+      }
+      if (metaEl) {
+        const gitCmd = info.upgrade_command_git || 'git pull && pip install -e .';
+        metaEl.textContent = info.last_error
+          ? `离线或网络受限时不影响运行（${info.last_error}）；可稍后重试或执行：${gitCmd}`
+          : `仅拉取 GitHub Releases 公开元数据，零遥测、绝不向 QQ 发送提醒；升级命令：${gitCmd}`;
+      }
+    }
+
+    async function checkUpdateNow() {
+      const btn = document.getElementById('btn-check-update');
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = '检查中…';
+      }
+      try {
+        const info = await api('/api/update/check', { method: 'POST', body: '{}' });
+        state.updateInfo = info;
+        renderUpdateUI();
+        if (info.last_error) {
+          toast(`检查更新未完成 (${info.last_error})`, 'err');
+        } else if (info.update_available) {
+          toast(`发现新版本 v${info.latest_version}（当前 v${info.current_version}）`);
+        } else {
+          toast(`当前已是最新版本 v${info.current_version}`);
+        }
+      } catch (e) {
+        toast('检查更新失败: ' + e.message, 'err');
+      } finally {
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = '立即检查更新';
+        }
+      }
+    }
+
+    async function dismissUpdateBanner() {
+      const ver = state.updateInfo?.latest_version || '';
+      try {
+        const info = await api('/api/update/dismiss', {
+          method: 'POST',
+          body: JSON.stringify({ version: ver }),
+        });
+        state.updateInfo = info;
+        renderUpdateUI();
+        toast(ver ? `已忽略 v${ver} 提醒，后续有更新版本时会再次提示` : '已忽略当前更新提醒');
+      } catch (e) {
+        toast('忽略提醒失败: ' + e.message, 'err');
+      }
+    }
+
+    async function copyUpgradeCommand() {
+      const cmd = state.updateInfo?.upgrade_command_git || 'git pull && pip install -e .';
+      try {
+        await copyTextToClipboard(cmd);
+        toast(`已复制升级命令: ${cmd}`);
+      } catch (e) {
+        toast('复制失败: ' + e.message, 'err');
+      }
+    }
+
     /* System & Config */
     async function loadSystemTab() {
       try {
@@ -3186,6 +3422,7 @@
         state.configData = cfg;
         state.status = st;
         state.metrics = mt;
+        await loadUpdateStatus();
 
         document.getElementById('sys-config-json').textContent = JSON.stringify(cfg.config || cfg, null, 2);
 
@@ -3329,8 +3566,14 @@
           loadStatusAndMetrics();
         } catch {}
       });
-      es.addEventListener('status', () => {
+      es.addEventListener('status', (ev) => {
         loadStatusAndMetrics();
+        try {
+          const data = JSON.parse(ev.data || '{}');
+          if (data && (data.event === 'update_checked' || data.event === 'update_dismissed')) {
+            loadUpdateStatus();
+          }
+        } catch {}
       });
       es.onerror = () => {
         dot.className = 'dot dot-amber';
@@ -3340,6 +3583,7 @@
 
     async function refreshAll() {
       await loadStatusAndMetrics();
+      await loadUpdateStatus();
       if (state.activeTab === 'traces') await loadTraces();
       if (state.activeTab === 'memory') await loadMemoryTab();
       if (state.activeTab === 'emojis') await loadEmojis();
@@ -3349,6 +3593,7 @@
 
     (async function boot() {
       await loadStatusAndMetrics();
+      await loadUpdateStatus();
       await loadTraces();
       connectSSE();
       setInterval(loadStatusAndMetrics, 8000);
