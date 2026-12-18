@@ -29,6 +29,7 @@ from fish_harness.types import (
 )
 
 BEIJING_TZ = timezone(timedelta(hours=8))
+_CHINESE_WEEKDAYS = ("周一", "周二", "周三", "周四", "周五", "周六", "周日")
 
 # 5 static, varied chat exemplars (NEVER rotated so Token-0 stays KV-cache locked).
 STATIC_QQ_EXEMPLARS = """[对话风格示例]
@@ -155,7 +156,8 @@ def build_frozen_system_prompt(config: HarnessConfig) -> str:
             "- 被问到群内简称/别称/历史约定时，优先用 `memory_search` 按该简称原文检索，不要被群友玩笑覆盖主人明确约定。\n"
             "- 需要实时信息、查证新闻/价格/版本时主动用 `web_search`/`web_fetch`（复杂深度调查可用 `spawn_subagent`），如实给出查到的结论与来源。\n"
             "- 长截图/宽图会自动带重叠切片送入视觉；如需看清极小文字或超长图省略的中间区域，可调用 `crop_zoom(media_id=...)` 直接读取无损原图（支持近期历史轮次）。\n"
-            "- 同一人连续发图并追问时，把图片与补充文字合并一次性回应。"
+            "- 同一人连续发图并追问时，把图片与补充文字合并一次性回应。\n"
+            "- 需要设定/查看/修改/取消定时提醒或周期任务时，以 `<turn_context>` 中的当前本地时间和星期为基准调用 `schedule_task_create`/`schedule_task_list`/`schedule_task_update`/`schedule_task_cancel`；遇到“明天早上/中午/晚上”等模糊时间可采用常见默认点（如 08:00/12:00/20:00）并在回复中写明具体时间；若返回 `scheduler_permission_denied`，礼貌说明当前会话或账号未开放定时任务权限，切勿假装成功；收到 `<scheduled_task_trigger>` 唤醒时，用 `emit_reply` 发出自然温暖、贴合语境的提醒（群聊须把 `mention_uids` 填入 `at_user_ids`）。"
         ),
         STATIC_QQ_EXEMPLARS,
     ]
@@ -204,13 +206,15 @@ def format_turn_context(
 ) -> str:
     """Render tail `<turn_context>` attached ONLY to the newest inbound batch."""
     ts = now_ts if now_ts is not None else time.time()
-    bj_now = datetime.fromtimestamp(ts, tz=BEIJING_TZ).strftime("%Y-%m-%d %H:%M:%S CST")
+    dt_bj = datetime.fromtimestamp(ts, tz=BEIJING_TZ)
+    weekday_zh = _CHINESE_WEEKDAYS[dt_bj.weekday()]
+    bj_now = f"{dt_bj.strftime('%Y-%m-%d %H:%M:%S CST')} ({weekday_zh})"
     lines = [
         "<turn_context>",
         f"time: {bj_now}",
         f"session: {session_key.canonical}",
     ]
-    if trigger_reason and session_key.is_group:
+    if trigger_reason and (session_key.is_group or trigger_reason == "scheduled_task"):
         lines.append(f"trigger: {trigger_reason}")
     if profiles:
         lines.append("speakers:")
@@ -226,7 +230,70 @@ def format_turn_context(
     return "\n".join(lines)
 
 
+def format_scheduled_task_trigger(
+    task: Any,
+    *,
+    mention_uids: Sequence[str] | None = None,
+    fired_at: float | None = None,
+) -> str:
+    """Render a host-authored `<scheduled_task_trigger>` block with safe inner escaping."""
+    task_id = str(getattr(task, "task_id", "") or "")
+    title = str(getattr(task, "title", "") or "").strip()
+    reminder_text = str(getattr(task, "reminder_text", "") or "").strip()
+    schedule_kind = str(getattr(task, "schedule_kind", "once") or "once")
+    creator_uid = str(getattr(task, "creator_user_id", "") or "")
+    creator_name = str(getattr(task, "creator_name", "") or creator_uid)
+    creator_role = str(getattr(task, "creator_role", "owner") or "owner")
+    fire_count = int(getattr(task, "fire_count", 0) or 0) + 1
+
+    due_local_fn = getattr(task, "due_at_local_str", None)
+    if callable(due_local_fn):
+        due_str = str(due_local_fn())
+    else:
+        due_ts = float(getattr(task, "due_at", 0.0) or (fired_at or time.time()))
+        dt_due = datetime.fromtimestamp(due_ts, tz=BEIJING_TZ)
+        due_str = f"{dt_due.strftime('%Y-%m-%d %H:%M:%S CST')} ({_CHINESE_WEEKDAYS[dt_due.weekday()]})"
+
+    uids = [str(u).strip() for u in (mention_uids if mention_uids is not None else getattr(task, "mention_user_ids", ()) or ()) if str(u).strip()]
+
+    attrs = [
+        f'task_id="{_escape_attr(task_id)}"',
+        f'schedule_kind="{_escape_attr(schedule_kind)}"',
+        f'due_at="{_escape_attr(due_str)}"',
+        f'creator_uid="{_escape_attr(creator_uid)}"',
+        f'creator_name="{_escape_attr(creator_name)}"',
+        f'creator_role="{_escape_attr(creator_role)}"',
+        f'fire_count="{fire_count}"',
+    ]
+    if title:
+        attrs.append(f'title="{_escape_attr(title)}"')
+    if uids:
+        attrs.append(f'mention_uids="{_escape_attr(",".join(uids))}"')
+
+    body_lines = ["定时任务已到点触发，请立即通过 emit_reply 发送自然、贴合语境的提醒："]
+    if title:
+        body_lines.append(f"标题：{title}")
+    body_lines.append(f"内容：{reminder_text}")
+    if uids:
+        body_lines.append(f"群聊需 @ 提醒对象 (at_user_ids)：{', '.join(uids)}")
+    body = "\n".join(body_lines)
+    if contains_internal_markup(body) or "scheduled_task_trigger" in body.lower():
+        body = escape(body, quote=False)
+    return f"<scheduled_task_trigger {' '.join(attrs)}>\n{body}\n</scheduled_task_trigger>"
+
+
 def _format_single_inbound_event(ev: InboundEvent, *, include_images: bool) -> tuple[str, list[dict[str, Any]]]:
+    raw_text = ev.text.strip()
+    if (
+        ev.sender_role == "system"
+        and raw_text.startswith("<scheduled_task_trigger")
+        and raw_text.endswith("</scheduled_task_trigger>")
+        and raw_text.lower().count("</scheduled_task_trigger>") == 1
+        and not ev.attachments
+        and not ev.is_forward
+    ):
+        return raw_text, []
+
     attrs = [
         f'id="{_escape_attr(ev.msg_id)}"',
         f'ts="{_format_ts(ev.timestamp)}"',

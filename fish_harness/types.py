@@ -7,6 +7,7 @@ import html
 import json
 import mimetypes
 import re
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Literal
 
@@ -25,6 +26,31 @@ SessionEventKind = Literal[
 ]
 ReasoningEffort = Literal["off", "none", "low", "high", "max"]
 PriorityLane = Literal["foreground", "background"]
+ScheduleKind = Literal["once", "daily", "weekly", "interval"]
+ScheduledTaskStatus = Literal["pending", "firing", "completed", "cancelled", "expired", "failed"]
+
+_CHINESE_WEEKDAYS = ("周一", "周二", "周三", "周四", "周五", "周六", "周日")
+
+
+def format_local_timestamp(ts: float, timezone_offset_hours: float = 8.0) -> str:
+    """Format a POSIX timestamp in a fixed UTC offset with Chinese weekday suffix.
+
+    Example: ``2026-12-19 08:00:00 CST (周六)`` for +8.0h, or
+    ``2026-12-19 08:00:00 UTC-05:00 (周六)`` for other offsets.
+    """
+    offset_hours = float(timezone_offset_hours)
+    tz = timezone(timedelta(hours=offset_hours))
+    dt = datetime.fromtimestamp(float(ts), tz=tz)
+    weekday = _CHINESE_WEEKDAYS[dt.weekday()]
+    if abs(offset_hours - 8.0) < 1e-6:
+        tz_label = "CST"
+    else:
+        total_mins = int(round(offset_hours * 60.0))
+        sign = "+" if total_mins >= 0 else "-"
+        hh, mm = divmod(abs(total_mins), 60)
+        tz_label = f"UTC{sign}{hh:02d}:{mm:02d}"
+    return f"{dt.strftime('%Y-%m-%d %H:%M:%S')} {tz_label} ({weekday})"
+
 
 _INTERNAL_TAG_NAMES = (
     "event",
@@ -36,6 +62,7 @@ _INTERNAL_TAG_NAMES = (
     "quote",
     "media",
     "tool_context",
+    "scheduled_task_trigger",
 )
 _INTERNAL_TAG_RE = re.compile(
     r"</?(?:" + "|".join(_INTERNAL_TAG_NAMES) + r")(?:\s[^<>]*)?/?>",
@@ -410,6 +437,10 @@ class ToolContext(BaseModel):
     trace_id: str = ""
     peer_bot_msg_ids: set[str] = Field(default_factory=set)
     extra: dict[str, Any] = Field(default_factory=dict)
+    sender_id: str = ""
+    sender_name: str = ""
+    sender_role: str = ""
+    dry_run: bool = False
 
     @field_validator("session_key", mode="before")
     @classmethod
@@ -421,6 +452,48 @@ class ToolContext(BaseModel):
         if isinstance(value, dict):
             return SessionKey(**value)
         raise ValueError(f"Invalid session_key: {value!r}")
+
+    @field_validator("sender_id", "sender_name", "sender_role", mode="before")
+    @classmethod
+    def _coerce_sender_fields(cls, value: Any) -> str:
+        return "" if value is None else str(value).strip()
+
+    def model_post_init(self, __context: Any) -> None:
+        if not self.sender_id and self.inbound_batch:
+            non_ctx = [ev for ev in self.inbound_batch if not ev.context_only]
+            candidates = non_ctx if non_ctx else list(self.inbound_batch)
+            chosen = candidates[-1]
+            if self.session_key.is_group and non_ctx:
+                direct_humans = [
+                    ev
+                    for ev in non_ctx
+                    if ev.mentions_bot
+                    and ev.sender_role not in ("peer_bot", "self", "system")
+                    and ev.sender_id not in self.peer_bot_ids
+                ]
+                if direct_humans:
+                    chosen = direct_humans[-1]
+                else:
+                    humans = [
+                        ev
+                        for ev in non_ctx
+                        if ev.sender_role not in ("peer_bot", "self", "system")
+                        and ev.sender_id not in self.peer_bot_ids
+                    ]
+                    if humans:
+                        chosen = humans[-1]
+            self.sender_id = str(chosen.sender_id or "").strip()
+            if not self.sender_name:
+                self.sender_name = chosen.display_name
+            if not self.sender_role:
+                self.sender_role = str(chosen.sender_role or "").strip()
+        elif self.sender_id and not self.sender_role and self.inbound_batch:
+            for ev in reversed(self.inbound_batch):
+                if str(ev.sender_id or "").strip() == self.sender_id:
+                    self.sender_role = str(ev.sender_role or "").strip()
+                    if not self.sender_name:
+                        self.sender_name = ev.display_name
+                    break
 
     def is_peer_bot_user(self, user_id: str | None) -> bool:
         if not user_id:
@@ -585,3 +658,73 @@ class TurnTrace(BaseModel):
         if self.prompt_tokens <= 0:
             return 0.0
         return min(1.0, max(0.0, self.cached_tokens / self.prompt_tokens))
+
+
+class ScheduledTask(BaseModel):
+    """Persistent scheduled task / proactive reminder scoped to a single chat session."""
+
+    task_id: str
+    session_key: SessionKey
+    creator_user_id: str
+    creator_name: str = ""
+    creator_role: SenderRole = "owner"
+    title: str
+    reminder_text: str
+    mention_user_ids: list[str] = Field(default_factory=list)
+    schedule_kind: ScheduleKind = "once"
+    due_at: float
+    timezone_offset_hours: float = 8.0
+    recurrence_rule: dict[str, Any] = Field(default_factory=dict)
+    status: ScheduledTaskStatus = "pending"
+    fire_count: int = 0
+    max_fires: int | None = None
+    last_fired_at: float | None = None
+    last_trace_id: str = ""
+    last_error: str = ""
+    dry_run_only: bool = False
+    created_at: float
+    updated_at: float
+
+    @field_validator("session_key", mode="before")
+    @classmethod
+    def _coerce_session_key(cls, value: Any) -> SessionKey:
+        if isinstance(value, SessionKey):
+            return value
+        if isinstance(value, str):
+            return SessionKey.parse(value)
+        if isinstance(value, dict):
+            return SessionKey(**value)
+        raise ValueError(f"Invalid session_key: {value!r}")
+
+    @field_validator("creator_user_id", mode="before")
+    @classmethod
+    def _coerce_creator_uid(cls, value: Any) -> str:
+        return "" if value is None else str(value).strip()
+
+    @field_validator("mention_user_ids", mode="before")
+    @classmethod
+    def _coerce_mentions(cls, value: Any) -> list[str]:
+        if value is None:
+            return []
+        if isinstance(value, (list, tuple, set)):
+            out: list[str] = []
+            seen: set[str] = set()
+            for item in value:
+                s = str(item).strip()
+                if s and s not in seen:
+                    seen.add(s)
+                    out.append(s)
+            return out
+        s = str(value).strip()
+        return [s] if s else []
+
+    def due_at_local_str(self) -> str:
+        """Format ``due_at`` in this task's local offset with Chinese weekday."""
+        return format_local_timestamp(self.due_at, self.timezone_offset_hours)
+
+    def to_api_dict(self) -> dict[str, Any]:
+        """Serialize task cleanly for tool outputs and Web GUI JSON responses."""
+        data = self.model_dump()
+        data["session_key"] = self.session_key.canonical
+        data["due_at_local"] = self.due_at_local_str()
+        return data

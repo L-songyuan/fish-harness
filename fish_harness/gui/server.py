@@ -30,11 +30,17 @@ from fish_harness.diagnostics import (
     mine_regression_cases,
 )
 from fish_harness.replay import ReplayDataset
+from fish_harness.store.scheduler import (
+    ScheduledTaskStore,
+    check_scheduler_permission,
+    parse_schedule_spec,
+)
 from fish_harness.store.telemetry import TelemetryStore
 from fish_harness.types import (
     InboundEvent,
     MediaAttachment,
     QuoteInfo,
+    ScheduledTask,
     SenderRole,
     SessionKey,
     TurnTrace,
@@ -351,6 +357,27 @@ class UpdateDismissRequest(BaseModel):
     version: str = Field(default="")
 
 
+class ScheduledTaskCreateRequest(BaseModel):
+    session_key: str
+    title: str = Field(default="")
+    reminder_text: str = Field(min_length=1)
+    schedule_kind: str = Field(default="once")
+    trigger_at: str | None = None
+    delay_seconds: float | None = None
+    weekdays: list[int] | None = None
+    interval_seconds: float | None = None
+    mention_user_ids: list[str] = Field(default_factory=list)
+    creator_user_id: str = Field(default="")
+    creator_name: str = Field(default="")
+    creator_role: SenderRole = Field(default="owner")
+    max_fires: int | None = None
+    dry_run_only: bool = Field(default=False)
+
+
+class ScheduledTaskTriggerRequest(BaseModel):
+    dry_run: bool | None = None
+
+
 class SandboxSendRequest(BaseModel):
     chat_type: str = Field(default="private")
     chat_id: str = Field(default="")
@@ -455,6 +482,111 @@ def create_gui_app(
 
     def _sleep_daemon() -> Any:
         return getattr(runtime, "sleep_time_daemon", None) or getattr(runtime, "sleep_daemon", None)
+
+    resolved_scheduled_store: ScheduledTaskStore | None = getattr(runtime, "scheduler_store", None)
+
+    def _scheduled_store() -> ScheduledTaskStore | None:
+        nonlocal resolved_scheduled_store
+        if resolved_scheduled_store is not None:
+            return resolved_scheduled_store
+        rt_store = getattr(runtime, "scheduler_store", None)
+        if rt_store is not None:
+            resolved_scheduled_store = rt_store
+            return rt_store
+        db_obj = _db()
+        if db_obj is not None:
+            try:
+                resolved_scheduled_store = ScheduledTaskStore(db_obj)
+                return resolved_scheduled_store
+            except Exception:
+                return None
+        return None
+
+    def _scheduled_daemon() -> Any:
+        return getattr(runtime, "scheduler_daemon", None)
+
+    def _scheduler_acl_summary() -> dict[str, Any]:
+        cfg = _cfg()
+        scfg = getattr(cfg, "scheduler", None)
+        if scfg is None:
+            return {
+                "enabled": False,
+                "allow_owner_private": True,
+                "allow_owner_group": False,
+                "allow_human_private": False,
+                "allow_human_group": False,
+                "allowed_user_ids": [],
+                "timezone_offset_hours": 8.0,
+                "max_active_tasks_per_session": 20,
+                "max_active_tasks_total": 100,
+            }
+        return {
+            "enabled": bool(scfg.enabled),
+            "allow_owner_private": bool(scfg.allow_owner_private),
+            "allow_owner_group": bool(scfg.allow_owner_group),
+            "allow_human_private": bool(scfg.allow_human_private),
+            "allow_human_group": bool(scfg.allow_human_group),
+            "allowed_user_ids": list(scfg.allowed_user_ids),
+            "timezone_offset_hours": float(scfg.timezone_offset_hours),
+            "max_active_tasks_per_session": int(scfg.max_active_tasks_per_session),
+            "max_active_tasks_total": int(scfg.max_active_tasks_total),
+        }
+
+    def _serialize_scheduled_task(task: Any) -> dict[str, Any]:
+        if isinstance(task, ScheduledTask) and hasattr(task, "to_api_dict"):
+            raw = dict(task.to_api_dict())
+        elif hasattr(task, "model_dump"):
+            raw = dict(task.model_dump(mode="json"))
+            sk = getattr(task, "session_key", "")
+            raw["session_key"] = sk.canonical if isinstance(sk, SessionKey) else str(sk)
+            due_fn = getattr(task, "due_at_local_str", None)
+            raw["due_at_local"] = due_fn() if callable(due_fn) else (_to_iso(raw.get("due_at")) or "")
+        elif isinstance(task, dict):
+            raw = dict(task)
+            if "due_at_local" not in raw:
+                raw["due_at_local"] = _to_iso(raw.get("due_at")) or ""
+        else:
+            raw = {"task_id": str(task), "due_at_local": ""}
+        raw["last_fired_at_iso"] = _to_iso(raw.get("last_fired_at"))
+        raw["created_at_iso"] = _to_iso(raw.get("created_at"))
+        raw["updated_at_iso"] = _to_iso(raw.get("updated_at"))
+        return sanitize_secrets(raw, secret_values=_secrets())
+
+    def _scheduled_tasks_status() -> dict[str, Any]:
+        daemon = _scheduled_daemon()
+        store = _scheduled_store()
+        acl = _scheduler_acl_summary()
+        stats: dict[str, Any] = {}
+        if store is not None:
+            try:
+                stats = dict(store.stats())
+            except Exception:
+                stats = {}
+        if daemon is not None and hasattr(daemon, "status") and callable(daemon.status):
+            raw = dict(daemon.status())
+            raw.setdefault("acl", acl)
+            raw.setdefault("stats", stats)
+            raw["next_due_at_iso"] = _to_iso(raw.get("next_due_at"))
+            raw["last_tick_at_iso"] = _to_iso(raw.get("last_tick_at"))
+            return sanitize_secrets(raw, secret_values=_secrets())
+        return sanitize_secrets(
+            {
+                "enabled": bool(acl.get("enabled", False)),
+                "running": False,
+                "next_due_at": None,
+                "next_due_at_iso": None,
+                "last_tick_at": None,
+                "last_tick_at_iso": None,
+                "ticks_completed": 0,
+                "fires_succeeded": 0,
+                "fires_failed": 0,
+                "fires_revoked": 0,
+                "last_error": None,
+                "stats": stats,
+                "acl": acl,
+            },
+            secret_values=_secrets(),
+        )
 
     resolved_update_checker: UpdateChecker | None = update_checker or getattr(runtime, "update_checker", None)
     app.state.update_checker = resolved_update_checker
@@ -651,6 +783,13 @@ def create_gui_app(
 
     def _counts() -> dict[str, int]:
         db = _db()
+        pending_sched = 0
+        sched_store = _scheduled_store()
+        if sched_store is not None:
+            try:
+                pending_sched = int(sched_store.stats().get("pending", 0))
+            except Exception:
+                pending_sched = 0
         if db is None:
             return {
                 "sessions": 0,
@@ -662,6 +801,7 @@ def create_gui_app(
                 "emojis_total": 0,
                 "emojis_registered": 0,
                 "emojis_banned": 0,
+                "scheduled_tasks_pending": pending_sched,
             }
         c = db.get_counts()
         conn = db.connect()
@@ -678,6 +818,7 @@ def create_gui_app(
             "emojis_total": int(c.get("emoji_items", 0)),
             "emojis_registered": int(c.get("registered_emojis", 0)),
             "emojis_banned": banned_cnt,
+            "scheduled_tasks_pending": pending_sched,
         }
 
     def _session_label(session_key: str) -> tuple[str, str, str]:
@@ -756,6 +897,7 @@ def create_gui_app(
             "outbound_enabled": bool(cfg.outbound_enabled),
             "onebot": _onebot_status(),
             "scheduler": _scheduler_status(),
+            "scheduled_tasks": _scheduled_tasks_status(),
             "counts": _counts(),
             "sleep_time": _sleep_status(),
             "version": FISH_HARNESS_VERSION,
@@ -1674,6 +1816,231 @@ def create_gui_app(
                 return {"ok": True, "result": safe}
 
         raise HTTPException(status_code=501, detail="Sleep-Time daemon exposes no manual trigger method")
+
+    # ------------------------------------------------------------------
+    # Scheduled Tasks / Reminders Management API
+    # ------------------------------------------------------------------
+
+    @app.get("/api/scheduled-tasks")
+    async def api_scheduled_tasks_list(
+        session_key: str | None = Query(default=None),
+        status: str | None = Query(default=None),
+        limit: int = Query(default=100, ge=1, le=500),
+    ) -> dict[str, Any]:
+        store = _scheduled_store()
+        daemon_info = _scheduled_tasks_status()
+        acl_info = _scheduler_acl_summary()
+        if store is None:
+            return sanitize_secrets(
+                {
+                    "ok": True,
+                    "daemon": daemon_info,
+                    "acl": acl_info,
+                    "stats": {},
+                    "tasks": [],
+                },
+                secret_values=_secrets(),
+            )
+        sk = session_key.strip() if (session_key and session_key.strip()) else None
+        st = status.strip().lower() if (status and status.strip()) else None
+        tasks = store.list_tasks(session_key=sk, status=st, limit=limit)
+        stats = store.stats()
+        return sanitize_secrets(
+            {
+                "ok": True,
+                "daemon": daemon_info,
+                "acl": acl_info,
+                "stats": stats,
+                "tasks": [_serialize_scheduled_task(t) for t in tasks],
+            },
+            secret_values=_secrets(),
+        )
+
+    @app.post("/api/scheduled-tasks")
+    async def api_scheduled_tasks_create(body: ScheduledTaskCreateRequest) -> dict[str, Any]:
+        cfg = _cfg()
+        store = _scheduled_store()
+        if store is None:
+            raise HTTPException(status_code=503, detail="Scheduled task store is not initialized")
+        if not cfg.scheduler.enabled:
+            raise HTTPException(
+                status_code=403,
+                detail="scheduler_permission_denied:scheduler_disabled",
+            )
+
+        try:
+            sk = SessionKey.parse(body.session_key)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid session_key: {exc}") from exc
+
+        bot_qq = str(cfg.bot_qq or "").strip()
+        if sk.is_private:
+            target_uid = str(sk.chat_id or "").strip()
+            if (bot_qq and target_uid == bot_qq) or cfg.is_peer_bot(target_uid):
+                raise HTTPException(
+                    status_code=403,
+                    detail="scheduler_permission_denied:peer_bot_forbidden",
+                )
+
+        creator_uid = body.creator_user_id.strip() or (
+            cfg.owner_qq if body.creator_role == "owner" else (sk.chat_id if sk.is_private else "")
+        ) or "200001"
+        allowed, deny_reason = check_scheduler_permission(
+            cfg,
+            session_key=sk,
+            sender_id=creator_uid,
+            sender_role=body.creator_role,
+            is_context_only=False,
+            is_scheduled_trigger=False,
+        )
+        if not allowed:
+            raise HTTPException(
+                status_code=403,
+                detail=f"scheduler_permission_denied:{deny_reason}",
+            )
+
+        reminder_text = body.reminder_text.strip()
+        if not reminder_text:
+            raise HTTPException(status_code=400, detail="reminder_text must not be empty")
+        title = body.title.strip() or reminder_text[:40]
+
+        peer_ids = (
+            cfg.peer_bot_ids_for_group(sk.chat_id) | cfg.all_peer_bot_ids()
+            if sk.is_group
+            else cfg.all_peer_bot_ids()
+        )
+        mention_uids: list[str] = []
+        if sk.is_group:
+            seen_u: set[str] = set()
+            for raw_uid in body.mention_user_ids:
+                uid = str(raw_uid or "").strip()
+                if not uid:
+                    continue
+                if not (uid.isascii() and uid.isdecimal() and int(uid) > 0):
+                    raise HTTPException(status_code=400, detail=f"Invalid mention_user_id: {uid!r}")
+                if uid == bot_qq or uid in peer_ids:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"mention_user_id {uid!r} targets bot or peer_bot (forbidden)",
+                    )
+                if uid not in seen_u:
+                    seen_u.add(uid)
+                    mention_uids.append(uid)
+
+        now = time.time()
+        try:
+            due_at, recurrence_rule = parse_schedule_spec(
+                now_ts=now,
+                timezone_offset_hours=float(cfg.scheduler.timezone_offset_hours),
+                schedule_kind=body.schedule_kind,
+                trigger_at=body.trigger_at,
+                delay_seconds=body.delay_seconds,
+                weekdays=body.weekdays,
+                interval_seconds=body.interval_seconds,
+                min_delay_seconds=float(cfg.scheduler.min_delay_seconds),
+                max_horizon_days=int(cfg.scheduler.max_horizon_days),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        creator_name = body.creator_name.strip() or ("主人" if body.creator_role == "owner" else creator_uid)
+        dry_run_only = bool(body.dry_run_only or sk.chat_id.startswith("sandbox_"))
+
+        try:
+            created = store.create_task(
+                session_key=sk,
+                creator_user_id=creator_uid,
+                creator_name=creator_name,
+                creator_role=body.creator_role,
+                title=title,
+                reminder_text=reminder_text,
+                mention_user_ids=mention_uids,
+                schedule_kind=body.schedule_kind,  # type: ignore[arg-type]
+                due_at=due_at,
+                timezone_offset_hours=float(cfg.scheduler.timezone_offset_hours),
+                recurrence_rule=recurrence_rule,
+                max_fires=body.max_fires,
+                dry_run_only=dry_run_only,
+                max_active_per_session=int(cfg.scheduler.max_active_tasks_per_session),
+                max_active_total=int(cfg.scheduler.max_active_tasks_total),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        daemon = _scheduled_daemon()
+        if daemon is not None and hasattr(daemon, "wake"):
+            daemon.wake()
+        bus.publish_status({"event": "scheduled_tasks_updated", "task_id": created.task_id})
+        return {"ok": True, "task": _serialize_scheduled_task(created)}
+
+    @app.post("/api/scheduled-tasks/{task_id}/cancel")
+    async def api_scheduled_tasks_cancel(task_id: str) -> dict[str, Any]:
+        store = _scheduled_store()
+        if store is None:
+            raise HTTPException(status_code=503, detail="Scheduled task store is not initialized")
+
+        cancelled = store.cancel_task(task_id)
+        if not cancelled:
+            raise HTTPException(status_code=404, detail="Scheduled task not found or not pending")
+
+        daemon = _scheduled_daemon()
+        if daemon is not None and hasattr(daemon, "wake"):
+            daemon.wake()
+        updated = store.get_task(task_id)
+        bus.publish_status({"event": "scheduled_tasks_updated", "task_id": task_id})
+        return {
+            "ok": True,
+            "task_id": task_id,
+            "task": _serialize_scheduled_task(updated) if updated is not None else None,
+        }
+
+    @app.post("/api/scheduled-tasks/{task_id}/trigger-now")
+    async def api_scheduled_tasks_trigger_now(
+        task_id: str,
+        dry_run: bool | None = Query(default=None),
+        body: ScheduledTaskTriggerRequest | None = None,
+    ) -> dict[str, Any]:
+        cfg = _cfg()
+        store = _scheduled_store()
+        daemon = _scheduled_daemon()
+        if store is None or daemon is None:
+            raise HTTPException(status_code=503, detail="Scheduler daemon is not configured on runtime")
+
+        existing = store.get_task(task_id)
+        if existing is None:
+            raise HTTPException(status_code=404, detail="Scheduled task not found")
+        if existing.status != "pending":
+            raise HTTPException(
+                status_code=409,
+                detail=f"Scheduled task is not pending (status={existing.status})",
+            )
+
+        requested_dry = dry_run if dry_run is not None else (body.dry_run if body is not None else None)
+        force_dry = bool(
+            existing.dry_run_only
+            or requested_dry is True
+            or not cfg.outbound_enabled
+            or existing.session_key.chat_id.startswith("sandbox_")
+        )
+        eff_dry_run = True if force_dry else (False if requested_dry is False else None)
+
+        raw_res = await daemon.trigger_task_now(task_id, dry_run_override=eff_dry_run)
+        res_out = dict(raw_res)
+        if "task" in res_out and res_out["task"] is not None:
+            res_out["task"] = _serialize_scheduled_task(res_out["task"])
+        if "trace" in res_out and res_out["trace"] is not None:
+            res_out["trace"] = serialize_trace(res_out["trace"], secret_values=_secrets())
+
+        bus.publish_status({"event": "scheduled_tasks_updated", "task_id": task_id})
+        return sanitize_secrets(
+            {
+                "ok": bool(res_out.get("ok", False)),
+                "dry_run": bool(res_out.get("dry_run", force_dry)),
+                "result": res_out,
+                "task": res_out.get("task"),
+            },
+            secret_values=_secrets(),
+        )
 
     # ------------------------------------------------------------------
     # Sanitized Config & Static Tool Registry

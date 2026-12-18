@@ -176,6 +176,10 @@ class TurnOutcome:
     inbound_committed: bool = False
     terminal_payload: dict[str, Any] | None = None
 
+    @property
+    def error(self) -> str | None:
+        return self.trace.error
+
 
 _MIME_TO_EXT = {
     "image/png": ".png",
@@ -515,7 +519,7 @@ class AgentLoop:
                 ev.sender_id
                 for ev in inbound_batch
                 if ev.sender_id
-                and ev.sender_role not in ("self", "peer_bot")
+                and ev.sender_role not in ("self", "peer_bot", "system")
                 and ev.sender_id not in peer_ids
             }
         )
@@ -753,24 +757,34 @@ class AgentLoop:
         static_tools = list(self.tool_registry.specs())
         specs_by_name = {spec.name: spec for spec in static_tools}
         shown_emoji_ids = self._session_shown_emoji_ids.setdefault(session_key.canonical, set())
-        tool_ctx = ToolContext(
-            session_key=session_key,
-            turn_id=turn_id,
-            inbound_batch=[ev for ev in in_mem_batch if not ev.context_only],
-            owner_qq=self.config.owner_qq,
-            bot_qq=self.config.bot_qq,
-            peer_bot_ids=peer_ids,
-            outbound_enabled=effective_outbound,
-            trace_id=trace_id,
-            peer_bot_msg_ids=known_peer_msgs,
-            extra={
+        active_inbound = [ev for ev in in_mem_batch if not ev.context_only]
+        is_context_only = bool(in_mem_batch) and not active_inbound
+        is_scheduled_trigger = trigger_reason == "scheduled_task"
+        tool_ctx_kwargs: dict[str, Any] = {
+            "session_key": session_key,
+            "turn_id": turn_id,
+            "inbound_batch": active_inbound,
+            "owner_qq": self.config.owner_qq,
+            "bot_qq": self.config.bot_qq,
+            "peer_bot_ids": peer_ids,
+            "outbound_enabled": effective_outbound,
+            "trace_id": trace_id,
+            "peer_bot_msg_ids": known_peer_msgs,
+            "extra": {
                 "shown_emoji_ids": shown_emoji_ids,
                 "recent_media_attachments": [],
                 "recent_msg_ids": set(),
                 "telemetry": self.telemetry,
                 "round_index": 1,
+                "is_context_only": is_context_only,
+                "is_scheduled_trigger": is_scheduled_trigger,
+                "dry_run": bool(dry_run),
+                "trigger_reason": trigger_reason,
             },
-        )
+        }
+        if "dry_run" in ToolContext.model_fields:
+            tool_ctx_kwargs["dry_run"] = bool(dry_run)
+        tool_ctx = ToolContext(**tool_ctx_kwargs)
 
         bubbles: list[BubbleSpec] = []
         action_taken = ""

@@ -3,7 +3,7 @@
 Invariants enforced (Contracts C1, C2, C7, C8):
 - **Structural outbound tag sanitizer**: strips ``<event>``, ``<sender>``, ``<message>``,
   ``<turn_context>``, ``<pinned_memory>``, ``<system_note>``, ``<quote>``, ``<media>``,
-  ``<tool_context>`` (including truncated unclosed leading/trailing tag fragments).
+  ``<tool_context>``, ``<scheduled_task_trigger>`` (including truncated unclosed leading/trailing tag fragments).
   Fail-closed when nothing remains — NEVER emits placeholder filler text.
 - **HARD Peer-Bot outbound target guard**: rejects ANY ``quote_msg_id`` belonging to a peer bot
   and ANY ``at_user_ids`` entry targeting a peer bot. Text-mention auto-conversion also excludes
@@ -31,7 +31,7 @@ logger = logging.getLogger("fish_harness.onebot.outbound")
 
 _VALID_NUMERIC_ID_RE = re.compile(r"^-?[1-9][0-9]{0,19}$")
 _UNCLOSED_TAG_FRAGMENT_RE = re.compile(
-    r"</?(?:event|sender|message|turn_context|pinned_memory|system_note|quote|media|tool_context)\b[^<>]*$",
+    r"</?(?:event|sender|message|turn_context|pinned_memory|system_note|quote|media|tool_context|scheduled_task_trigger)\b[^<>]*$",
     re.IGNORECASE,
 )
 _SLASH_FACE_RE = re.compile(r"/([\u4e00-\u9fffA-Za-z0-9_+!]{1,8})")

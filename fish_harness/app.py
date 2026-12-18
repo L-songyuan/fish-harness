@@ -16,6 +16,7 @@ import uvicorn
 
 from fish_harness.config import HarnessConfig
 from fish_harness.engine.loop import AgentLoop, TurnOutcome
+from fish_harness.engine.scheduler import SchedulerDaemon
 from fish_harness.engine.sleep_time import ConsolidationPayload, SleepTimeDaemon
 from fish_harness.engine.sq_eq import (
     DeliveryOutcome,
@@ -38,6 +39,7 @@ from fish_harness.store.db import HarnessDB
 from fish_harness.store.emoji_store import EmojiStore
 from fish_harness.store.events import SessionEventStore
 from fish_harness.store.memory import MemoryEngine
+from fish_harness.store.scheduler import ScheduledTaskStore
 from fish_harness.store.telemetry import TelemetryStore
 from fish_harness.store.tool_results import ToolResultStore
 from fish_harness.tools import LocalBrowserBridge, ToolRegistry, build_default_tool_registry
@@ -172,6 +174,7 @@ class FishHarnessApp:
         *,
         enable_onebot: bool = True,
         enable_sleep_time: bool = True,
+        enable_scheduler: bool = True,
         enable_update_check: bool | None = None,
         provider: DeepSeekProvider | None = None,
         embedding_client: OpenAIEmbeddingClient | None = None,
@@ -183,6 +186,7 @@ class FishHarnessApp:
         self.config.ensure_runtime_dirs()
         self.onebot_enabled = bool(enable_onebot)
         self.sleep_time_enabled = bool(enable_sleep_time)
+        self.scheduler_enabled = bool(enable_scheduler)
         self.started_monotonic = time.monotonic()
         self.started_at = time.time()
         self.last_sleep_result: dict[str, Any] | None = None
@@ -199,6 +203,8 @@ class FishHarnessApp:
         self.event_store = SessionEventStore(self.db)
         self.emoji_store = EmojiStore(self.db, self.config.emoji_dir)
         self.tool_result_store = ToolResultStore(self.db)
+        self.scheduler_store = ScheduledTaskStore(self.db)
+        self.scheduler_daemon: SchedulerDaemon | None = None
 
         # 2. Global provider-keyed concurrency scheduler & LLM/embedding clients
         chat_key = self.config.chat_scheduler_key
@@ -302,6 +308,10 @@ class FishHarnessApp:
                 registry_kwargs["browser_bridge"] = self.browser_bridge
             if "telemetry" in reg_params:
                 registry_kwargs["telemetry"] = self.telemetry
+            if "scheduler_store" in reg_params:
+                registry_kwargs["scheduler_store"] = self.scheduler_store
+            if "on_tasks_changed" in reg_params:
+                registry_kwargs["on_tasks_changed"] = self._on_scheduled_tasks_changed
             self.tool_registry = build_default_tool_registry(**registry_kwargs)
 
         # 7. Unified Single-Brain AgentLoop & SQ/EQ SessionManager
@@ -331,6 +341,15 @@ class FishHarnessApp:
             self.delivery_worker,
             on_turn_finished=self._on_turn_finished,
             telemetry=self.telemetry,
+        )
+
+        # 7b. Event-Driven Scheduled Tasks / Reminders Daemon
+        self.scheduler_daemon = SchedulerDaemon(
+            self.config,
+            self.scheduler_store,
+            self.session_manager,
+            telemetry=self.telemetry,
+            on_task_event=self._on_scheduler_task_event,
         )
 
         # 8. Idle Sleep-Time Background Consolidation Daemon
@@ -383,6 +402,29 @@ class FishHarnessApp:
     @property
     def onebot_actions(self) -> Any:
         return self.onebot_gateway.actions if self.onebot_gateway is not None else None
+
+    def _on_scheduled_tasks_changed(self) -> None:
+        if self.scheduler_daemon is not None:
+            self.scheduler_daemon.wake()
+        with contextlib.suppress(Exception):
+            self.trace_bus.publish_status({"event": "scheduled_tasks_updated"})
+
+    def _on_scheduler_task_event(self, event_name: str, payload: dict[str, Any]) -> None:
+        with contextlib.suppress(Exception):
+            self.trace_bus.publish_status({"event": event_name, **payload})
+
+    def status(self) -> dict[str, Any]:
+        """Return a structured runtime status snapshot including scheduler daemon & ACL summary."""
+        return {
+            "mode": "live" if self.config.outbound_enabled else "shadow",
+            "outbound_enabled": bool(self.config.outbound_enabled),
+            "started": bool(self._started),
+            "uptime_seconds": round(max(0.0, time.monotonic() - self.started_monotonic), 2),
+            "onebot": self.get_onebot_status(),
+            "sleep_time": self.sleep_time_daemon.status(),
+            "scheduler": self.scheduler_daemon.status() if self.scheduler_daemon is not None else {},
+            "concurrency": self.scheduler.snapshot().model_dump(),
+        }
 
     def get_onebot_status(self) -> dict[str, Any]:
         if self.onebot_gateway is None:
@@ -894,14 +936,17 @@ class FishHarnessApp:
         self._stopped = False
         if self.sleep_time_enabled:
             self.sleep_time_daemon.start()
+        if self.scheduler_enabled and self.scheduler_daemon is not None:
+            self.scheduler_daemon.start()
         self.update_checker.start()
         if self.onebot_gateway is not None:
             await self.onebot_gateway.start()
         logger.info(
-            "FishHarnessApp started (mode=%s, onebot=%s, sleep_time=%s)",
+            "FishHarnessApp started (mode=%s, onebot=%s, sleep_time=%s, scheduler=%s)",
             "live" if self.config.outbound_enabled else "shadow",
             self.onebot_enabled,
             self.sleep_time_enabled,
+            self.scheduler_enabled,
         )
 
     async def serve_forever(self, *, stop_event: asyncio.Event | None = None) -> None:
@@ -949,6 +994,10 @@ class FishHarnessApp:
         if self.onebot_gateway is not None:
             with contextlib.suppress(Exception):
                 await self.onebot_gateway.stop()
+
+        if self.scheduler_daemon is not None:
+            with contextlib.suppress(Exception):
+                await self.scheduler_daemon.stop()
 
         with contextlib.suppress(Exception):
             await self.session_manager.close_all()

@@ -500,6 +500,60 @@ class GuiConfig(BaseModel):
     port: int = 18002
 
 
+class SchedulerConfig(BaseModel):
+    """Fail-closed scheduled tasks / proactive reminders configuration."""
+
+    enabled: bool = True
+    timezone_offset_hours: float = 8.0
+    allow_owner_private: bool = True
+    allow_owner_group: bool = False
+    allow_human_private: bool = False
+    allow_human_group: bool = False
+    allowed_user_ids: list[str] = Field(default_factory=list)
+    max_active_tasks_per_session: int = 20
+    max_active_tasks_total: int = 100
+    min_delay_seconds: float = 10.0
+    max_horizon_days: int = 365
+    poll_interval_seconds: float = 5.0
+    misfire_grace_seconds: float = 3600.0
+    fallback_on_llm_error: bool = True
+
+    @field_validator("allowed_user_ids", mode="before")
+    @classmethod
+    def _coerce_allowed_user_ids(cls, value: Any) -> list[str]:
+        if value is None:
+            return []
+        if isinstance(value, (list, tuple, set)):
+            out: list[str] = []
+            seen: set[str] = set()
+            for v in value:
+                s = str(v).strip()
+                if s and s not in seen:
+                    seen.add(s)
+                    out.append(s)
+            return out
+        s = str(value).strip()
+        return [s] if s else []
+
+    def to_safe_dict(self) -> dict[str, Any]:
+        return {
+            "enabled": self.enabled,
+            "timezone_offset_hours": self.timezone_offset_hours,
+            "allow_owner_private": self.allow_owner_private,
+            "allow_owner_group": self.allow_owner_group,
+            "allow_human_private": self.allow_human_private,
+            "allow_human_group": self.allow_human_group,
+            "allowed_user_ids": list(self.allowed_user_ids),
+            "max_active_tasks_per_session": self.max_active_tasks_per_session,
+            "max_active_tasks_total": self.max_active_tasks_total,
+            "min_delay_seconds": self.min_delay_seconds,
+            "max_horizon_days": self.max_horizon_days,
+            "poll_interval_seconds": self.poll_interval_seconds,
+            "misfire_grace_seconds": self.misfire_grace_seconds,
+            "fallback_on_llm_error": self.fallback_on_llm_error,
+        }
+
+
 class EngineConfig(BaseModel):
     """Context compaction, social pre-gate, debounce, and Sleep-Time settings."""
 
@@ -652,6 +706,7 @@ class HarnessConfig(BaseModel):
     asr: ASRProviderConfig = Field(default_factory=ASRProviderConfig)
     web_search: WebSearchConfig = Field(default_factory=WebSearchConfig)
     engine: EngineConfig = Field(default_factory=EngineConfig)
+    scheduler: SchedulerConfig = Field(default_factory=SchedulerConfig)
 
     @model_validator(mode="before")
     @classmethod
@@ -1053,6 +1108,7 @@ class HarnessConfig(BaseModel):
             },
             "web_search": self.web_search.to_safe_dict(),
             "engine": self.engine.model_dump(),
+            "scheduler": self.scheduler.to_safe_dict(),
             "effective_max_concurrency": self.effective_max_concurrency,
         }
 
@@ -1193,6 +1249,10 @@ class HarnessConfig(BaseModel):
                 storage_tbl["data_dir"] = str((resolved_cfg_path.parent / raw_dd).resolve())
         if storage_tbl:
             data["storage"] = storage_tbl
+
+        sched_tbl = dict(data.get("scheduler") or {})
+        if sched_tbl:
+            data["scheduler"] = sched_tbl
 
         cfg = cls.model_validate(data)
         if overrides:
@@ -1369,4 +1429,24 @@ long_reply_forward_node_max_chars = 500
 update_check_enabled = true
 update_check_interval_hours = 12.0
 update_check_repo = "bianwuqiong/fish-harness"
+
+[scheduler]
+# Persistent single-brain scheduled tasks & proactive reminders (fail-closed by default).
+# Scope ACL flags: by default only the configured owner's private chat can manage reminders.
+enabled = true
+timezone_offset_hours = 8.0
+allow_owner_private = true
+allow_owner_group = false
+allow_human_private = false
+allow_human_group = false
+# Optional extra QQ allowlist (empty = allow any user permitted by the 4 scope flags above;
+# non-empty = further restrict scheduled task creation/management to these exact QQ IDs).
+allowed_user_ids = []
+max_active_tasks_per_session = 20
+max_active_tasks_total = 100
+min_delay_seconds = 10.0
+max_horizon_days = 365
+poll_interval_seconds = 5.0
+misfire_grace_seconds = 3600.0
+fallback_on_llm_error = true
 """

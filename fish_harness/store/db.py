@@ -289,6 +289,34 @@ CREATE INDEX IF NOT EXISTS idx_telemetry_events_trace
     ON telemetry_events(trace_id);
 CREATE INDEX IF NOT EXISTS idx_telemetry_events_cat_sev_ts
     ON telemetry_events(category, severity, ts DESC);
+
+CREATE TABLE IF NOT EXISTS scheduled_tasks (
+    task_id TEXT PRIMARY KEY,
+    session_key TEXT NOT NULL,
+    creator_user_id TEXT NOT NULL,
+    creator_name TEXT NOT NULL DEFAULT '',
+    creator_role TEXT NOT NULL DEFAULT 'owner',
+    title TEXT NOT NULL,
+    reminder_text TEXT NOT NULL,
+    mention_user_ids_json TEXT NOT NULL DEFAULT '[]',
+    schedule_kind TEXT NOT NULL DEFAULT 'once',
+    due_at REAL NOT NULL,
+    timezone_offset_hours REAL NOT NULL DEFAULT 8.0,
+    recurrence_rule_json TEXT NOT NULL DEFAULT '{}',
+    status TEXT NOT NULL DEFAULT 'pending',
+    fire_count INTEGER NOT NULL DEFAULT 0,
+    max_fires INTEGER,
+    last_fired_at REAL,
+    last_trace_id TEXT NOT NULL DEFAULT '',
+    last_error TEXT NOT NULL DEFAULT '',
+    dry_run_only INTEGER NOT NULL DEFAULT 0,
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_scheduled_tasks_due
+    ON scheduled_tasks(status, due_at);
+CREATE INDEX IF NOT EXISTS idx_scheduled_tasks_session
+    ON scheduled_tasks(session_key, status, due_at);
 """
 
 
@@ -634,6 +662,7 @@ class HarnessDB:
             "turn_traces",
             "image_request_ledger",
             "telemetry_events",
+            "scheduled_tasks",
         )
         counts: dict[str, int] = {}
         for table in tables:
@@ -647,6 +676,10 @@ class HarnessDB:
             "SELECT COUNT(*) AS c FROM emoji_items WHERE is_registered = 1 AND is_banned = 0"
         ).fetchone()
         counts["registered_emojis"] = int(row["c"]) if row else 0
+        row = conn.execute(
+            "SELECT COUNT(*) AS c FROM scheduled_tasks WHERE status = 'pending'"
+        ).fetchone()
+        counts["pending_scheduled_tasks"] = int(row["c"]) if row else 0
         return counts
 
     def claim_image_request(

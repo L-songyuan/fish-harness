@@ -1121,10 +1121,13 @@
           <div class="card">
             <div class="flex-between">
               <span class="kpi-label">记忆与资产状态</span>
-              <span class="badge badge-slate" id="kpi-sleep-badge">Sleep-Time</span>
+              <div class="flex" style="gap:6px;">
+                <span class="badge badge-cyan" id="kpi-sched-badge">定时 0</span>
+                <span class="badge badge-slate" id="kpi-sleep-badge">Sleep-Time</span>
+              </div>
             </div>
             <div class="kpi-value" id="kpi-mem-count" style="font-size:22px;">—</div>
-            <div class="kpi-meta" id="kpi-asset-meta">置顶 0 · 画像 0 · 表情 0</div>
+            <div class="kpi-meta" id="kpi-asset-meta">置顶 0 · 画像 0 · 表情 0 · 定时任务 0</div>
           </div>
         </div>
 
@@ -1222,6 +1225,7 @@
               <option value="send_emoji">send_emoji (表情)</option>
               <option value="send_voice">send_voice (语音)</option>
               <option value="preempted">preempted (被抢占)</option>
+              <option value="scheduled_fallback">scheduled_fallback (定时提醒兜底)</option>
               <option value="max_rounds_stopped">max_rounds_stopped (达轮次上限)</option>
               <option value="error">error (异常)</option>
             </select>
@@ -1755,6 +1759,51 @@
           </div>
         </div>
 
+        <div class="card" id="sys-scheduled-tasks-card" style="margin-bottom:16px;">
+          <div class="card-header">
+            <div class="card-title">定时任务 · Scheduled Tasks</div>
+            <div class="flex">
+              <span class="badge badge-slate" id="sys-sched-state">检测中</span>
+              <select class="select" id="sys-sched-filter" onchange="loadScheduledTasks()" style="padding:5px 8px;font-size:12px;">
+                <option value="">全部状态</option>
+                <option value="pending">待触发 (pending)</option>
+                <option value="completed">已完成 (completed)</option>
+                <option value="cancelled">已取消 (cancelled)</option>
+                <option value="failed">失败 (failed)</option>
+                <option value="expired">已过期 (expired)</option>
+              </select>
+              <button class="btn btn-sm" type="button" onclick="loadScheduledTasks()">刷新任务</button>
+            </div>
+          </div>
+          <div class="flex" id="sys-sched-acl" style="margin-bottom:12px;gap:6px;"></div>
+          <details style="margin-bottom:12px;">
+            <summary class="muted" style="cursor:pointer;font-size:12.5px;">+ 创建沙盒测试任务 (Dry-Run Only，绝不向真实 QQ 发送)</summary>
+            <div class="flex" style="margin-top:10px;gap:8px;align-items:stretch;">
+              <input class="input mono" id="sched-new-sk" placeholder="会话 (如 private:200001)" style="width:210px;" />
+              <input class="input" id="sched-new-title" placeholder="标题 (可选)" style="width:160px;" />
+              <input class="input" id="sched-new-text" placeholder="提醒内容 (如 记得喝水休息一下)" style="flex:1;min-width:200px;" />
+              <input class="input mono" id="sched-new-delay" type="number" min="10" value="60" style="width:95px;" title="延迟秒数" />
+              <button class="btn btn-primary btn-sm" type="button" onclick="createDryRunScheduledTask()">创建 Dry-Run 任务</button>
+            </div>
+          </details>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>任务标题与内容</th>
+                  <th>会话与 @ 目标</th>
+                  <th>触发时间 / 周期</th>
+                  <th>状态与标记</th>
+                  <th>操作</th>
+                </tr>
+              </thead>
+              <tbody id="sys-sched-tbody">
+                <tr><td colspan="5" style="text-align:center;color:var(--text-muted);padding:20px;">加载中...</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
         <div class="card" style="margin-bottom:16px;">
           <div class="card-header">
             <div class="card-title">静态冻结工具列表 (Static Tool Registry)</div>
@@ -1854,6 +1903,7 @@
       profiles: [],
       emojis: [],
       configData: null,
+      scheduledTasksData: null,
       insightsReport: null,
       updateInfo: null,
       sandboxImageB64: null,
@@ -2159,8 +2209,14 @@
         slotsEl.innerHTML = slotsHtml;
       }
 
+      const pendingSched = Number(cnt.scheduled_tasks_pending ?? st.scheduled_tasks?.stats?.pending ?? 0);
       document.getElementById('kpi-mem-count').textContent = `${fmtNum(cnt.memory_entries || 0)} 条`;
-      document.getElementById('kpi-asset-meta').textContent = `置顶 ${cnt.pinned_facts || 0} · 画像 ${cnt.person_profiles || 0} · 表情 ${cnt.emojis_registered || 0}/${cnt.emojis_total || 0}`;
+      document.getElementById('kpi-asset-meta').textContent = `置顶 ${cnt.pinned_facts || 0} · 画像 ${cnt.person_profiles || 0} · 表情 ${cnt.emojis_registered || 0}/${cnt.emojis_total || 0} · 定时任务 ${pendingSched}`;
+      const schedBadgeEl = document.getElementById('kpi-sched-badge');
+      if (schedBadgeEl) {
+        schedBadgeEl.textContent = `定时 ${fmtNum(pendingSched)}`;
+        schedBadgeEl.className = pendingSched > 0 ? 'badge badge-cyan' : 'badge badge-slate';
+      }
       document.getElementById('kpi-sleep-badge').textContent = stDaemon.running ? `Sleep 活跃 (${stDaemon.runs_completed || 0})` : 'Sleep 待机';
 
       if (mt) {
@@ -2258,6 +2314,7 @@
       if (role === 'owner') return '<span class="badge badge-amber">主人</span>';
       if (role === 'peer_bot') return '<span class="badge badge-violet">Peer-Bot</span>';
       if (role === 'self') return `<span class="badge badge-cyan">${esc(getBotName())}</span>`;
+      if (role === 'system') return '<span class="badge badge-cyan">系统调度</span>';
       return '<span class="badge badge-slate">群友</span>';
     }
 
@@ -3423,6 +3480,7 @@
         state.status = st;
         state.metrics = mt;
         await loadUpdateStatus();
+        await loadScheduledTasks();
 
         document.getElementById('sys-config-json').textContent = JSON.stringify(cfg.config || cfg, null, 2);
 
@@ -3469,6 +3527,206 @@
       } finally {
         btn.disabled = false;
         btn.textContent = '手动触发 Sleep-Time 巩固';
+      }
+    }
+
+    /* Scheduled Tasks Management */
+    function formatScheduleKind(task) {
+      const kind = task.schedule_kind || 'once';
+      const rule = task.recurrence_rule || {};
+      if (kind === 'daily') {
+        const hh = String(rule.hour ?? 0).padStart(2, '0');
+        const mm = String(rule.minute ?? 0).padStart(2, '0');
+        return `每日 ${hh}:${mm}`;
+      }
+      if (kind === 'weekly') {
+        const wdMap = { 1: '一', 2: '二', 3: '三', 4: '四', 5: '五', 6: '六', 7: '日' };
+        const days = Array.isArray(rule.weekdays) ? rule.weekdays.map(d => '周' + (wdMap[d] || d)).join('/') : '';
+        const hh = String(rule.hour ?? 0).padStart(2, '0');
+        const mm = String(rule.minute ?? 0).padStart(2, '0');
+        return `每周(${days}) ${hh}:${mm}`;
+      }
+      if (kind === 'interval') {
+        const sec = Number(rule.interval_seconds || 0);
+        return sec >= 3600 ? `每 ${(sec / 3600).toFixed(1)}h` : `每 ${Math.round(sec / 60)}m`;
+      }
+      return '单次 (once)';
+    }
+
+    function schedStatusBadge(st) {
+      if (st === 'pending') return '<span class="badge badge-cyan">待触发</span>';
+      if (st === 'firing') return '<span class="badge badge-violet">执行中</span>';
+      if (st === 'completed') return '<span class="badge badge-emerald">已完成</span>';
+      if (st === 'cancelled') return '<span class="badge badge-slate">已取消</span>';
+      if (st === 'expired') return '<span class="badge badge-amber">已过期</span>';
+      if (st === 'failed') return '<span class="badge badge-rose">失败</span>';
+      return `<span class="badge badge-slate">${esc(st || 'unknown')}</span>`;
+    }
+
+    async function loadScheduledTasks() {
+      try {
+        const flt = document.getElementById('sys-sched-filter')?.value || '';
+        const qs = flt ? `?status=${encodeURIComponent(flt)}&limit=100` : '?limit=100';
+        const data = await api('/api/scheduled-tasks' + qs);
+        state.scheduledTasksData = data;
+        renderScheduledTasks(data);
+        const skInput = document.getElementById('sched-new-sk');
+        if (skInput && !skInput.value) {
+          skInput.value = `private:${getOwnerQQ()}`;
+        }
+      } catch (e) {
+        const tbody = document.getElementById('sys-sched-tbody');
+        if (tbody) {
+          tbody.innerHTML = `<tr><td colspan="5" style="text-align:center;color:var(--accent-rose);padding:18px;">加载定时任务失败: ${esc(e.message)}</td></tr>`;
+        }
+      }
+    }
+
+    function renderScheduledTasks(data) {
+      if (!data) return;
+      const daemon = data.daemon || {};
+      const acl = data.acl || daemon.acl || {};
+      const stats = data.stats || daemon.stats || {};
+      const tasks = Array.isArray(data.tasks) ? data.tasks : [];
+
+      const stateEl = document.getElementById('sys-sched-state');
+      if (stateEl) {
+        if (!acl.enabled) {
+          stateEl.className = 'badge badge-slate';
+          stateEl.textContent = '配置已关闭';
+        } else if (daemon.running) {
+          stateEl.className = 'badge badge-emerald';
+          stateEl.textContent = `运行中 · 待触发 ${fmtNum(stats.pending || 0)}`;
+        } else {
+          stateEl.className = 'badge badge-amber';
+          stateEl.textContent = `待机 · 待触发 ${fmtNum(stats.pending || 0)}`;
+        }
+      }
+
+      const aclEl = document.getElementById('sys-sched-acl');
+      if (aclEl) {
+        const flagBadge = (label, on) =>
+          `<span class="badge ${on ? 'badge-emerald' : 'badge-slate'}">${esc(label)}: ${on ? '开放' : '关闭'}</span>`;
+        const allowlist = Array.isArray(acl.allowed_user_ids) && acl.allowed_user_ids.length
+          ? `<span class="badge badge-cyan">白名单: ${fmtNum(acl.allowed_user_ids.length)} 人</span>`
+          : '<span class="badge badge-slate">白名单: 不限</span>';
+        aclEl.innerHTML = [
+          flagBadge('主人私聊', acl.allow_owner_private),
+          flagBadge('主人群聊', acl.allow_owner_group),
+          flagBadge('群友私聊', acl.allow_human_private),
+          flagBadge('群友群聊', acl.allow_human_group),
+          allowlist,
+          `<span class="badge badge-cyan">待触发 ${fmtNum(stats.pending || 0)}</span>`,
+          `<span class="badge badge-emerald">已完成 ${fmtNum(stats.completed || 0)}</span>`,
+          `<span class="badge ${Number(stats.failed || 0) > 0 ? 'badge-rose' : 'badge-slate'}">失败 ${fmtNum(stats.failed || 0)}</span>`,
+        ].join('');
+      }
+
+      const tbody = document.getElementById('sys-sched-tbody');
+      if (!tbody) return;
+      if (tasks.length === 0) {
+        tbody.innerHTML = '<tr><td colspan="5" style="text-align:center;color:var(--text-muted);padding:22px;">暂无定时任务记录</td></tr>';
+        return;
+      }
+
+      tbody.innerHTML = tasks.map(t => {
+        const mentions = Array.isArray(t.mention_user_ids) && t.mention_user_ids.length
+          ? `<div class="flex" style="margin-top:4px;gap:4px;">${t.mention_user_ids.map(u => `<span class="badge badge-violet">@${esc(u)}</span>`).join('')}</div>`
+          : '';
+        const actionsHtml = t.status === 'pending'
+          ? `<div class="flex" style="gap:6px;">
+               <button class="btn btn-primary btn-sm" type="button" onclick="triggerScheduledTaskDryRun('${esc(t.task_id)}')">沙盒试触发 (Dry-Run)</button>
+               <button class="btn btn-danger btn-sm" type="button" onclick="cancelScheduledTask('${esc(t.task_id)}')">取消</button>
+             </div>`
+          : (t.last_trace_id
+              ? `<button class="trace-link" type="button" onclick="jumpToTrace('${esc(t.last_trace_id)}', '${esc(t.session_key || '')}')">${esc(t.last_trace_id)}</button>`
+              : '<span class="muted">—</span>');
+        return `
+          <tr>
+            <td style="max-width:300px;">
+              <div><strong>${esc(t.title || '未命名提醒')}</strong></div>
+              <div class="muted" style="font-size:12px;white-space:pre-wrap;margin-top:2px;">${esc(t.reminder_text || '')}</div>
+              <div class="mono muted" style="font-size:11px;margin-top:3px;">${esc(t.task_id)}</div>
+            </td>
+            <td>
+              <span class="badge badge-cyan">${esc(t.session_key || '')}</span>
+              <div class="muted" style="font-size:11.5px;margin-top:3px;">创建者: ${esc(t.creator_name || t.creator_user_id || '')} (${esc(t.creator_role || '')})</div>
+              ${mentions}
+            </td>
+            <td class="mono" style="font-size:12px;">
+              <div>${esc(t.due_at_local || '—')}</div>
+              <div class="flex" style="margin-top:4px;gap:4px;">
+                <span class="badge badge-slate">${esc(formatScheduleKind(t))}</span>
+                <span class="badge badge-slate">已触发 ${fmtNum(t.fire_count || 0)}${t.max_fires ? `/${fmtNum(t.max_fires)}` : ''}</span>
+              </div>
+            </td>
+            <td>
+              <div class="flex" style="gap:4px;">
+                ${schedStatusBadge(t.status)}
+                ${t.dry_run_only ? '<span class="badge badge-amber">DRY-RUN</span>' : ''}
+              </div>
+              ${t.last_error ? `<div style="color:var(--accent-rose);font-size:11.5px;margin-top:4px;max-width:200px;word-break:break-word;">${esc(t.last_error)}</div>` : ''}
+            </td>
+            <td>${actionsHtml}</td>
+          </tr>`;
+      }).join('');
+    }
+
+    async function createDryRunScheduledTask() {
+      const sk = (document.getElementById('sched-new-sk')?.value || '').trim();
+      const title = (document.getElementById('sched-new-title')?.value || '').trim();
+      const reminder_text = (document.getElementById('sched-new-text')?.value || '').trim();
+      const delay_seconds = Number(document.getElementById('sched-new-delay')?.value || 60);
+      if (!sk || !reminder_text) {
+        toast('请填写会话和提醒内容', 'err');
+        return;
+      }
+      try {
+        await api('/api/scheduled-tasks', {
+          method: 'POST',
+          body: JSON.stringify({
+            session_key: sk,
+            title,
+            reminder_text,
+            schedule_kind: 'once',
+            delay_seconds,
+            dry_run_only: true,
+          }),
+        });
+        document.getElementById('sched-new-title').value = '';
+        document.getElementById('sched-new-text').value = '';
+        toast('已创建 Dry-Run 定时任务');
+        await loadScheduledTasks();
+        await loadStatusAndMetrics();
+      } catch (e) {
+        toast('创建定时任务失败: ' + e.message, 'err');
+      }
+    }
+
+    async function cancelScheduledTask(taskId) {
+      if (!confirm('确认取消该定时任务？')) return;
+      try {
+        await api(`/api/scheduled-tasks/${encodeURIComponent(taskId)}/cancel`, { method: 'POST', body: '{}' });
+        toast('已取消定时任务');
+        await loadScheduledTasks();
+        await loadStatusAndMetrics();
+      } catch (e) {
+        toast('取消任务失败: ' + e.message, 'err');
+      }
+    }
+
+    async function triggerScheduledTaskDryRun(taskId) {
+      try {
+        const resp = await api(`/api/scheduled-tasks/${encodeURIComponent(taskId)}/trigger-now?dry_run=true`, {
+          method: 'POST',
+          body: JSON.stringify({ dry_run: true }),
+        });
+        const tid = resp?.result?.trace_id || '';
+        toast(resp.ok ? `沙盒试触发完成 (Dry-Run${tid ? ` · ${tid}` : ''})` : `试触发未执行: ${resp?.result?.reason || resp?.result?.error || 'unknown'}`, resp.ok ? 'ok' : 'err');
+        await loadScheduledTasks();
+        await loadStatusAndMetrics();
+      } catch (e) {
+        toast('沙盒试触发失败: ' + e.message, 'err');
       }
     }
 
@@ -3572,6 +3830,9 @@
           const data = JSON.parse(ev.data || '{}');
           if (data && (data.event === 'update_checked' || data.event === 'update_dismissed')) {
             loadUpdateStatus();
+          }
+          if (data && (data.event === 'scheduled_tasks_updated' || String(data.event || '').startsWith('scheduler_'))) {
+            if (state.activeTab === 'system') loadScheduledTasks();
           }
         } catch {}
       });

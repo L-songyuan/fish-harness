@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from fish_harness.config import HarnessConfig
 from fish_harness.store.db import HarnessDB
 from fish_harness.store.emoji_store import EmojiStore
 from fish_harness.store.memory import MemoryEngine
+from fish_harness.store.scheduler import ScheduledTaskStore
 from fish_harness.store.tool_results import ToolResultStore
 
 from .builtin_actions import (
@@ -29,6 +30,7 @@ from .builtin_media import (
     verify_drawing_batch_proof,
 )
 from .builtin_memory import register_memory_tools
+from .builtin_scheduler import register_scheduler_tools
 from .browser_bridge import (
     EDGE_BROWSER_USER_AGENT,
     LocalBrowserBridge,
@@ -82,6 +84,8 @@ def build_default_tool_registry(
     allow_group_humans_draw: bool | None = None,
     scheduler: Any | None = None,
     scheduler_provider_key: str = "image_gen",
+    scheduler_store: ScheduledTaskStore | None = None,
+    on_tasks_changed: Callable[[], None] | None = None,
     telemetry: Any | None = None,
     freeze: bool = True,
 ) -> ToolRegistry:
@@ -124,7 +128,15 @@ def build_default_tool_registry(
         fetch_backend=fetch_backend,
         browser_bridge=browser_bridge,
     )
-    # 5. Isolated read-only high/max-effort subagent (registered LAST so it captures all read-only tools)
+    # 5. Persistent scheduled tasks & reminders (registered statically when scheduler_store is supplied)
+    if scheduler_store is not None:
+        register_scheduler_tools(
+            registry,
+            config=config,
+            scheduler_store=scheduler_store,
+            on_tasks_changed=on_tasks_changed,
+        )
+    # 6. Isolated read-only high/max-effort subagent (registered LAST so it captures all read-only tools)
     register_subagent_tool(
         registry,
         config=config,
@@ -168,6 +180,7 @@ __all__ = [
     "register_action_tools",
     "register_media_tools",
     "register_memory_tools",
+    "register_scheduler_tools",
     "register_subagent_tool",
     "register_web_tools",
     "resolve_and_validate_host",

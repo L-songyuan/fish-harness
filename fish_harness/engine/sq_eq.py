@@ -8,20 +8,30 @@ import logging
 import random
 import re
 import time
+import uuid
 from collections import deque
 from dataclasses import dataclass
-from typing import Any, Awaitable, Callable, Literal, Sequence
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Literal, Sequence
 
 from fish_harness.config import HarnessConfig
 from fish_harness.engine.loop import AgentLoop, TurnOutcome
+from fish_harness.engine.surface import (
+    estimate_text_tokens,
+    format_scheduled_task_trigger,
+    format_turn_context,
+)
 from fish_harness.types import (
     BubbleSpec,
     DeliveryReceipt,
     InboundEvent,
     SessionEvent,
     SessionKey,
+    TurnTrace,
     strip_internal_tags,
 )
+
+if TYPE_CHECKING:
+    from fish_harness.types import ScheduledTask
 
 logger = logging.getLogger("fish_harness.engine.sq_eq")
 
@@ -96,9 +106,84 @@ def _is_voice_bubble(bubble: BubbleSpec) -> bool:
     return bool(bubble.voice_bytes or bubble.voice_path)
 
 
+def _is_valid_qq_uid(uid: Any) -> bool:
+    s = str(uid or "").strip()
+    return s.isascii() and s.isdecimal() and int(s) > 0
+
+
+def _filter_group_mention_uids(
+    session_key: SessionKey,
+    raw_uids: Sequence[str],
+    config: HarnessConfig,
+) -> list[str]:
+    """Filter mention UIDs for group chats, strictly excluding bot_qq and peer bots (Contract C2)."""
+    if not session_key.is_group or not raw_uids:
+        return []
+    bot_qq = str(config.bot_qq or "").strip()
+    peer_ids = config.peer_bot_ids_for_group(session_key.chat_id) | config.all_peer_bot_ids()
+    result: list[str] = []
+    seen: set[str] = set()
+    for raw in raw_uids:
+        uid = str(raw or "").strip()
+        if not _is_valid_qq_uid(uid) or uid in seen or uid == bot_qq or uid in peer_ids:
+            continue
+        seen.add(uid)
+        result.append(uid)
+    return result
+
+
+def _enforce_scheduled_group_mentions(
+    bubbles: list[BubbleSpec],
+    required_uids: Sequence[str],
+    *,
+    session_key: SessionKey,
+    config: HarnessConfig,
+) -> list[BubbleSpec]:
+    """Guarantee the first deliverable group reminder bubble carries all safe mention UIDs."""
+    if not session_key.is_group or not bubbles:
+        return bubbles
+    safe_required = _filter_group_mention_uids(session_key, required_uids, config)
+    if not safe_required:
+        return bubbles
+
+    bot_qq = str(config.bot_qq or "").strip()
+    peer_ids = config.peer_bot_ids_for_group(session_key.chat_id) | config.all_peer_bot_ids()
+
+    target_idx: int | None = None
+    for idx, b in enumerate(bubbles):
+        if not _is_voice_bubble(b) and (bool(b.text.strip()) or bool(b.image_path)):
+            target_idx = idx
+            break
+    if target_idx is None:
+        for idx, b in enumerate(bubbles):
+            if not _is_voice_bubble(b):
+                target_idx = idx
+                break
+
+    if target_idx is None:
+        return [BubbleSpec(text="⏰ 定时提醒：", at_user_ids=list(safe_required)), *bubbles]
+
+    target = bubbles[target_idx]
+    merged: list[str] = list(safe_required)
+    seen = set(merged)
+    for raw in target.at_user_ids:
+        uid = str(raw or "").strip()
+        if not uid or uid in seen or uid == bot_qq or uid in peer_ids:
+            continue
+        if uid == "all" or _is_valid_qq_uid(uid):
+            seen.add(uid)
+            merged.append(uid)
+
+    updated = list(bubbles)
+    updated[target_idx] = target.model_copy(update={"at_user_ids": merged})
+    return updated
+
+
 def detect_forward_trigger_reason(
     bubbles: Sequence[BubbleSpec],
     config: HarnessConfig,
+    *,
+    allow_auto_forward: bool = True,
 ) -> str:
     """Return the trigger reason string if bubbles should be packed into ONE merged forward card, else ''."""
     if not getattr(config, "long_reply_forward_enabled", True):
@@ -117,6 +202,9 @@ def detect_forward_trigger_reason(
 
     if any(b.as_forward for b, _ in eligible):
         return "explicit"
+
+    if not allow_auto_forward:
+        return ""
 
     if getattr(config, "long_reply_forward_on_code_or_table", True):
         if any(contains_code_block_or_table(cleaned) for _, cleaned in eligible if cleaned):
@@ -446,13 +534,22 @@ class OutboundDeliveryWorker:
         outbound_enabled: bool,
         abort_event: asyncio.Event,
         on_first_shipped: Callable[[], None] | None = None,
+        allow_auto_forward: bool = True,
     ) -> DeliveryOutcome:
         """Deliver bubbles with natural human pacing or ONE merged forward card for long replies."""
         if not bubbles:
             return DeliveryOutcome(receipts=[], first_bubble_shipped=False, aborted=False)
 
         dlv_t0 = time.perf_counter()
-        fwd_reason = detect_forward_trigger_reason(bubbles, self.config) if self.forward_sender is not None else ""
+        fwd_reason = (
+            detect_forward_trigger_reason(
+                bubbles,
+                self.config,
+                allow_auto_forward=allow_auto_forward,
+            )
+            if self.forward_sender is not None
+            else ""
+        )
         if self.forward_sender is not None and fwd_reason:
             eligible_bubbles = [b for b in bubbles if not _is_voice_bubble(b)]
             voice_bubbles = [b for b in bubbles if _is_voice_bubble(b)]
@@ -601,6 +698,7 @@ class OutboundDeliveryWorker:
         outbound_enabled: bool,
         abort_event: asyncio.Event | None = None,
         on_first_shipped: Callable[[], None] | None = None,
+        allow_auto_forward: bool = True,
     ) -> DeliveryOutcome:
         """Convenience wrapper around :meth:`deliver` for direct EQ delivery calls."""
         return await self.deliver(
@@ -609,6 +707,7 @@ class OutboundDeliveryWorker:
             outbound_enabled=outbound_enabled,
             abort_event=abort_event if abort_event is not None else asyncio.Event(),
             on_first_shipped=on_first_shipped,
+            allow_auto_forward=allow_auto_forward,
         )
 
 
@@ -672,6 +771,9 @@ class SessionActor:
         self._last_bot_reply_trace_id: str = ""
         self._last_activity_ts: float = time.time()
         self._closed: bool = False
+        self._pending_scheduled: deque[tuple[Any, bool | None, asyncio.Future[TurnOutcome]]] = deque()
+        self._active_turn_is_scheduled: bool = False
+        self._close_cancel_event = asyncio.Event()
 
     @property
     def last_activity_ts(self) -> float:
@@ -681,7 +783,7 @@ class SessionActor:
     def is_busy(self) -> bool:
         turn_running = self._active_turn_task is not None and not self._active_turn_task.done()
         eq_running = self._active_delivery_task is not None and not self._active_delivery_task.done()
-        return turn_running or eq_running or bool(self._pending_burst)
+        return turn_running or eq_running or bool(self._pending_burst) or bool(self._pending_scheduled)
 
     def _is_stale_event(self, event: InboundEvent, now_wall: float) -> bool:
         if not self._check_stale_wall_clock or event.timestamp <= 0:
@@ -822,53 +924,54 @@ class SessionActor:
             and event.sender_role in ("human", "owner")
         )
 
-        if turn_running and self._active_cancel_event is not None:
-            turn_elapsed = (
-                (now_mono - self._active_turn_started_mono)
-                if self._active_turn_started_mono is not None
-                else 0.0
-            )
-            if same_speaker_followup:
-                can_preempt = not self._active_turn_committed and (
-                    turn_elapsed <= self._preempt_grace_window_s or is_ambient_supersede_cancel
+        if not self._active_turn_is_scheduled:
+            if turn_running and self._active_cancel_event is not None:
+                turn_elapsed = (
+                    (now_mono - self._active_turn_started_mono)
+                    if self._active_turn_started_mono is not None
+                    else 0.0
                 )
-                if can_preempt:
-                    # Signal cooperative cancellation; _run_turn_and_dispatch_eq rolls back
-                    # uncommitted burst + passive_buffer only if Round 1 did not commit.
-                    self._active_cancel_reason = (
-                        "same_speaker_preempt"
-                        if turn_elapsed <= self._preempt_grace_window_s
-                        else "ambient_supersede"
+                if same_speaker_followup:
+                    can_preempt = not self._active_turn_committed and (
+                        turn_elapsed <= self._preempt_grace_window_s or is_ambient_supersede_cancel
                     )
+                    if can_preempt:
+                        # Signal cooperative cancellation; _run_turn_and_dispatch_eq rolls back
+                        # uncommitted burst + passive_buffer only if Round 1 did not commit.
+                        self._active_cancel_reason = (
+                            "same_speaker_preempt"
+                            if turn_elapsed <= self._preempt_grace_window_s
+                            else "ambient_supersede"
+                        )
+                        self._active_cancel_event.set()
+                    else:
+                        logger.info(
+                            "Skipping preemption for %s follow-up (committed=%s elapsed=%.2fs grace=%.2fs)",
+                            self.session_key.canonical,
+                            self._active_turn_committed,
+                            turn_elapsed,
+                            self._preempt_grace_window_s,
+                        )
+                        self._emit_gate_telemetry(
+                            event,
+                            action="preempt_skipped",
+                            reason="preempt_skipped",
+                            debounce_s=0.0,
+                            now_mono=now_mono,
+                            extra={
+                                "elapsed_s": round(turn_elapsed, 3),
+                                "grace_s": self._preempt_grace_window_s,
+                                "committed": self._active_turn_committed,
+                                "same_speaker": True,
+                            },
+                        )
+                elif is_ambient_supersede_cancel:
+                    self._active_cancel_reason = "ambient_supersede"
                     self._active_cancel_event.set()
-                else:
-                    logger.info(
-                        "Skipping preemption for %s follow-up (committed=%s elapsed=%.2fs grace=%.2fs)",
-                        self.session_key.canonical,
-                        self._active_turn_committed,
-                        turn_elapsed,
-                        self._preempt_grace_window_s,
-                    )
-                    self._emit_gate_telemetry(
-                        event,
-                        action="preempt_skipped",
-                        reason="preempt_skipped",
-                        debounce_s=0.0,
-                        now_mono=now_mono,
-                        extra={
-                            "elapsed_s": round(turn_elapsed, 3),
-                            "grace_s": self._preempt_grace_window_s,
-                            "committed": self._active_turn_committed,
-                            "same_speaker": True,
-                        },
-                    )
-            elif is_ambient_supersede_cancel:
-                self._active_cancel_reason = "ambient_supersede"
-                self._active_cancel_event.set()
-        elif eq_running and same_speaker_followup and self._active_delivery_abort is not None:
-            # Abort unsent bubbles in EQ; Turn 1 already committed inbound_batch,
-            # so never re-merge _active_turn_batch into _pending_burst.
-            self._active_delivery_abort.set()
+            elif eq_running and same_speaker_followup and self._active_delivery_abort is not None:
+                # Abort unsent bubbles in EQ; Turn 1 already committed inbound_batch,
+                # so never re-merge _active_turn_batch into _pending_burst.
+                self._active_delivery_abort.set()
 
         self._pending_burst.append(event)
         self._pending_reasons.append(decision.reason)
@@ -896,13 +999,63 @@ class SessionActor:
         loop = asyncio.get_running_loop()
         self._debounce_handle = loop.call_later(max(0.0, wait_s), self._on_debounce_fired)
 
+    def _maybe_start_next_scheduled(self) -> bool:
+        """Launch the next queued scheduled task if the actor is currently idle."""
+        if self._closed or not self._pending_scheduled:
+            return False
+        if (self._active_turn_task is not None and not self._active_turn_task.done()) or (
+            self._active_delivery_task is not None and not self._active_delivery_task.done()
+        ):
+            return False
+
+        # Defer any waiting human debounce until after the scheduled task finishes.
+        if self._debounce_handle is not None:
+            self._debounce_handle.cancel()
+            self._debounce_handle = None
+
+        task, dry_run_override, fut = self._pending_scheduled.popleft()
+        self._active_turn_is_scheduled = True
+        self._active_turn_trigger_reason = "scheduled_task"
+        self._active_cancel_reason = ""
+        self._active_turn_in_round1_llm = False
+        self._active_turn_speakers = set()
+        self._active_turn_committed = False
+        self._active_turn_started_mono = time.monotonic()
+        self._active_turn_ambient_ts = None
+        self._active_cancel_event = None
+        self._first_bubble_shipped = False
+        self._active_turn_task = asyncio.create_task(
+            self._run_scheduled_task_turn(task, dry_run_override, fut)
+        )
+        return True
+
+    async def enqueue_scheduled_task(
+        self,
+        task: Any,
+        *,
+        dry_run_override: bool | None = None,
+    ) -> TurnOutcome:
+        """Serialize a due scheduled task cleanly through this session actor (never preempted)."""
+        if self._closed:
+            raise RuntimeError(f"SessionActor {self.session_key.canonical} is closed")
+        self._last_activity_ts = self._clock_fn()
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future[TurnOutcome] = loop.create_future()
+        self._pending_scheduled.append((task, dry_run_override, fut))
+        self._maybe_start_next_scheduled()
+        return await fut
+
     def _schedule_pending_flush(self) -> None:
-        """Schedule pending burst when active work finishes, without 50ms polling."""
-        if self._closed or not self._pending_burst or self._debounce_handle is not None:
+        """Schedule pending scheduled tasks or human burst when active work finishes."""
+        if self._closed:
             return
         if (self._active_turn_task is not None and not self._active_turn_task.done()) or (
             self._active_delivery_task is not None and not self._active_delivery_task.done()
         ):
+            return
+        if self._maybe_start_next_scheduled():
+            return
+        if not self._pending_burst or self._debounce_handle is not None:
             return
         now_mono = time.monotonic()
         wait_s = max(0.0, (self._pending_fire_at_mono or now_mono) - now_mono)
@@ -1142,29 +1295,247 @@ class SessionActor:
             self._run_eq_delivery(outcome, abort_ev)
         )
 
-    async def _run_eq_delivery(
+    async def _run_scheduled_task_turn(
         self,
-        outcome: TurnOutcome,
-        abort_event: asyncio.Event,
+        task: Any,
+        dry_run_override: bool | None,
+        fut: asyncio.Future[TurnOutcome],
     ) -> None:
-        def _mark_first_shipped() -> None:
-            self._first_bubble_shipped = True
+        now_wall = self._clock_fn()
+        task_id = str(getattr(task, "task_id", "") or f"sched_{uuid.uuid4().hex[:8]}")
+        task_dry_run_only = bool(getattr(task, "dry_run_only", False))
+        if task_dry_run_only or self.session_key.chat_id.startswith("sandbox_"):
+            effective_dry_run = True
+        elif dry_run_override is not None:
+            effective_dry_run = bool(dry_run_override)
+        else:
+            effective_dry_run = False
+        effective_outbound = (not effective_dry_run) and bool(self.config.outbound_enabled)
 
+        safe_mention_uids = _filter_group_mention_uids(
+            self.session_key,
+            getattr(task, "mention_user_ids", ()) or (),
+            self.config,
+        )
+        trigger_xml = format_scheduled_task_trigger(
+            task,
+            mention_uids=safe_mention_uids,
+            fired_at=now_wall,
+        )
+        trigger_event = InboundEvent(
+            event_id=f"sched_{task_id}_{int(now_wall)}",
+            msg_id=f"sched_{task_id}_{uuid.uuid4().hex[:8]}",
+            session_key=self.session_key,
+            timestamp=now_wall,
+            sender_id="scheduler",
+            sender_name="定时任务调度器",
+            sender_role="system",
+            text=trigger_xml,
+            mentions_bot=False,
+            mentioned_ids=list(safe_mention_uids),
+            context_only=False,
+        )
+
+        outcome: TurnOutcome | None = None
+        turn_exc: Exception | None = None
         try:
-            delivery = await self.delivery_worker.deliver(
-                self.session_key,
-                outcome.bubbles,
-                # A later switch to Live must not promote an in-flight Shadow draft.
-                outbound_enabled=self.config.outbound_enabled and not outcome.trace.shadow_mode,
-                abort_event=abort_event,
-                on_first_shipped=_mark_first_shipped,
+            try:
+                outcome = await self.agent_loop.run_turn(
+                    self.session_key,
+                    [trigger_event],
+                    trigger_reason="scheduled_task",
+                    cancel_event=self._close_cancel_event,
+                    outbound_enabled=effective_outbound,
+                    peer_bot_msg_ids=set(self._known_peer_bot_msg_ids),
+                    dry_run=effective_dry_run,
+                )
+            except Exception as exc:
+                turn_exc = exc
+                logger.exception(
+                    "Scheduled task %s AgentLoop.run_turn failed for %s",
+                    task_id,
+                    self.session_key.canonical,
+                )
+
+            sched_cfg = getattr(self.config, "scheduler", None)
+            fallback_enabled = bool(getattr(sched_cfg, "fallback_on_llm_error", True))
+            has_error = (turn_exc is not None) or (
+                outcome is not None
+                and (
+                    bool(getattr(outcome, "error", None))
+                    or bool(outcome.trace.error)
+                    or outcome.action_taken == "error"
+                )
             )
+            missing_bubbles = (
+                outcome is not None
+                and not outcome.bubbles
+                and outcome.action_taken != "stay_silent"
+            )
+
+            if fallback_enabled and (has_error or missing_bubbles):
+                reminder_body = str(
+                    getattr(task, "reminder_text", "") or getattr(task, "title", "") or "时间到了"
+                ).strip()
+                fallback_text = f"⏰ 定时提醒：{reminder_body}"
+                fallback_bubble = BubbleSpec(
+                    text=fallback_text,
+                    at_user_ids=list(safe_mention_uids),
+                )
+
+                if outcome is None:
+                    now_end = time.time()
+                    fb_trace = TurnTrace(
+                        trace_id=f"tr_sched_{uuid.uuid4().hex[:10]}",
+                        session_key=self.session_key.canonical,
+                        started_at=now_wall,
+                        ended_at=now_end,
+                        trigger_reason="scheduled_task",
+                        inbound_msg_ids=[trigger_event.msg_id],
+                        inbound_summary=[
+                            {
+                                "msg_id": trigger_event.msg_id,
+                                "sender_id": trigger_event.sender_id,
+                                "sender_name": trigger_event.display_name,
+                                "sender_role": trigger_event.sender_role,
+                                "text": trigger_event.text[:200],
+                                "attachments": 0,
+                                "mentions_bot": False,
+                                "context_only": False,
+                            }
+                        ],
+                        model=self.config.active_chat_provider.model,
+                        effort=self.config.main_reasoning_effort,
+                        action_taken="scheduled_fallback",
+                        bubbles_emitted=[fallback_bubble.to_trace_dict()],
+                        shadow_mode=not effective_outbound,
+                        error=f"{type(turn_exc).__name__}: {turn_exc}" if turn_exc is not None else None,
+                    )
+                    outcome = TurnOutcome(
+                        trace=fb_trace,
+                        bubbles=[fallback_bubble],
+                        action_taken="scheduled_fallback",
+                        preempted=False,
+                        inbound_committed=False,
+                    )
+                else:
+                    outcome.bubbles = [fallback_bubble]
+                    outcome.action_taken = "scheduled_fallback"
+                    outcome.trace.action_taken = "scheduled_fallback"
+                    outcome.trace.bubbles_emitted = [fallback_bubble.to_trace_dict()]
+
+                # Persist trigger + assistant turn so future turns know the reminder was delivered.
+                if not outcome.inbound_committed:
+                    turn_ctx_text = format_turn_context(
+                        session_key=self.session_key,
+                        now_ts=now_wall,
+                        trigger_reason="scheduled_task",
+                    )
+                    self.agent_loop.event_store.append(
+                        SessionEvent(
+                            session_key=self.session_key,
+                            kind="inbound_batch",
+                            timestamp=now_wall,
+                            payload={
+                                "turn_id": f"sched_fb_{task_id}",
+                                "events": [trigger_event.model_dump()],
+                                "turn_context": turn_ctx_text,
+                            },
+                            token_estimate=estimate_text_tokens(turn_ctx_text)
+                            + estimate_text_tokens(trigger_event.text)
+                            + 12,
+                        )
+                    )
+                    outcome.inbound_committed = True
+
+                self.agent_loop.event_store.append(
+                    SessionEvent(
+                        session_key=self.session_key,
+                        kind="assistant_turn",
+                        timestamp=time.time(),
+                        payload={
+                            "turn_id": f"sched_fb_{task_id}",
+                            "round": 0,
+                            "content": fallback_text,
+                            "reasoning_content": "",
+                            "tool_calls": [],
+                            "fallback": True,
+                            "scheduled_task_id": task_id,
+                        },
+                        token_estimate=max(16, estimate_text_tokens(fallback_text)),
+                    )
+                )
+                self.agent_loop.trace_bus.record_trace(outcome.trace)
+                on_persisted = getattr(self.agent_loop, "_on_trace_persisted", None)
+                if callable(on_persisted):
+                    try:
+                        res_p = on_persisted(outcome.trace)
+                        if asyncio.iscoroutine(res_p):
+                            await res_p
+                    except Exception:
+                        pass
+            elif turn_exc is not None:
+                if not fut.done():
+                    fut.set_exception(turn_exc)
+                return
+
+            assert outcome is not None
+
+            if outcome.bubbles and self.session_key.is_group and safe_mention_uids:
+                outcome.bubbles = _enforce_scheduled_group_mentions(
+                    outcome.bubbles,
+                    safe_mention_uids,
+                    session_key=self.session_key,
+                    config=self.config,
+                )
+                outcome.trace.bubbles_emitted = [b.to_trace_dict() for b in outcome.bubbles]
+
+            delivery: DeliveryOutcome | None = None
+            if outcome.bubbles:
+                deliver_kwargs: dict[str, Any] = {
+                    "outbound_enabled": effective_outbound and not outcome.trace.shadow_mode,
+                    "abort_event": self._close_cancel_event,
+                    "on_first_shipped": lambda: setattr(self, "_first_bubble_shipped", True),
+                }
+                if _supports_kwarg(self.delivery_worker.deliver, "allow_auto_forward"):
+                    deliver_kwargs["allow_auto_forward"] = False
+                delivery = await self.delivery_worker.deliver(
+                    self.session_key,
+                    outcome.bubbles,
+                    **deliver_kwargs,
+                )
+                await self._finalize_delivery_outcome(outcome, delivery)
+            elif self._on_turn_finished is not None:
+                try:
+                    res_done = self._on_turn_finished(self.session_key, outcome, None)
+                    if asyncio.iscoroutine(res_done):
+                        await res_done
+                except Exception:
+                    logger.exception(
+                        "on_turn_finished hook failed after scheduled task for %s",
+                        self.session_key.canonical,
+                    )
+
+            if not fut.done():
+                fut.set_result(outcome)
+        except BaseException as exc:
+            if not fut.done():
+                fut.set_exception(exc)
+            if isinstance(exc, asyncio.CancelledError):
+                raise
         finally:
-            self._active_delivery_task = None
-            self._active_delivery_abort = None
+            self._active_turn_task = None
+            self._active_turn_is_scheduled = False
             self._clear_turn_context()
             self._active_turn_speakers.clear()
+            self._schedule_pending_flush()
 
+    async def _finalize_delivery_outcome(
+        self,
+        outcome: TurnOutcome,
+        delivery: DeliveryOutcome,
+    ) -> None:
+        """Persist receipts, telemetry, trace bus updates, and invoke on_turn_finished."""
         outcome.trace.bubbles_delivered = [r.model_dump() for r in delivery.receipts]
         if any(r.status in ("sent", "dry_run") for r in delivery.receipts):
             self._last_bot_reply_wall_ts = time.time()
@@ -1267,6 +1638,30 @@ class SessionActor:
                     self.session_key.canonical,
                 )
 
+    async def _run_eq_delivery(
+        self,
+        outcome: TurnOutcome,
+        abort_event: asyncio.Event,
+    ) -> None:
+        def _mark_first_shipped() -> None:
+            self._first_bubble_shipped = True
+
+        try:
+            delivery = await self.delivery_worker.deliver(
+                self.session_key,
+                outcome.bubbles,
+                # A later switch to Live must not promote an in-flight Shadow draft.
+                outbound_enabled=self.config.outbound_enabled and not outcome.trace.shadow_mode,
+                abort_event=abort_event,
+                on_first_shipped=_mark_first_shipped,
+            )
+        finally:
+            self._active_delivery_task = None
+            self._active_delivery_abort = None
+            self._clear_turn_context()
+            self._active_turn_speakers.clear()
+
+        await self._finalize_delivery_outcome(outcome, delivery)
         self._schedule_pending_flush()
 
     async def wait_idle(self, *, timeout: float = 10.0) -> None:
@@ -1275,6 +1670,7 @@ class SessionActor:
             if (
                 self._debounce_handle is None
                 and not self._pending_burst
+                and not self._pending_scheduled
                 and (self._active_turn_task is None or self._active_turn_task.done())
                 and (self._active_delivery_task is None or self._active_delivery_task.done())
             ):
@@ -1284,6 +1680,7 @@ class SessionActor:
 
     async def close(self) -> None:
         self._closed = True
+        self._close_cancel_event.set()
         if self._debounce_handle is not None:
             self._debounce_handle.cancel()
             self._debounce_handle = None
@@ -1291,6 +1688,10 @@ class SessionActor:
             self._active_cancel_event.set()
         if self._active_delivery_abort is not None:
             self._active_delivery_abort.set()
+        while self._pending_scheduled:
+            _, _, fut = self._pending_scheduled.popleft()
+            if not fut.done():
+                fut.cancel()
         for task in (self._active_turn_task, self._active_delivery_task):
             if task is not None and not task.done():
                 task.cancel()
@@ -1336,6 +1737,16 @@ class SessionManager:
 
     def enqueue(self, event: InboundEvent) -> PreGateDecision:
         return self.get_actor(event.session_key).enqueue(event)
+
+    async def run_scheduled_task(
+        self,
+        task: Any,
+        *,
+        dry_run_override: bool | None = None,
+    ) -> TurnOutcome:
+        """Serialize a scheduled task through its target SessionActor and await completion."""
+        actor = self.get_actor(task.session_key)
+        return await actor.enqueue_scheduled_task(task, dry_run_override=dry_run_override)
 
     def list_sessions(self) -> list[dict[str, Any]]:
         return [

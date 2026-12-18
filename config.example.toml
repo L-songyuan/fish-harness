@@ -185,3 +185,24 @@ telemetry_max_rows = 200000
 update_check_enabled = true
 update_check_interval_hours = 12.0
 update_check_repo = "bianwuqiong/fish-harness"
+
+[scheduler]
+# Persistent single-brain scheduled tasks & proactive reminders (fail-closed by default).
+enabled = true
+timezone_offset_hours = 8.0
+# Four role/scope permission flags (peer bots, context_only turns, and nested triggers are ALWAYS denied):
+allow_owner_private = true   # Owner (`bot.owner_qq`) in private chat with the bot (enabled by default)
+allow_owner_group = false    # Owner in allowed group chats (opt-in)
+allow_human_private = false  # Non-owner allowed humans in private chat (opt-in)
+allow_human_group = false    # Non-owner humans in allowed group chats (opt-in)
+# Optional extra QQ user allowlist:
+#   []           = allow any user matching the 4 scope flags above
+#   ["200001"]   = additionally require sender QQ to be in this list
+allowed_user_ids = []
+max_active_tasks_per_session = 20
+max_active_tasks_total = 100
+min_delay_seconds = 10.0
+max_horizon_days = 365
+poll_interval_seconds = 5.0
+misfire_grace_seconds = 3600.0
+fallback_on_llm_error = true
