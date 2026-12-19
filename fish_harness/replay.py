@@ -61,6 +61,7 @@ ReplayCategory = Literal[
 ]
 
 _LEGACY_SLANG_FALLBACKS = {"呃呃", "不知道哦", "懒得说"}
+TargetResult = Literal["correct_target", "wrong_target", "missing_target", "missed_reply", "unresolved"]
 ParticipationResult = Literal[
     "correct_reply", "correct_silence", "correct_passive", "unexpected_reply", "missed_reply", "unresolved"
 ]
@@ -88,18 +89,40 @@ class ReplayScenario(BaseModel):
     legacy_baseline: LegacyBaseline = Field(default_factory=LegacyBaseline)
     expect_silent_or_passive: bool = False
     expect_reply: bool = False
+    expect_quote_msg_id: str | None = Field(default=None, min_length=1)
+    expect_reply_to_user_id: str | None = Field(default=None, min_length=1)
     metadata: dict[str, Any] = Field(default_factory=dict)
 
     @model_validator(mode="after")
     def _check_expectation(self) -> ReplayScenario:
         if self.expect_silent_or_passive and self.expect_reply:
             raise ValueError("A scenario cannot require both silence and a reply")
+        if (self.expect_reply or self.expect_silent_or_passive) and not self.trigger_batch:
+            raise ValueError("Labeled scenarios require a trigger batch")
+        if self.expect_quote_msg_id or self.expect_reply_to_user_id:
+            if not self.expect_reply:
+                raise ValueError("Explicit target labels require expect_reply")
+            authors = self.message_authors()
+            if self.expect_reply_to_user_id and self.expect_reply_to_user_id not in authors.values():
+                raise ValueError("Expected user must be a scenario participant")
+            if self.expect_quote_msg_id:
+                author = authors.get(self.expect_quote_msg_id)
+                if not author or (self.expect_reply_to_user_id and self.expect_reply_to_user_id != author):
+                    raise ValueError("Expected quote must identify a scenario message by the expected user")
         return self
+
+    def message_authors(self) -> dict[str, str]:
+        events = [*self.context_events, *self.trigger_batch]
+        authors = {ev.msg_id: ev.sender_id for ev in events}
+        if len(authors) != len(events) or any(ev.session_key != self.session_key for ev in events):
+            raise ValueError("Target scoring requires unique message IDs within one session")
+        return authors
 
 
 class ReplayDataset(BaseModel):
     """Exported stratified replay dataset ready for offline or live shadow evaluation."""
 
+    isolate_scenarios: bool = False
     exported_at: float = Field(default_factory=time.time)
     source_db: str = ""
     total_source_messages: int = 0
@@ -126,6 +149,9 @@ class ScenarioReplayResult(BaseModel):
     triggered: bool = True
     action_taken: str = ""
     participation: ParticipationResult | None = None
+    target: TargetResult | None = None
+    quoted_msg_ids: list[str] = Field(default_factory=list)
+    at_user_ids: list[str] = Field(default_factory=list)
     llm_calls: int = 0
     rounds: int = 0
     prompt_tokens: int = 0
@@ -158,6 +184,8 @@ class ReplayScorecard(BaseModel):
     replied_turns: int = 0
     silent_turns: int = 0
     error_turns: int = 0
+    unresolved_turns: int = 0
+    target_counts: dict[str, int] = Field(default_factory=dict)
     participation_counts: dict[str, int] = Field(default_factory=dict)
     avg_llm_calls_per_turn: float = 0.0
     avg_rounds_per_turn: float = 0.0
@@ -184,7 +212,7 @@ class ReplayScorecard(BaseModel):
             f"### FishHarness Shadow Replay Scorecard ({self.mode.upper()})",
             f"- Scenarios: {self.total_scenarios} (triggered={self.triggered_turns}, "
             f"passive/gated={self.passive_or_gated_skips}, replied={self.replied_turns}, "
-            f"silent={self.silent_turns}, errors={self.error_turns})",
+            f"silent={self.silent_turns}, unresolved={self.unresolved_turns}, errors={self.error_turns})",
             f"- Avg LLM calls / triggered turn: **{self.avg_llm_calls_per_turn:.2f}**",
             f"- KV-Cache hit ratio: **{self.kv_cache_hit_ratio * 100:.1f}%** overall "
             f"(warm turns >=2: **{self.kv_cache_warm_hit_ratio * 100:.1f}%**)",
@@ -198,6 +226,9 @@ class ReplayScorecard(BaseModel):
         if self.participation_counts:
             counts = ", ".join(f"{k}={v}" for k, v in sorted(self.participation_counts.items()))
             lines.append(f"- Participation (labeled scenarios only): {counts}")
+        if self.target_counts:
+            counts = ", ".join(f"{k}={v}" for k, v in sorted(self.target_counts.items()))
+            lines.append(f"- Explicit reply targets (labeled scenarios only): {counts}")
         return "\n".join(lines)
 
 
@@ -787,6 +818,27 @@ def score_participation(sc: ReplayScenario, result: ScenarioReplayResult) -> Par
     return "unresolved"
 
 
+def score_target(sc: ReplayScenario, result: ScenarioReplayResult) -> TargetResult | None:
+    """Check final explicit addresses across all bubbles, never infer intent from prose."""
+    quote = sc.expect_quote_msg_id
+    if not (quote or sc.expect_reply_to_user_id):
+        return None
+    participation = score_participation(sc, result)
+    if participation == "missed_reply":
+        return "missed_reply"
+    if participation != "correct_reply":
+        return "unresolved"
+    authors = sc.message_authors()
+    user = authors[quote] if quote else sc.expect_reply_to_user_id
+    if any(uid != user for uid in result.at_user_ids):
+        return "wrong_target"
+    if any(authors.get(mid) != user or (quote and quote != mid) for mid in result.quoted_msg_ids):
+        return "wrong_target"
+    if result.quoted_msg_ids or (not quote and result.at_user_ids):
+        return "correct_target"
+    return "missing_target"
+
+
 class MockReplayProvider:
     """Deterministic scripted LLM matching DeepSeekProvider.chat() for offline replay tests."""
 
@@ -1028,6 +1080,18 @@ class ShadowReplayRunner:
         seed_from_maibot_dir: str | Path | None = None,
     ) -> ReplayScorecard:
         """Replay scenarios in an isolated temporary DB and return a quantitative Scorecard."""
+        scenarios = dataset.scenarios[:limit] if limit else list(dataset.scenarios)
+        if dataset.isolate_scenarios:
+            results = []
+            for sc in scenarios:
+                results.extend(await self._run_session([sc], seed_from_maibot_dir))
+        else:
+            results = await self._run_session(scenarios, seed_from_maibot_dir)
+        return self._compute_scorecard(results, isolated=dataset.isolate_scenarios)
+
+    async def _run_session(
+        self, scenarios: list[ReplayScenario], seed_from_maibot_dir: str | Path | None
+    ) -> list[ScenarioReplayResult]:
         from fish_harness.engine.loop import AgentLoop, InMemoryEventStore
         from fish_harness.engine.surface import SurfaceBuilder
         from fish_harness.llm.provider import DeepSeekProvider
@@ -1035,8 +1099,6 @@ class ShadowReplayRunner:
         from fish_harness.store.db import HarnessDB
         from fish_harness.store.emoji_store import EmojiStore
         from fish_harness.store.tool_results import ToolResultStore
-
-        scenarios = dataset.scenarios[:limit] if limit else list(dataset.scenarios)
 
         with tempfile.TemporaryDirectory(prefix="fish_shadow_replay_") as tmp_dir:
             tmp_root = Path(tmp_dir)
@@ -1137,13 +1199,14 @@ class ShadowReplayRunner:
                         event_store=event_store,
                     )
                     res.participation = score_participation(sc, res)
+                    res.target = score_target(sc, res)
                     results.append(res)
             finally:
                 if hasattr(provider, "aclose"):
                     await provider.aclose()
                 db.close()
 
-        return self._compute_scorecard(results)
+        return results
 
     @staticmethod
     def _build_replay_tool_registry(
@@ -1238,7 +1301,7 @@ class ShadowReplayRunner:
             category=sc.category,
             session_key=skey.canonical,
             triggered=True,
-            action_taken=trace.action_taken or ("error" if trace.error else "stay_silent"),
+            action_taken=trace.action_taken or ("error" if trace.error else "unresolved"),
             llm_calls=trace.llm_calls,
             rounds=trace.rounds,
             prompt_tokens=trace.prompt_tokens,
@@ -1249,6 +1312,8 @@ class ShadowReplayRunner:
             total_ms=trace.total_ms,
             tool_calls=list(trace.tool_calls_log),
             bubbles_emitted=[str(b.get("text") or "") for b in trace.bubbles_emitted],
+            quoted_msg_ids=[str(b["quote_msg_id"]) for b in trace.bubbles_emitted if b.get("quote_msg_id")],
+            at_user_ids=[str(uid) for b in trace.bubbles_emitted for uid in b.get("at_user_ids") or []],
             reasoning_preview=" / ".join(s[:160] for s in trace.reasoning_steps[:2]),
             legacy_reply_preview=" | ".join(sc.legacy_baseline.legacy_reply_texts[:2]),
             legacy_tools=list(sc.legacy_baseline.legacy_tools),
@@ -1256,13 +1321,11 @@ class ShadowReplayRunner:
             error=trace.error,
         )
 
-    def _compute_scorecard(self, results: list[ScenarioReplayResult]) -> ReplayScorecard:
+    def _compute_scorecard(
+        self, results: list[ScenarioReplayResult], *, isolated: bool = False
+    ) -> ReplayScorecard:
         triggered = [r for r in results if r.triggered]
         passive_skips = len(results) - len(triggered)
-        replied = [r for r in triggered if r.bubbles_emitted]
-        errors = [r for r in triggered if r.error]
-        silent = [r for r in triggered if not r.bubbles_emitted and not r.error]
-
         tot_prompt = sum(r.prompt_tokens for r in triggered)
         tot_cached = sum(r.cached_tokens for r in triggered)
         tot_comp = sum(r.completion_tokens for r in triggered)
@@ -1273,7 +1336,7 @@ class ShadowReplayRunner:
         warm_cached = 0
         for r in triggered:
             seen_sessions[r.session_key] += 1
-            if seen_sessions[r.session_key] >= 2:
+            if not isolated and seen_sessions[r.session_key] >= 2:
                 warm_prompt += r.prompt_tokens
                 warm_cached += r.cached_tokens
 
@@ -1288,19 +1351,26 @@ class ShadowReplayRunner:
             for v in r.invariant_violations:
                 viol_counter[v.split(":", 1)[0]] += 1
 
+        outcomes: Counter[str] = Counter()
         cat_summary: dict[str, dict[str, Any]] = {}
         for r in results:
             bucket = cat_summary.setdefault(
                 r.category,
-                {"total": 0, "triggered": 0, "replied": 0, "silent": 0, "violations": 0},
+                {"total": 0, "triggered": 0, "replied": 0, "silent": 0, "errors": 0, "unresolved": 0, "violations": 0},
             )
             bucket["total"] += 1
             if r.triggered:
                 bucket["triggered"] += 1
-            if r.bubbles_emitted:
-                bucket["replied"] += 1
-            elif r.triggered and not r.error:
-                bucket["silent"] += 1
+                if r.error:
+                    outcome = "errors"
+                elif r.bubbles_emitted:
+                    outcome = "replied"
+                elif r.action_taken == "stay_silent":
+                    outcome = "silent"
+                else:
+                    outcome = "unresolved"
+                bucket[outcome] += 1
+                outcomes[outcome] += 1
             bucket["violations"] += len(r.invariant_violations)
 
         return ReplayScorecard(
@@ -1308,9 +1378,11 @@ class ShadowReplayRunner:
             total_scenarios=len(results),
             triggered_turns=len(triggered),
             passive_or_gated_skips=passive_skips,
-            replied_turns=len(replied),
-            silent_turns=len(silent),
-            error_turns=len(errors),
+            replied_turns=outcomes["replied"],
+            silent_turns=outcomes["silent"],
+            error_turns=outcomes["errors"],
+            unresolved_turns=outcomes["unresolved"],
+            target_counts=dict(Counter(r.target for r in results if r.target)),
             participation_counts=dict(Counter(r.participation for r in results if r.participation)),
             avg_llm_calls_per_turn=(sum(r.llm_calls for r in triggered) / len(triggered)) if triggered else 0.0,
             avg_rounds_per_turn=(sum(r.rounds for r in triggered) / len(triggered)) if triggered else 0.0,

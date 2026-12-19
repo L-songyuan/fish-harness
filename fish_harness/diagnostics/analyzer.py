@@ -95,6 +95,8 @@ class OverviewMetrics(BaseModel):
     total_turns: int = 0
     replied_turns: int = 0
     silent_turns: int = 0
+    unresolved_turns: int = 0
+    cued_turns: int = 0
     error_turns: int = 0
     preempted_turns: int = 0
     superseded_turns: int = 0
@@ -370,6 +372,8 @@ class DiagnosticsReport(BaseModel):
             f"- **Turns**: `{ov.total_turns}` across `{ov.active_sessions}` active sessions "
             f"(reply `{ov.reply_rate * 100:.1f}%`, silent `{ov.silent_rate * 100:.1f}%`, "
             f"error `{ov.error_rate * 100:.1f}%`, preempt `{ov.preempt_rate * 100:.1f}%`)",
+            f"- **Conversation** · explicit silence `{ov.silent_turns}`, unresolved `{ov.unresolved_turns}`, "
+            f"follow-up wakes `{ov.by_trigger_reason.get('answer_to_fish', 0)}`, with cues `{ov.cued_turns}`",
             f"- **LLM Efficiency**: `{ov.avg_llm_calls_per_turn:.2f}` calls/turn, "
             f"`{ov.avg_rounds_per_turn:.2f}` rounds/turn, "
             f"weighted KV-cache hit **`{ov.weighted_cache_hit_ratio * 100:.1f}%`**",
@@ -829,14 +833,14 @@ class HarnessDiagnosticsAnalyzer:
             params_sk,
         ).fetchone()
         prof_row = conn.execute(
-            """
+            f"""
             SELECT COUNT(*) AS updated_cnt,
                    COALESCE(MAX(LENGTH(profile_text)), 0) AS max_chars,
                    COALESCE(SUM(CASE WHEN LENGTH(profile_text) >= 1950 THEN 1 ELSE 0 END), 0) AS trunc_cnt
-            FROM person_profiles
-            WHERE source_note = 'sleep_time' AND updated_at >= ? AND updated_at <= ?
+            FROM {"session_person_profiles" if session_key else "latest_person_profiles"}
+            WHERE {sk_clause}source_note = 'sleep_time' AND updated_at >= ? AND updated_at <= ?
             """,
-            (since_ts, until_ts),
+            params_sk,
         ).fetchone()
         ep_cnt = int(ep_row["c"]) if ep_row else 0
         cmp_cnt = int(cmp_row["c"]) if cmp_row else 0
@@ -1539,6 +1543,11 @@ class HarnessDiagnosticsAnalyzer:
         # 2. Retroactively scan inbound_batch events arriving within 180s after replied bot turns.
         replied_traces_by_session: dict[str, list[dict[str, Any]]] = {}
         for t in traces:
+            receipts = t.get("bubbles_delivered") or []
+            if t.get("shadow_mode") or (
+                isinstance(receipts, list) and receipts and not any(r.get("status") == "sent" for r in receipts)
+            ):
+                continue
             if t.get("bubbles_emitted"):
                 replied_traces_by_session.setdefault(str(t.get("session_key") or ""), []).append(t)
 
@@ -1766,6 +1775,7 @@ class HarnessDiagnosticsAnalyzer:
 
         replied = 0
         silent = 0
+        unresolved = 0
         errors = 0
         preempted = 0
         superseded = 0
@@ -1790,10 +1800,12 @@ class HarnessDiagnosticsAnalyzer:
                 preempted += 1
             elif act == "superseded":
                 superseded += 1
-            elif t.get("bubbles_emitted") or act in ("emit_reply", "emit_reply_fallback", "send_emoji", "send_voice"):
+            elif t.get("bubbles_emitted"):
                 replied += 1
-            else:
+            elif act == "stay_silent":
                 silent += 1
+            else:
+                unresolved += 1
 
             llm_calls_sum += int(t.get("llm_calls") or 0)
             rounds_sum += int(t.get("rounds") or 0)
@@ -1871,6 +1883,8 @@ class HarnessDiagnosticsAnalyzer:
             total_turns=total,
             replied_turns=replied,
             silent_turns=silent,
+            unresolved_turns=unresolved,
+            cued_turns=sum(1 for t in traces if t.get("conversation_cue_count")),
             error_turns=errors,
             preempted_turns=preempted,
             superseded_turns=superseded,

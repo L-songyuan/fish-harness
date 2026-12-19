@@ -311,6 +311,7 @@ def serialize_trace(
         "tool_calls_log": tool_calls_log,
         "action_taken": str(raw.get("action_taken") or ""),
         "fallback_block_reason": raw.get("fallback_block_reason"),
+        "conversation_cue_count": int(raw.get("conversation_cue_count") or 0),
         "bubbles_emitted": bubbles_emitted,
         "bubbles_delivered": delivered_count,
         "delivery_receipts": delivery_receipts,
@@ -2031,7 +2032,8 @@ def create_gui_app(
         if "trace" in res_out and res_out["trace"] is not None:
             res_out["trace"] = serialize_trace(res_out["trace"], secret_values=_secrets())
 
-        bus.publish_status({"event": "scheduled_tasks_updated", "task_id": task_id})
+        if not force_dry:
+            bus.publish_status({"event": "scheduled_tasks_updated", "task_id": task_id})
         return sanitize_secrets(
             {
                 "ok": bool(res_out.get("ok", False)),

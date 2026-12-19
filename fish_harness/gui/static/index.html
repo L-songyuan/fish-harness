@@ -1776,6 +1776,8 @@
             </div>
           </div>
           <div class="flex" id="sys-sched-acl" style="margin-bottom:12px;gap:6px;"></div>
+          <div class="muted" style="margin-bottom:10px;font-size:12px;">试触发会调用当前模型生成预览，不会发到 QQ、消耗任务次数或写入正式会话。</div>
+          <div id="sched-preview" class="inbound-item" hidden aria-live="polite" style="margin:10px 0;white-space:pre-wrap;overflow-wrap:anywhere;"></div>
           <details style="margin-bottom:12px;">
             <summary class="muted" style="cursor:pointer;font-size:12.5px;">+ 创建沙盒测试任务 (Dry-Run Only，绝不向真实 QQ 发送)</summary>
             <div class="flex" style="margin-top:10px;gap:8px;align-items:stretch;">
@@ -2404,7 +2406,9 @@
         html += `<div class="chat-bubble-silent" style="border-color:rgba(251,191,36,0.45);color:var(--accent-amber);">本轮被新消息打断/抢占 (preempted) — 未发送气泡</div>`;
       } else if (t.action_taken === 'max_rounds_stopped') {
         html += `<div class="chat-bubble-silent" style="border-color:rgba(251,191,36,0.45);color:var(--accent-amber);">达到最大工具调用轮次上限 (max_rounds_stopped) — 未发送气泡</div>`;
-      } else if (t.action_taken === 'stay_silent' || t.action_taken === 'stay_silent_empty' || bubbles.length === 0) {
+      } else if (!bubbles.length && t.action_taken !== 'stay_silent') {
+        html += `<div class="chat-bubble-silent">未产生可发送内容 (${esc(t.action_taken || 'unknown')})</div>`;
+      } else if (t.action_taken === 'stay_silent') {
         html += `<div class="chat-bubble-silent">保持沉默 (${esc(t.action_taken || 'stay_silent')}) — 未发送气泡</div>`;
       } else {
         const receipts = Array.isArray(t.delivery_receipts) ? t.delivery_receipts : [];
@@ -2478,7 +2482,8 @@
             <div class="trace-head" onclick="this.parentElement.classList.toggle('collapsed')">
               <div class="flex">
                 <span class="badge badge-cyan">${esc(t.session_key)}</span>
-                <span class="badge badge-slate">${esc(t.trigger_reason || 'inbound')}</span>
+                <span class="badge badge-slate">${t.trigger_reason === 'answer_to_fish' ? '接回提问' : esc(t.trigger_reason || 'inbound')}</span>
+                ${t.conversation_cue_count > 0 ? `<span class="badge badge-violet">本群旧话题 × ${Number(t.conversation_cue_count)}</span>` : ''}
                 <span class="badge ${actionBadgeClass(t.action_taken)}">${esc(t.action_taken || 'done')}</span>
                 ${traceHasFwd ? `<span class="badge badge-violet">合并转发${traceFwd && traceFwd.node_count ? ` · ${traceFwd.node_count}段` : ''}</span>` : ''}
                 ${t.shadow_mode ? '<span class="badge badge-amber">SHADOW DRY-RUN</span>' : ''}
@@ -2916,9 +2921,9 @@
       const superseded = Number(ov.superseded_turns || 0);
       const yieldRate = totalTurns > 0 ? (preempted + superseded) / totalTurns : Number(ov.preempt_rate || 0);
       document.getElementById('ins-turns-reply').textContent = `${fmtNum(totalTurns)} 轮 · ${fmtPct(ov.reply_rate || 0)}`;
-      document.getElementById('ins-turns-sub').textContent = `回复 ${fmtNum(ov.replied_turns || 0)} · 静默 ${fmtNum(ov.silent_turns || 0)}`;
+      document.getElementById('ins-turns-sub').textContent = `回复 ${fmtNum(ov.replied_turns || 0)} · 主动沉默 ${fmtNum(ov.silent_turns || 0)} · 未决 ${fmtNum(ov.unresolved_turns || 0)}`;
       document.getElementById('ins-silent-preempt').textContent = `${fmtPct(ov.silent_rate || 0)} / ${fmtPct(yieldRate)}`;
-      document.getElementById('ins-preempt-sub').textContent = `抢占 ${fmtNum(preempted)} · 让步 ${fmtNum(superseded)}`;
+      document.getElementById('ins-preempt-sub').textContent = `抢占 ${fmtNum(preempted)} · 让步 ${fmtNum(superseded)} · 接回提问 ${fmtNum(ov.by_trigger_reason?.answer_to_fish || 0)} · 旧话题 ${fmtNum(ov.cued_turns || 0)}`;
       document.getElementById('ins-err-kv').textContent = `${fmtPct(ov.error_rate || 0)} / ${fmtPct(ov.weighted_cache_hit_ratio || 0)}`;
       document.getElementById('ins-err-kv-sub').textContent = `异常 ${fmtNum(ov.error_turns || 0)} 轮 · 热缓存 ${fmtPct(ca.warm_hit_ratio || 0)}`;
       document.getElementById('ins-avg-calls').textContent = Number(ov.avg_llm_calls_per_turn || 0).toFixed(2);
@@ -3716,17 +3721,24 @@
     }
 
     async function triggerScheduledTaskDryRun(taskId) {
+      const panel = document.getElementById('sched-preview');
+      panel.dataset.task = taskId;
+      panel.hidden = false;
+      panel.textContent = '正在生成提醒预览…';
       try {
         const resp = await api(`/api/scheduled-tasks/${encodeURIComponent(taskId)}/trigger-now?dry_run=true`, {
           method: 'POST',
           body: JSON.stringify({ dry_run: true }),
         });
-        const tid = resp?.result?.trace_id || '';
-        toast(resp.ok ? `沙盒试触发完成 (Dry-Run${tid ? ` · ${tid}` : ''})` : `试触发未执行: ${resp?.result?.reason || resp?.result?.error || 'unknown'}`, resp.ok ? 'ok' : 'err');
-        await loadScheduledTasks();
-        await loadStatusAndMetrics();
+        if (panel.dataset.task !== taskId) return;
+        const result = resp.result || {};
+        const text = (result.bubbles_emitted || []).map(b => b.text || '[媒体]').join('\n');
+        const title = result.task?.title || taskId;
+        panel.textContent = resp.ok
+          ? `${title} · ${result.fallback_used ? '备用提醒' : '沙盒预览'}\n${text}`
+          : `未生成预览（${result.reason || result.error || result.status}）`;
       } catch (e) {
-        toast('沙盒试触发失败: ' + e.message, 'err');
+        if (panel.dataset.task === taskId) panel.textContent = '预览失败，' + e.message;
       }
     }
 
