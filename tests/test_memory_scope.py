@@ -192,3 +192,137 @@ def test_mixed_embedding_dimensions_are_queryable_after_import(tmp_path: Path) -
         mem.upsert_fact(session_key=B, content="另一群", vector=[1.0, 0.0, 0.0])
         for vec, expected in (([0, 1], "老模型"), ([1, 0, 0], "新模型")):
             assert [h["content"] for h in mem.search("unused", session_key=A, query_vector=vec)] == [expected]
+
+
+def test_retract_invalidates_only_after_commit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = tmp_path / "memory.db"
+    with HarnessDB(path) as db, HarnessDB(path) as reader:
+        mem = MemoryEngine(db)
+        eid = mem.upsert_fact(session_key=A, content="记录", vector=[1, 0])["entry_id"]
+        assert mem._vector_cache.size == 1
+        invalidate = mem._vector_cache.invalidate
+        visible_states: list[int] = []
+
+        def observe_invalidation() -> None:
+            invalidate()
+            # An independent connection rebuilding the index must already see the withdrawal.
+            row = reader.connect().execute(
+                "SELECT is_retracted FROM memory_entries WHERE entry_id = ?", (eid,)
+            ).fetchone()
+            visible_states.append(row["is_retracted"])
+
+        monkeypatch.setattr(mem._vector_cache, "invalidate", observe_invalidation)
+        assert not mem.retract_entry(eid, session_key=B)
+        assert mem.retract_entry(eid, session_key=A)
+        assert not mem.retract_entry(eid, session_key=A)
+        assert visible_states == [1]
+        assert mem._vector_cache.size == 0
+
+
+def test_vector_index_follows_existing_entry_moves_and_restoration(tmp_path: Path) -> None:
+    with HarnessDB(tmp_path / "memory.db") as db:
+        mem = MemoryEngine(db)
+
+        def hits(session: SessionKey) -> list[str]:
+            return [r["id"] for r in mem.search("unrelated", session_key=session, query_vector=[1, 0])]
+
+        eid = mem.upsert_fact(session_key=A, content="记录", vector=[1, 0])["entry_id"]
+        assert hits(A) == [eid]
+        mem.upsert_fact(entry_id=eid, session_key=B, content="记录")
+        assert hits(A) == []
+        assert hits(B) == [eid]
+        assert mem.retract_entry(eid, session_key=B)
+        assert hits(B) == []
+        mem.upsert_fact(entry_id=eid, session_key=B, content="记录")
+        assert hits(B) == [eid]
+
+
+@pytest.mark.asyncio
+async def test_only_explicit_global_pins_are_shared_read_only(tmp_path: Path) -> None:
+    with HarnessDB(tmp_path / "pins.db") as db:
+        mem = MemoryEngine(db)
+        registry = ToolRegistry()
+        register_memory_tools(registry, memory_engine=mem, tool_result_store=ToolResultStore(db))
+        pin = mem.add_pinned_fact("global", "公共约定", alias="代号")
+        mem.add_pinned_fact(B, "乙群约定", alias="代号")
+        mem.upsert_fact(session_key="global", content="代号普通记录")
+        mem.add_episode(session_key="global", title="代号", summary="普通事件")
+        for session in (A, DM):
+            result = await _call(registry, session, "memory_search", query="代号", scope="all")
+            assert [r["id"] for r in result["results"]] == [pin.fact_id]
+            assert mem.match_exact_aliases(session, [_message(session, "代号")]) == ["[pinned:代号] 公共约定"]
+            for eid in (pin.fact_id, "pin_entry:" + pin.fact_id):
+                assert not mem.retract_entry(eid, session_key=session)
+            assert mem.list_pinned_facts(session) == []
+        assert mem.retract_pinned_fact(pin.fact_id, session_key="global")
+        assert not mem.match_exact_aliases(A, [_message(A, "代号")])
+        assert not mem.search("代号", session_key=A)
+
+
+def test_admin_projection_upgrade_keeps_legacy_text_and_prefers_scoped_cards(tmp_path: Path) -> None:
+    path = tmp_path / "profiles.db"
+    with HarnessDB(path) as db:
+        mem = MemoryEngine(db)
+        mem.upsert_person_profile(
+            person_id="pid",
+            user_id=UID,
+            profile_text="旧画像",
+            group_cards={A.chat_id: "旧名片", B.chat_id: "其他群名片"},
+        )
+        mem.upsert_person_profile(
+            person_id="pid", session_key=A, aliases=["新昵称"], group_cards={A.chat_id: "新名片"}
+        )
+        db.connect().executescript("""
+            DROP VIEW latest_person_profiles;
+            CREATE VIEW latest_person_profiles AS SELECT * FROM person_profiles;
+        """)
+    with HarnessDB(path) as db:
+        mem = MemoryEngine(db)
+        admin = mem.get_person_profile(UID)
+        assert admin["profile_text"] == "旧画像"
+        assert admin["group_cards"] == {A.chat_id: "新名片", B.chat_id: "其他群名片"}
+        local = mem.get_person_profile(UID, session_key=A)
+        assert local["profile_text"] == ""
+        assert local["group_cards"] == {A.chat_id: "新名片"}
+        version = db.connect().execute("PRAGMA schema_version").fetchone()[0]
+        db.initialize()
+        assert db.connect().execute("PRAGMA schema_version").fetchone()[0] == version
+
+
+def test_admin_projection_ignores_newer_empty_identity_or_alias_only_row(tmp_path: Path) -> None:
+    with HarnessDB(tmp_path / "profiles.db") as db:
+        mem = MemoryEngine(db)
+        mem.upsert_person_profile(person_id="pid", session_key=A, user_id=UID, profile_text="甲摘要")
+        db.connect().execute("UPDATE person_profiles SET updated_at = updated_at + 3600")
+        assert mem.get_person_profile(UID)["profile_text"] == "甲摘要"
+        mem.upsert_person_profile(person_id="pid", session_key=B, aliases=["乙别名"])
+        mem.upsert_person_profile(person_id="pid", manual_override="管理备注")
+        admin = mem.list_person_profiles()[0]
+        assert admin["profile_text"] == "甲摘要"
+        assert admin["effective_profile"] == "管理备注"
+        assert mem.get_person_profile(UID, session_key=B)["effective_profile"] == ""
+
+
+def test_raw_group_alias_requires_a_matching_session_profile(tmp_path: Path) -> None:
+    with HarnessDB(tmp_path / "profiles.db") as db:
+        mem = MemoryEngine(db)
+        mem.upsert_person_profile(
+            person_id="pid", user_id=UID, canonical_name="旧名称", profile_text="旧画像", aliases=["旧别名"]
+        )
+        db.connect().execute(
+            "INSERT INTO person_aliases (person_id, alias, group_id, first_seen, last_seen) VALUES (?, ?, ?, 1, 1)",
+            ("pid", "甲名片", A.chat_id),
+        )
+        assert not mem.match_exact_aliases(A, [_message(A, "甲名片")])
+        assert mem.get_person_profile("甲名片", session_key=A) is None
+        for session in (A, B, SessionKey.parse(f"private:{A.chat_id}")):
+            mem.upsert_person_profile(person_id="pid", session_key=session, canonical_name="本地名称")
+            hits = mem.match_exact_aliases(session, [_message(session, "甲名片 旧别名")])
+            profile = mem.get_person_profile("甲名片", session_key=session)
+            (speaker,) = mem.get_speaker_profiles_fast(session, [UID])
+            if session == A:
+                assert hits == [f"[alias] 甲名片 -> 本地名称 (QQ {UID})"]
+                assert profile["aliases"] == speaker.aliases == ["甲名片"]
+                assert "旧" not in str(profile)
+            else:
+                assert not hits and profile is None and not speaker.aliases

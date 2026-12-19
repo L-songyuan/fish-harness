@@ -49,6 +49,30 @@ def tokenize_for_fts(text: str) -> str:
     return " ".join(tokens)
 
 
+# One administrative row per person. Alias-only updates and directory timestamps
+# must not hide an existing biography. Inference never reads this projection.
+_LATEST_PERSON_PROFILES_SQL = """CREATE VIEW latest_person_profiles AS
+SELECT p.person_id, p.platform, p.user_id,
+       COALESCE(s.canonical_name, p.canonical_name) AS canonical_name,
+       CASE WHEN json_valid(s.group_cards_json) AND json_valid(p.group_cards_json)
+            THEN json_patch(p.group_cards_json, s.group_cards_json)
+            ELSE COALESCE(NULLIF(s.group_cards_json, '{}'), p.group_cards_json)
+       END AS group_cards_json,
+       COALESCE(NULLIF(s.profile_text, ''), p.profile_text) AS profile_text,
+       COALESCE(NULLIF(p.manual_override, ''), s.manual_override, '') AS manual_override,
+       COALESCE(s.profile_version, p.profile_version) AS profile_version,
+       COALESCE(s.updated_at, p.updated_at) AS updated_at,
+       CASE WHEN s.person_id IS NULL THEN p.expires_at ELSE s.expires_at END AS expires_at,
+       COALESCE(s.stale, p.stale) AS stale,
+       COALESCE(s.source_note, p.source_note) AS source_note
+FROM person_profiles p
+LEFT JOIN session_person_profiles s ON s.rowid = (
+    SELECT rowid FROM session_person_profiles
+    WHERE person_id = p.person_id AND (p.profile_text = '' OR updated_at >= p.updated_at)
+    ORDER BY (profile_text != '' OR manual_override != '') DESC, updated_at DESC, session_key
+    LIMIT 1
+)"""
+
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS session_events (
     seq INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -66,8 +90,9 @@ CREATE INDEX IF NOT EXISTS idx_session_events_activity
     ON session_events(session_key, timestamp);
 CREATE INDEX IF NOT EXISTS idx_inbound_session_seq
     ON session_events(session_key, seq) WHERE kind = 'inbound_batch';
-CREATE INDEX IF NOT EXISTS idx_notes_session_seq
-    ON session_events(session_key, seq) WHERE kind = 'system_note';
+CREATE INDEX IF NOT EXISTS idx_social_cues_session_seq
+    ON session_events(session_key, seq) WHERE kind = 'system_note'
+    AND CASE WHEN json_valid(payload_json) THEN json_type(payload_json, '$.social_cue') END = 'object';
 
 CREATE TABLE IF NOT EXISTS surface_compactions (
     compaction_id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -185,25 +210,6 @@ CREATE TABLE IF NOT EXISTS session_person_profiles (
 );
 CREATE INDEX IF NOT EXISTS idx_session_profiles_person_time
     ON session_person_profiles(person_id, updated_at DESC);
-
--- Administrative projection only. One row per person, never a merged biography.
-CREATE VIEW IF NOT EXISTS latest_person_profiles AS
-SELECT p.person_id, p.platform, p.user_id,
-       COALESCE(s.canonical_name, p.canonical_name) AS canonical_name,
-       p.group_cards_json,
-       COALESCE(s.profile_text, p.profile_text) AS profile_text,
-       COALESCE(NULLIF(p.manual_override, ''), s.manual_override, '') AS manual_override,
-       COALESCE(s.profile_version, p.profile_version) AS profile_version,
-       COALESCE(s.updated_at, p.updated_at) AS updated_at,
-       CASE WHEN s.person_id IS NULL THEN p.expires_at ELSE s.expires_at END AS expires_at,
-       COALESCE(s.stale, p.stale) AS stale,
-       COALESCE(s.source_note, p.source_note) AS source_note
-FROM person_profiles p
-LEFT JOIN session_person_profiles s ON s.rowid = (
-    SELECT rowid FROM session_person_profiles
-    WHERE person_id = p.person_id AND updated_at >= p.updated_at
-    ORDER BY updated_at DESC LIMIT 1
-);
 
 CREATE TABLE IF NOT EXISTS person_aliases (
     person_id TEXT NOT NULL,
@@ -429,6 +435,14 @@ class HarnessDB:
         with self._write_lock:
             conn = self.connect()
             conn.executescript(SCHEMA_SQL)
+            # SQLite has no CREATE OR REPLACE VIEW. Upgrade existing definitions atomically.
+            with self.transaction():
+                current = conn.execute(
+                    "SELECT sql FROM sqlite_master WHERE type = 'view' AND name = 'latest_person_profiles'"
+                ).fetchone()
+                if current is None or current["sql"] != _LATEST_PERSON_PROFILES_SQL:
+                    conn.execute("DROP VIEW IF EXISTS latest_person_profiles")
+                    conn.execute(_LATEST_PERSON_PROFILES_SQL)
 
     def close(self) -> None:
         with self._write_lock:

@@ -65,6 +65,15 @@ def _canon_session_str(session_key: SessionKey | str | None) -> str:
         return raw
 
 
+def _legacy_group_id(sk: str | None) -> str | None:
+    """MaiBot stored numeric group IDs, never use a raw ID for a private chat."""
+    if sk and sk.startswith("group:"):
+        gid = sk.removeprefix("group:")
+        if gid.isascii() and gid.isdecimal():
+            return gid
+    return None
+
+
 def _build_fts_query(query: str) -> str:
     tokenized = tokenize_for_fts(query)
     raw_terms = [t for t in tokenized.split() if t]
@@ -227,6 +236,13 @@ class MemoryEngine:
             )
             for row in rows
         ]
+
+    def _visible_pins(self, session_key: SessionKey | str | None) -> list[PinnedFact]:
+        """Read local pins and explicitly shared pins without widening management scope."""
+        facts = self.list_pinned_facts(session_key)
+        if session_key is not None and _canon_session_str(session_key) != "global":
+            facts.extend(self.list_pinned_facts("global"))
+        return facts
 
     def get_pinned_block(self, session_key: SessionKey | str) -> str:
         """Return byte-stable deterministic text of active pinned facts for a session."""
@@ -482,7 +498,7 @@ class MemoryEngine:
         seen: set[str] = set()
 
         # 1. Active pinned facts for this session (exact alias match or key token match).
-        for fact in self.list_pinned_facts(session_key):
+        for fact in self._visible_pins(session_key):
             matched = False
             if fact.key and fact.key.lower() in text_lower:
                 matched = True
@@ -501,15 +517,16 @@ class MemoryEngine:
 
         # 2. Match both the alias and the name in this chat, never the admin snapshot.
         conn = self.db.connect()
+        sk = _canon_session_str(session_key)
         alias_rows = conn.execute(
             """
             SELECT pa.alias, pp.user_id, sp.canonical_name
             FROM person_aliases pa
             JOIN person_profiles pp ON pp.person_id = pa.person_id
-            JOIN session_person_profiles sp ON sp.person_id = pa.person_id AND sp.session_key = pa.group_id
-            WHERE pa.group_id = ? AND LENGTH(pa.alias) >= 2
+            JOIN session_person_profiles sp ON sp.person_id = pa.person_id AND sp.session_key = ?
+            WHERE pa.group_id IN (?, ?) AND LENGTH(pa.alias) >= 2
             """,
-            (_canon_session_str(session_key),),
+            (sk, sk, _legacy_group_id(sk)),
         ).fetchall()
         for row in alias_rows:
             al = str(row["alias"] or "").strip()
@@ -633,7 +650,8 @@ class MemoryEngine:
                         """,
                         (eid, int(arr.shape[0]), self.embedding_model, arr.astype("<f4").tobytes(), now),
                     )
-        if vector is not None:
+        # Reusing an ID can move or restore a retained vector without replacing it.
+        if vector is not None or entry_id is not None:
             self._vector_cache.invalidate()
         return {
             "ok": True,
@@ -697,11 +715,12 @@ class MemoryEngine:
                     """,
                     (now, str(reason), now, now, eid),
                 )
-            if cur.rowcount > 0:
-                conn.execute("DELETE FROM memory_fts WHERE entry_id = ?", (eid,))
-                self._vector_cache.invalidate()
-                return True
-        return False
+            if not cur.rowcount:
+                return False
+            conn.execute("DELETE FROM memory_fts WHERE entry_id = ?", (eid,))
+        # A reader rebuilding on another connection must see the committed withdrawal.
+        self._vector_cache.invalidate()
+        return True
 
     def _is_valid_at(self, row: Any, as_of: float | None) -> bool:
         if as_of is None:
@@ -738,8 +757,7 @@ class MemoryEngine:
         scored: dict[str, dict[str, Any]] = {}
 
         # --- Layer 1: Exact pinned facts match (always top priority) ---
-        pinned_list = self.list_pinned_facts(sk if sk else None)
-        for fact in pinned_list:
+        for fact in self._visible_pins(sk or None):
             alias_match = bool(fact.key and (fact.key.lower() in q_lower or q_lower in fact.key.lower()))
             content_match = q_lower in fact.content.lower()
             if alias_match or content_match:
@@ -1143,7 +1161,7 @@ class MemoryEngine:
                 ),
             )
             # Use canonical group:/private: keys in the legacy group_id column.
-            # Imported raw group IDs and empty (unattributed) aliases remain admin-only.
+            # Legacy numeric aliases require a matching group profile. Unattributed ones stay admin-only.
             for al in aliases or []:
                 al_clean = str(al).strip()
                 if al_clean:
@@ -1163,8 +1181,8 @@ class MemoryEngine:
         pid = str(row["person_id"])
         alias_rows = self.db.connect().execute(
             """SELECT DISTINCT alias FROM person_aliases
-               WHERE person_id = ? AND (? IS NULL OR group_id = ?) ORDER BY last_seen DESC LIMIT 12""",
-            (pid, sk, sk),
+               WHERE person_id = ? AND (? IS NULL OR group_id IN (?, ?)) ORDER BY last_seen DESC LIMIT 12""",
+            (pid, sk, sk, _legacy_group_id(sk)),
         ).fetchall()
         aliases = [str(r["alias"]) for r in alias_rows if r["alias"]]
         try:
@@ -1218,12 +1236,12 @@ class MemoryEngine:
                 WHERE sp.session_key = ? AND (
                     p.user_id = ? OR sp.person_id = ? OR sp.canonical_name = ? OR EXISTS (
                         SELECT 1 FROM person_aliases a WHERE a.person_id = sp.person_id
-                        AND a.group_id = sp.session_key AND a.alias = ? COLLATE NOCASE
+                        AND a.group_id IN (sp.session_key, ?) AND a.alias = ? COLLATE NOCASE
                     )
                 )
                 ORDER BY (p.user_id = ?) DESC, (sp.person_id = ?) DESC, sp.updated_at DESC LIMIT 1
                 """,
-                (sk, ident, ident, ident, ident, ident, ident),
+                (sk, ident, ident, ident, _legacy_group_id(sk), ident, ident, ident),
             ).fetchone()
             return self._hydrate_profile_row(row, now=now, sk=sk) if row else None
         row = conn.execute(

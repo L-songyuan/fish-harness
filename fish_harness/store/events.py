@@ -191,10 +191,11 @@ class SessionEventStore:
         return events
 
     def recent_notes(self, session_key: SessionKey) -> list[SessionEvent]:
-        """A bounded look-back independent of the active compaction window."""
+        """Filter before LIMIT, using the partial idx_social_cues_session_seq index."""
         return self._decode_events(self.db.connect().execute(
             """SELECT seq, session_key, kind, timestamp, payload_json, token_estimate
                FROM session_events WHERE session_key = ? AND kind = 'system_note'
+                 AND CASE WHEN json_valid(payload_json) THEN json_type(payload_json, '$.social_cue') END = 'object'
                ORDER BY seq DESC LIMIT 64""", (session_key.canonical,)
         ))
 
