@@ -151,13 +151,25 @@ def select_cues(
     notes: Sequence[SessionEvent],
     active: Sequence[InboundEvent],
     now: float,
+    *,
+    bot_qq: str = "",
+    source_ids: list[str] | None = None,
 ) -> tuple[list[str], list[str]]:
     """Select at most two session-local cues. A pending topic may be resurfaced once."""
     humans = [
         ev for ev in active
         if ev.sender_role in ("human", "owner") and not ev.context_only and not ev.is_forward
     ]
-    speakers = {ev.sender_id for ev in humans if not ev.quote and not ev.mentioned_ids}
+    # Direct answers to us can resume a topic. An additional addressee
+    # makes this a different thread, even if the bot was also tagged.
+    speakers = {
+        ev.sender_id for ev in humans
+        if (not ev.mentioned_ids or (bot_qq and ev.mentions_bot and set(ev.mentioned_ids) == {bot_qq}))
+        and (
+            not ev.quote
+            or (bot_qq and ev.quote.sender_role == "self" and ev.quote.sender_id == bot_qq)
+        )
+    }
     texts = [ev.text for ev in humans]
     result: list[str] = []
     consumed: list[str] = []
@@ -190,6 +202,8 @@ def select_cues(
             consumed.append(speaker)
         text = " ".join(str(cue.get("text") or "").split())[:160]
         if text:
+            if source_ids is not None and cue.get("msg_id"):
+                source_ids.append(str(cue["msg_id"]))
             minutes = int(age // 60)
             elapsed = f"{minutes} 分钟" if minutes < 60 else f"{minutes // 60} 小时"
             result.append(f"{label}，约 {elapsed}前「{text}」")

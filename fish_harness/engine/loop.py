@@ -18,6 +18,7 @@ from typing import Any, Awaitable, Callable, Protocol, Sequence, runtime_checkab
 
 from fish_harness.config import HarnessConfig
 from fish_harness.engine.conversation import pending_topic, select_cues
+from fish_harness.engine.recall import RecallIndex
 from fish_harness.engine.surface import (
     SurfaceBuilder,
     estimate_text_tokens,
@@ -88,6 +89,12 @@ class InMemoryEventStore:
 
     def list_events(self, session_key: SessionKey) -> list[SessionEvent]:
         return list(self._events.get(session_key.canonical, []))
+
+    def recall_marks(self, session_key: SessionKey | str, *, after_seq: int = 0) -> list[SessionEvent]:
+        return [
+            e for e in self._events.get(str(session_key), ())
+            if e.seq > after_seq and e.kind == "system_note" and isinstance(e.payload.get("recall"), dict)
+        ]
 
     def recent_notes(self, session_key: SessionKey) -> list[SessionEvent]:
         cues = (
@@ -185,6 +192,7 @@ class TurnOutcome:
     inbound_committed: bool = False
     terminal_payload: dict[str, Any] | None = None
     turn_id: str = ""
+    write_started: bool = False
 
     @property
     def error(self) -> str | None:
@@ -649,8 +657,18 @@ class AgentLoop:
                 for idx, r in zip(read_indices, read_res):
                     results[idx] = r
 
+            from fish_harness.tools.registry import skipped_after_terminal
+
+            terminal_hit = False
+            token = ctx.extra.get("cancel_event", cancel_event)
             for idx in write_indices:
+                if token is not None and token.is_set():
+                    raise StreamCancelledError("Cancelled before serial tool")
+                if terminal_hit:
+                    results[idx] = skipped_after_terminal(tool_calls[idx])
+                    continue
                 results[idx] = await execute_one(tool_calls[idx], ctx)
+                terminal_hit = results[idx].is_terminal and not results[idx].is_error
 
             return [results[i] for i in range(len(tool_calls))]
 
@@ -696,6 +714,8 @@ class AgentLoop:
         has_pending_human: Callable[[], bool] | None = None,
         cancel_reason_getter: Callable[[], str] | None = None,
         on_llm_call_state: Callable[[bool], None] | None = None,
+        on_history_loaded: Callable[[Sequence[SessionEvent], str, Sequence[SurfaceCompaction]], None] | None = None,
+        recall_index: RecallIndex | None = None,
     ) -> TurnOutcome:
         """Execute a complete single-brain turn and return bubbles for async EQ delivery."""
         started_at = time.time()
@@ -794,6 +814,7 @@ class AgentLoop:
                 "telemetry": self.telemetry,
                 "round_index": 1,
                 "is_context_only": is_context_only,
+                "cancel_event": cancel_event,
                 "is_scheduled_trigger": is_scheduled_trigger,
                 "dry_run": bool(dry_run),
                 "trigger_reason": trigger_reason,
@@ -807,7 +828,8 @@ class AgentLoop:
         action_taken = ""
         terminal_payload: dict[str, Any] | None = None
         first_ttft_recorded = False
-        inbound_committed = False
+        inbound_committed = not record_inbound_event
+        write_started = False
         pending_inbound_event: SessionEvent | None = None
         pinned_facts: list[PinnedFact] = []
 
@@ -931,10 +953,17 @@ class AgentLoop:
             enrichment_ms = round((time.perf_counter() - enrich_t0) * 1000.0, 2)
             pinned_sha8 = pinned_facts_sha8(pinned_facts)
 
+            load_recalls = getattr(self.event_store, "recall_marks", None)
+            recalls = recall_index or RecallIndex(load_recalls(session_key) if load_recalls else ())
+            notes: list[SessionEvent] = []
+            cue_ids: list[str] = []
             if record_inbound_event and persisted_batch_dicts:
                 read_notes = getattr(self.event_store, "recent_notes", None)
                 if cues_enabled and cue_sources and read_notes:
-                    cue_lines, consumed = select_cues(read_notes(session_key), cue_sources, started_at)
+                    notes = recalls.filter_notes(read_notes(session_key))
+                    cue_lines, consumed = select_cues(
+                        notes, cue_sources, started_at, bot_qq=self.config.bot_qq, source_ids=cue_ids
+                    )
                     trace.conversation_cue_count = len(cue_lines)
                 turn_ctx_text = format_turn_context(
                     session_key=session_key,
@@ -949,6 +978,8 @@ class AgentLoop:
                     "events": persisted_batch_dicts,
                     "turn_context": turn_ctx_text,
                 }
+                if cue_ids:
+                    inbound_payload["cue_source_ids"] = cue_ids
                 visual_tokens = sum(
                     1200
                     for ev in in_mem_batch
@@ -965,11 +996,13 @@ class AgentLoop:
                     + visual_tokens,
                 )
 
-            base_compactions = self.event_store.list_compactions(session_key)
+            base_compactions = recalls.summaries(self.event_store.list_compactions(session_key))
             load_turn = getattr(self.event_store, "list_turn_events", None)
-            base_events = list(
+            base_events = recalls.project(list(
                 load_turn(session_key, base_compactions) if load_turn else self.event_store.list_events(session_key)
-            )
+            ))
+            if on_history_loaded:
+                on_history_loaded([*base_events, *notes] if cue_lines else base_events, turn_id, base_compactions)
             # Background images are still readable by crop_zoom, even though
             # their messages cannot authorize writes or a new drawing request.
             tool_ctx.extra["recent_media_attachments"] = [
@@ -1064,6 +1097,12 @@ class AgentLoop:
                         cancel_event=cancel_event,
                         **chat_extra,
                     )
+                except LLMProviderError:
+                    # Cancellation wins over an EOF/error arriving in the same tick.
+                    # Do not commit the withdrawn burst in the provider-error path.
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise StreamCancelledError("Cancelled while awaiting provider") from None
+                    raise
                 finally:
                     if round_idx == 1 and on_llm_call_state is not None:
                         on_llm_call_state(False)
@@ -1123,6 +1162,10 @@ class AgentLoop:
                         raise StreamCancelledError("Turn preempted after model response")
 
                 if resp.tool_calls:
+                    # Custom providers may bypass the streaming adapter. Never
+                    # dispatch even a syntactically valid prefix of a cut-off batch.
+                    if (resp.finish_reason or "").strip().lower() not in ("", "stop", "tool_calls", "function_call"):
+                        raise LLMProviderError("Incomplete tool call batch")
                     if has_pending_human:
                         specs = [specs_by_name.get(tc.name) for tc in resp.tool_calls]
                         if has_pending_human() and all(
@@ -1135,12 +1178,14 @@ class AgentLoop:
                             has_pending_human = None
                     # A same-speaker follow-up must not cause a write (e.g. creating
                     # a reminder) to be replayed after the handler has already started.
-                    if any(
+                    has_writes = any(
                         spec and not spec.read_only and not spec.is_terminal
                         for spec in (specs_by_name.get(tc.name) for tc in resp.tool_calls)
-                    ):
+                    )
+                    if has_writes:
                         if cancel_event is not None and cancel_event.is_set():
                             raise StreamCancelledError("Preempted before write")
+                        write_started = True
                         _commit_pending_inbound()
                     tool_ctx.extra["round_index"] = round_idx
                     ro_count = sum(
@@ -1156,7 +1201,9 @@ class AgentLoop:
                         resp.tool_calls,
                         tool_ctx,
                         specs_by_name,
-                        cancel_event=cancel_event,
+                        # Don't interrupt a write that already crossed its commit point.
+                        # ToolRegistry still checks the token before each new handler.
+                        cancel_event=None if has_writes else cancel_event,
                     )
                     total_tool_exec_ms += (time.perf_counter() - tool_t0) * 1000.0
                     if cancel_event is not None and cancel_event.is_set():
@@ -1302,6 +1349,12 @@ class AgentLoop:
 
         except (StreamCancelledError, asyncio.CancelledError):
             trace.action_taken = "preempted"
+            trace.preemption_reason = cancel_reason_getter() if cancel_reason_getter else ""
+            if trace.preemption_reason == "recalled":
+                # Retain counters but don't add a fresh copy of withdrawn content to Traces.
+                trace.inbound_summary = []
+                trace.reasoning_steps = []
+                trace.tool_calls_log = []
             trace.ended_at = time.time()
             trace.total_ms = round((time.monotonic() - start_mono) * 1000.0, 2)
             logger.info(
@@ -1325,6 +1378,7 @@ class AgentLoop:
                 bubbles=[],
                 action_taken="preempted",
                 preempted=True,
+                write_started=write_started,
                 inbound_committed=inbound_committed,
             )
         except LLMProviderError as exc:

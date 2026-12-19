@@ -334,6 +334,7 @@ class SurfaceCompaction(BaseModel):
     summary_text: str
     created_at: float
     token_estimate: int = 0
+    source_msg_ids: list[str] = Field(default_factory=list)
 
     @field_validator("session_key", mode="before")
     @classmethod
@@ -640,6 +641,7 @@ class TurnTrace(BaseModel):
     reasoning_steps: list[str] = Field(default_factory=list)
     tool_calls_log: list[dict[str, Any]] = Field(default_factory=list)
     action_taken: str = ""
+    preemption_reason: str = ""
     conversation_cue_count: int = 0
     fallback_block_reason: Literal["policy", "internal_markup", "incomplete"] | None = None
     bubbles_emitted: list[dict[str, Any]] = Field(default_factory=list)

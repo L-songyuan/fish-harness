@@ -90,6 +90,9 @@ CREATE INDEX IF NOT EXISTS idx_session_events_activity
     ON session_events(session_key, timestamp);
 CREATE INDEX IF NOT EXISTS idx_inbound_session_seq
     ON session_events(session_key, seq) WHERE kind = 'inbound_batch';
+CREATE INDEX IF NOT EXISTS idx_session_recalls
+    ON session_events(session_key, seq) WHERE kind = 'system_note'
+    AND CASE WHEN json_valid(payload_json) THEN json_type(payload_json, '$.recall') END = 'object';
 CREATE INDEX IF NOT EXISTS idx_social_cues_session_seq
     ON session_events(session_key, seq) WHERE kind = 'system_note'
     AND CASE WHEN json_valid(payload_json) THEN json_type(payload_json, '$.social_cue') END = 'object';

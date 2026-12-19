@@ -651,7 +651,20 @@ def register_action_tools(
 
     # 2. stay_silent
     async def handle_stay_silent(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionResult:
-        del ctx
+        # A temporary pause can only refer to the author of a current,
+        # first-hand group message. Never accept a user ID or a quoted author.
+        source_id = str(args.get("give_space_to_msg_id") or "").strip()
+        pause = None
+        if source_id and ctx.session_key.is_group:
+            for ev in ctx.inbound_batch:
+                if (
+                    ev.session_key == ctx.session_key and ev.msg_id == source_id
+                    and ev.sender_role in ("human", "owner") and ev.sender_id != ctx.bot_qq
+                    and not ctx.is_peer_bot_user(ev.sender_id) and not ev.context_only
+                    and ev.text.strip() and not ev.is_forward
+                ):
+                    pause = (ev.sender_id, ev.msg_id)
+                    break
         reason = str(args.get("reason") or "no_reply_needed").strip()[:300]
         return ToolExecutionResult(
             tool_call_id="",
@@ -660,7 +673,11 @@ def register_action_tools(
             is_error=False,
             is_terminal=True,
             terminal_action="stay_silent",
-            payload={"reason": reason, "revisit_msg_id": str(args.get("revisit_msg_id") or "").strip()},
+            payload={
+                "reason": reason,
+                "revisit_msg_id": "" if pause else str(args.get("revisit_msg_id") or "").strip(),
+                "give_space": pause,
+            },
         )
 
     registry.register(
@@ -671,6 +688,10 @@ def register_action_tools(
                 "type": "object",
                 "properties": {
                     "reason": {"type": "string", "description": "保持安静的简短原因"},
+                    "give_space_to_msg_id": {
+                        "type": "string",
+                        "description": "仅在群友本人明确请你暂时不要插话时，填写该人本轮原消息 ID。仅暂停你对该人的主动接话，最多五分钟。普通沉默时省略。",
+                    },
                     "revisit_msg_id": {
                         "type": "string",
                         "description": "可省略。群友提到有待后续的普通近况时，填本轮群友原消息 ID。仅作下次接话背景，勿标记隐私或转述。",

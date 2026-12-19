@@ -231,6 +231,36 @@ async def test_pending_topic_matches_only_source_person_once_and_never_schedules
     assert len(provider.inputs) == 4
 
 
+def test_pending_topic_can_resume_when_addressing_only_the_bot():
+    bot = "100001"
+    note = SessionEvent(
+        session_key=GROUP, kind="system_note", timestamp=100,
+        payload={"social_cue": {"type": "pending", "speaker": A, "text": "今晚出成绩"}},
+    )
+    quote = QuoteInfo(msg_id="800001", sender_id=bot, sender_role="self")
+    tag = {"mentions_bot": True, "mentioned_ids": [bot]}
+    for event in (
+        msg("1", "过了", **tag),
+        msg("2", "过了", quote=quote),
+        msg("3", "过了", quote=quote, **tag),
+    ):
+        lines, consumed = select_cues([note], [event], 3700, bot_qq=bot)
+        assert consumed == [A] and "今晚出成绩" in lines[0]
+        assert select_cues([note], [event], 3700) == ([], [])
+    for event in (
+        msg("4", "过了", B, **tag),
+        msg("5", "过了", mentions_bot=True, mentioned_ids=[bot, B]),
+        msg("6", "过了", mentions_bot=True, mentioned_ids=[bot, "all"]),
+        msg("7", "过了", quote=QuoteInfo(msg_id="q", sender_id=B), **tag),
+        msg("8", "过了", quote=quote, mentioned_ids=[B]),
+        msg("9", "过了", mentioned_ids=[bot]),
+        msg("10", "过了", is_forward=True, **tag),
+        msg("11", "过了", context_only=True, **tag),
+        msg("12", "过了", quote=QuoteInfo(msg_id="q", sender_id=B, sender_role="self")),
+    ):
+        assert select_cues([note], [event], 3700, bot_qq=bot) == ([], [])
+
+
 def test_forward_and_voice_receipts_use_their_actual_delivery_indices():
     bubbles = [
         BubbleSpec(text="晚安", voice_bytes=b"private"),

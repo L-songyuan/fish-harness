@@ -17,6 +17,7 @@ from pydantic import BaseModel, Field
 
 from fish_harness.config import HarnessConfig
 from fish_harness.engine.loop import EventStoreProtocol
+from fish_harness.engine.recall import RecallIndex
 from fish_harness.engine.surface import CompactionManager, SurfaceBuilder
 from fish_harness.engine.transcript import transcript_batch
 from fish_harness.llm.provider import DeepSeekProvider
@@ -324,7 +325,16 @@ class SleepTimeDaemon:
 
         start_mono = time.perf_counter()
         events = self.event_store.list_events(sk)
+        head = events[-1].seq if events else 0
+        marks = [e for e in events if e.kind == "system_note" and e.payload.get("recall")]
+        if marks:
+            events = RecallIndex(marks).project(events)
         compactions = self.event_store.list_compactions(sk)
+
+        def recalled_during_request() -> bool:
+            check = getattr(self.event_store, "recall_marks", None)
+            return bool(check and check(sk, after_seq=head))
+
 
         consolidated = False
         compacted = False
@@ -386,9 +396,17 @@ class SleepTimeDaemon:
                         completion_tokens += int(resp.usage.completion_tokens or 0)
                     if (getattr(resp, "finish_reason", None) or "").strip().lower() not in ("", "stop"):
                         raise ValueError("Incomplete sleep-time response")
+                    if recalled_during_request():
+                        raise ValueError("History changed during consolidation (recall)")
                     payload = self._parse_payload(resp.content)
                     if self._on_save_consolidation is not None:
-                        res = self._on_save_consolidation(sk, payload, new_events)
+                        save_kwargs = {}
+                        try:
+                            if "is_current" in inspect.signature(self._on_save_consolidation).parameters:
+                                save_kwargs["is_current"] = lambda: not recalled_during_request()
+                        except (TypeError, ValueError):
+                            pass
+                        res = self._on_save_consolidation(sk, payload, new_events, **save_kwargs)
                         if inspect.isawaitable(res):
                             res = await res
                         if isinstance(res, dict):
@@ -409,7 +427,7 @@ class SleepTimeDaemon:
             payload = None
 
         try:
-            if run_compaction and self.compaction_manager.should_compact(events, compactions):
+            if run_compaction and not recalled_during_request() and self.compaction_manager.should_compact(events, compactions):
                 comp = await self.compaction_manager.compact(
                     sk,
                     events,
@@ -417,6 +435,8 @@ class SleepTimeDaemon:
                     self.provider,
                 )
                 if comp is not None:
+                    if recalled_during_request():
+                        raise ValueError("History changed during compaction (recall)")
                     if self._on_save_compaction is not None:
                         res = self._on_save_compaction(comp)
                         if inspect.isawaitable(res):
@@ -432,7 +452,6 @@ class SleepTimeDaemon:
             errors.append(exc)
 
         duration_ms = round((time.perf_counter() - start_mono) * 1000.0, 2)
-        head = events[-1].seq if events else 0
         if (
             run_memory and run_compaction and not compacted and not errors
             and self._last_consolidated_seq.get(sk.canonical, 0) == head

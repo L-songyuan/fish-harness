@@ -190,6 +190,15 @@ class SessionEventStore:
         events.extend(self._range(key, cursor))
         return events
 
+    def recall_marks(self, session_key: SessionKey | str, *, after_seq: int = 0) -> list[SessionEvent]:
+        """Read only recall IDs, including those outside the active surface."""
+        return self._decode_events(self.db.connect().execute(
+            """SELECT seq, session_key, kind, timestamp, payload_json, token_estimate
+               FROM session_events WHERE session_key = ? AND seq > ? AND kind = 'system_note'
+                 AND CASE WHEN json_valid(payload_json) THEN json_type(payload_json, '$.recall') END = 'object'
+               ORDER BY seq""", (_canon_key(session_key), after_seq)
+        ))
+
     def recent_notes(self, session_key: SessionKey) -> list[SessionEvent]:
         """Filter before LIMIT, using the partial idx_social_cues_session_seq index."""
         return self._decode_events(self.db.connect().execute(
@@ -208,7 +217,7 @@ class SessionEventStore:
         key = _canon_key(compaction.session_key)
         comp_uid = compaction.compaction_id or f"cmp_{uuid.uuid4().hex[:12]}"
         created_at = float(compaction.created_at or time.time())
-        meta = {"compaction_uid": comp_uid}
+        meta = {"compaction_uid": comp_uid, "source_msg_ids": compaction.source_msg_ids}
         with self.db.transaction() as conn:
             conn.execute(
                 """
@@ -269,15 +278,19 @@ class SessionEventStore:
         out: list[SurfaceCompaction] = []
         for row in rows:
             uid = str(row["compaction_id"])
+            source_ids = []
             try:
                 meta = json.loads(row["metadata_json"] or "{}")
                 if isinstance(meta, dict) and meta.get("compaction_uid"):
                     uid = str(meta["compaction_uid"])
+                    if isinstance(meta.get("source_msg_ids"), list):
+                        source_ids = [str(mid) for mid in meta["source_msg_ids"] if mid]
             except Exception:
                 pass
             out.append(
                 SurfaceCompaction(
                     compaction_id=uid,
+                    source_msg_ids=source_ids,
                     session_key=sk,
                     start_seq=int(row["start_seq"]),
                     end_seq=int(row["end_seq"]),

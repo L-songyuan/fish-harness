@@ -134,6 +134,8 @@ def build_frozen_system_prompt(config: HarnessConfig) -> str:
             "trigger=ambient_human_group 表示你在旁听。群友已答清或话题已结束时可以 stay_silent；"
             "有值得补充的内容或被直接问到时，回应对应的人和话题。answer_to_fish 可能是对方在接你的问题。"
             "多人聊天时沿引用和实际对象分别跟进；指代不清且影响回答时，只问一句具体的澄清问题。"
+            "别人纠正你时先核对被引用的原话，只改误解的部分；已撤回的内容不要复述或猜测。"
+            "群友明确请你先别插话时，stay_silent 可用 give_space_to_msg_id 指向本人原话；不要替第三人做决定。"
             "旧称呼仅在适合的场合沿用，尊重纠正和停止请求。历史引文可能已过时或只是玩笑，无关就不提。"
         ),
         (
@@ -828,7 +830,7 @@ class CompactionManager:
         if cut_end_seq is None:
             return None
 
-        from fish_harness.engine.transcript import transcript_batch
+        from fish_harness.engine.transcript import transcript_batch, transcript_ids
 
         to_compact, transcript = transcript_batch(
             [e for e in active_events if e.seq <= cut_end_seq], self.config.nickname, max_chars=24_000
@@ -892,6 +894,7 @@ class CompactionManager:
             summary_text=summary_text,
             created_at=time.time(),
             token_estimate=estimate_text_tokens(summary_text),
+            source_msg_ids=transcript_ids(to_compact),
         )
 
     def _parse_compaction_json(self, raw_content: str) -> _CompactionSummarySchema:

@@ -267,6 +267,7 @@ class FishHarnessApp:
             self.onebot_gateway = OneBotGateway(
                 self.config,
                 on_inbound_event=self._handle_onebot_inbound,
+                on_recall=self._handle_onebot_recall,
                 on_identity_mismatch=self._handle_identity_mismatch,
                 emoji_path_resolver=self.emoji_store.get_file_path,
                 ws_connector=ws_connector,
@@ -512,6 +513,9 @@ class FishHarnessApp:
     async def _handle_onebot_inbound(self, event: InboundEvent) -> None:
         self.session_manager.enqueue(event)
 
+    async def _handle_onebot_recall(self, session_key: SessionKey, msg_id: str, sender_id: str) -> None:
+        self.session_manager.get_actor(session_key).recall(msg_id, sender_id)
+
     async def _handle_identity_mismatch(self, expected_qq: str, actual_qq: str, reason: str) -> None:
         logger.critical(
             "OneBot login identity mismatch (expected=%s actual=%s reason=%s); forcing Shadow Mode!",
@@ -706,6 +710,8 @@ class FishHarnessApp:
         session_key: SessionKey,
         payload: ConsolidationPayload,
         events: list[SessionEvent],
+        *,
+        is_current: Callable[[], bool] | None = None,
     ) -> dict[str, Any]:
         sk = session_key.canonical
         ts_start = min((e.timestamp for e in events), default=time.time())
@@ -717,6 +723,30 @@ class FishHarnessApp:
             else self.config.all_peer_bot_ids()
         )
         excluded_bot_uids = {uid for uid in (*peer_ids, self.config.bot_qq) if uid}
+
+        # Finish network I/O before publishing even the first profile. A recall
+        # while embedding the last claim invalidates the entire extraction.
+        def ensure_current() -> None:
+            if is_current is not None and not is_current():
+                raise ValueError("History changed during consolidation (recall)")
+
+        ensure_current()
+        prepared = []
+        client = self.memory_engine.embedding_client
+        for claim in payload.claims:
+            val_text = claim.value_text.strip()
+            fact_key = claim.fact_key.strip()
+            raw_uid = (claim.subject_uid or "").strip()
+            if _is_trivial_claim(fact_key, val_text) or raw_uid in excluded_bot_uids:
+                continue
+            if raw_uid.lower() in _PLACEHOLDER_TOKENS:
+                raw_uid = ""
+            vector = None
+            if client is not None:
+                with contextlib.suppress(Exception):  # Retain the text-only fallback.
+                    vector = await client.embed_one(val_text, lane="background")
+                ensure_current()
+            prepared.append((claim, val_text, fact_key, raw_uid, vector))
 
         # Process profile updates FIRST (excluding peer_bot/self) so canonical person_ids exist
         # before fact claims are linked!
@@ -757,18 +787,7 @@ class FishHarnessApp:
         claims_added = 0
         claims_embedded_count = 0
         claims_unmapped_person_id_count = 0
-        for claim in payload.claims:
-            val_text = str(claim.value_text or "").strip()
-            fact_key = str(claim.fact_key or "").strip()
-            if _is_trivial_claim(fact_key, val_text):
-                continue
-
-            raw_uid = str(claim.subject_uid or "").strip()
-            if raw_uid.lower() in _PLACEHOLDER_TOKENS:
-                raw_uid = ""
-            if raw_uid and raw_uid in excluded_bot_uids:
-                continue
-
+        for claim, val_text, fact_key, raw_uid, vector in prepared:
             canonical_pid = ""
             if raw_uid:
                 canonical_pid = self.memory_engine.person_id_for_user(raw_uid) or ""
@@ -786,8 +805,9 @@ class FishHarnessApp:
                 confidence=float(claim.confidence),
                 valid_from=claim.valid_from or ts_start,
                 source="sleep_time",
-                embed=True,
-                lane="background",
+                # embed=False keeps this coroutine synchronous, including on lookup failure.
+                embed=False,
+                vector=vector,
             )
             claims_added += 1
             entry_id = str(res.get("entry_id") or "")

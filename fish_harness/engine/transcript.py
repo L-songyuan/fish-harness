@@ -185,3 +185,19 @@ def transcript_batch(
             parts.append(text)
         covered.extend(turn)
     return covered, "\n".join(parts)
+
+
+def transcript_ids(events: Sequence[SessionEvent]) -> list[str]:
+    """Keep only provenance IDs so a later recall can retire the affected summary."""
+    ids: set[str] = set()
+    for event in events:
+        if event.kind == "inbound_batch":
+            for message in _inbound_messages(event):
+                ids.add(message["msg_id"])
+                if message.get("quote"):
+                    ids.add(message["quote"]["msg_id"])
+        elif event.kind == "delivery_receipt":
+            for message in _delivered_messages(event, ""):
+                ids.add(message.get("msg_id", ""))
+                ids.add(message.get("quote_msg_id", ""))
+    return sorted(ids - {""})
