@@ -10,6 +10,7 @@ import os
 import sqlite3
 import time
 from pathlib import Path
+from time import monotonic
 from typing import Any, Awaitable, Callable, Sequence
 
 from pydantic import BaseModel, Field
@@ -98,6 +99,8 @@ class SleepTimeDaemon:
         self._last_run_at: float | None = None
         self._runs_completed: int = 0
         self._settled: dict[str, int] = {}
+        # Independent retry clocks for each session and stage (previous delay, next attempt).
+        self._retry: dict[tuple[str, str], tuple[float, float]] = {}
         self._locks: dict[str, asyncio.Lock] = {}
         self._sessions_consolidated: int = 0
         self._compactions_created: int = 0
@@ -257,7 +260,8 @@ class SleepTimeDaemon:
                 latest = getattr(self.event_store, "latest_seq", None)
                 if not force and latest and self._settled.get(sk.canonical) == latest(sk):
                     continue
-                result = await self.consolidate_session(sk)
+                async with self._session_lock(sk):
+                    result = await self._consolidate(sk, force_compaction_check=True, sweep=True, force=force)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -293,11 +297,31 @@ class SleepTimeDaemon:
     ) -> dict[str, Any]:
         """Run one background consolidation + optional compaction pass for a single session."""
         sk = SessionKey.parse(session_key)
-        # Manual GUI requests and the idle sweep can target the same chat.
-        async with self._locks.setdefault(sk.canonical, asyncio.Lock()):
-            return await self._consolidate(sk, force_compaction_check)
+        async with self._session_lock(sk):
+            return await self._consolidate(sk, force_compaction_check, sweep=False, force=True)
 
-    async def _consolidate(self, sk: SessionKey, force_compaction_check: bool) -> dict[str, Any]:
+    def _session_lock(self, sk: SessionKey) -> asyncio.Lock:
+        # Manual GUI requests and the idle sweep can target the same chat.
+        return self._locks.setdefault(sk.canonical, asyncio.Lock())
+
+    def _back_off(self, key: tuple[str, str], exc: Exception) -> None:
+        delay = min(3600.0, 2 * self._retry.get(key, (30.0, 0.0))[0])
+        self._retry[key] = (delay, monotonic() + delay)
+        self._last_error = f"{key[1]}: {type(exc).__name__}: {exc}"
+        logger.warning("Sleep-time %s failed for %s, retry in %.0fs (%s)", key[1], key[0], delay, type(exc).__name__)
+
+    async def _consolidate(
+        self, sk: SessionKey, force_compaction_check: bool, *, sweep: bool, force: bool
+    ) -> dict[str, Any]:
+        memory_key = (sk.canonical, "consolidation")
+        compact_key = (sk.canonical, "compaction")
+        now = monotonic()
+        run_memory = force or now >= self._retry.get(memory_key, (0, 0))[1]
+        run_compaction = force_compaction_check and (force or now >= self._retry.get(compact_key, (0, 0))[1])
+        if not run_memory and not run_compaction:
+            # Both lanes are cooling down: avoid loading the entire event log.
+            return {"session_key": sk.canonical, "consolidated": False, "compacted": False}
+
         start_mono = time.perf_counter()
         events = self.event_store.list_events(sk)
         compactions = self.event_store.list_compactions(sk)
@@ -315,13 +339,14 @@ class SleepTimeDaemon:
                 self._last_consolidated_seq[sk.canonical] = derived_seq
                 self._save_state()
 
-        last_seq = self._last_consolidated_seq.get(sk.canonical, 0)
-        new_events, transcript = transcript_batch(
-            [e for e in events if e.seq > last_seq], self.config.nickname, max_chars=_TRANSCRIPT_CHARS
-        )
-
+        errors: list[Exception] = []
+        new_events: list[SessionEvent] = []
         try:
-            if new_events:
+            if run_memory:
+                last_seq = self._last_consolidated_seq.get(sk.canonical, 0)
+                new_events, transcript = transcript_batch(
+                    [e for e in events if e.seq > last_seq], self.config.nickname, max_chars=_TRANSCRIPT_CHARS
+                )
                 if transcript:
                     messages = [
                         LLMMessage(
@@ -359,7 +384,7 @@ class SleepTimeDaemon:
                     if getattr(resp, "usage", None) is not None:
                         prompt_tokens += int(resp.usage.prompt_tokens or 0)
                         completion_tokens += int(resp.usage.completion_tokens or 0)
-                    if getattr(resp, "finish_reason", "") not in (None, "", "stop"):
+                    if (getattr(resp, "finish_reason", None) or "").strip().lower() not in ("", "stop"):
                         raise ValueError("Incomplete sleep-time response")
                     payload = self._parse_payload(resp.content)
                     if self._on_save_consolidation is not None:
@@ -372,10 +397,19 @@ class SleepTimeDaemon:
                     consolidated = True
                 # Invisible events need no model call. A later receipt has its own
                 # sequence and remains eligible even if its turn was already seen.
-                self._last_consolidated_seq[sk.canonical] = new_events[-1].seq
-                self._save_state()
+                if new_events:
+                    self._last_consolidated_seq[sk.canonical] = new_events[-1].seq
+                    self._save_state()
+                self._retry.pop(memory_key, None)
+        except Exception as exc:
+            # Keep the cursor intact. Compression only changes projection, so it
+            # can still make progress on the append-only log.
+            self._back_off(memory_key, exc)
+            errors.append(exc)
+            payload = None
 
-            if force_compaction_check and self.compaction_manager.should_compact(events, compactions):
+        try:
+            if run_compaction and self.compaction_manager.should_compact(events, compactions):
                 comp = await self.compaction_manager.compact(
                     sk,
                     events,
@@ -391,25 +425,18 @@ class SleepTimeDaemon:
                         getattr(self.event_store, "add_compaction")(comp)
                     self._compactions_created += 1
                     compacted = True
-        except asyncio.CancelledError:
-            raise
+            if run_compaction:
+                self._retry.pop(compact_key, None)
         except Exception as exc:
-            duration_ms = round((time.perf_counter() - start_mono) * 1000.0, 2)
-            if self.telemetry is not None:
-                self.telemetry.record_sleep(
-                    session_key=sk.canonical,
-                    duration_ms=duration_ms,
-                    prompt_tokens=prompt_tokens,
-                    completion_tokens=completion_tokens,
-                    events_processed=len(new_events),
-                    compacted=compacted,
-                    error=f"{type(exc).__name__}: {exc}",
-                )
-            raise
+            self._back_off(compact_key, exc)
+            errors.append(exc)
 
         duration_ms = round((time.perf_counter() - start_mono) * 1000.0, 2)
         head = events[-1].seq if events else 0
-        if force_compaction_check and not compacted and self._last_consolidated_seq.get(sk.canonical, 0) == head:
+        if (
+            run_memory and run_compaction and not compacted and not errors
+            and self._last_consolidated_seq.get(sk.canonical, 0) == head
+        ):
             self._settled[sk.canonical] = head
         else:
             self._settled.pop(sk.canonical, None)
@@ -428,7 +455,7 @@ class SleepTimeDaemon:
             )
         )
 
-        if self.telemetry is not None and (consolidated or compacted):
+        if self.telemetry is not None and (consolidated or compacted or errors):
             self.telemetry.record_sleep(
                 session_key=sk.canonical,
                 duration_ms=duration_ms,
@@ -443,7 +470,13 @@ class SleepTimeDaemon:
                 profile_truncated_count=profile_truncated_count,
                 episodes_added=episodes_added,
                 compacted=compacted,
+                error=self._last_error if errors else None,
             )
+
+        # Explicit callers expect the original exception. Sweeps must still
+        # report any successful work in the other stage.
+        if errors and not sweep:
+            raise errors[0]
 
         return {
             "session_key": sk.canonical,

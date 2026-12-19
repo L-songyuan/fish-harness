@@ -872,7 +872,7 @@ class CompactionManager:
             **chat_kwargs,
         )
 
-        if getattr(resp, "finish_reason", "") not in (None, "", "stop"):
+        if (getattr(resp, "finish_reason", None) or "").strip().lower() not in ("", "stop"):
             raise ValueError("Incomplete compaction response")
         parsed = self._parse_compaction_json(resp.content)
         summary_lines = [parsed.summary.strip()]

@@ -270,3 +270,112 @@ async def test_failed_claim_does_not_leave_a_recovery_checkpoint(offline_app, mo
     app.provider.content = '{"episode_summary":"已完成"}'
     assert (await restarted.consolidate_session(SK))["consolidated"]
     assert app.provider.inputs[0] == app.provider.inputs[1]
+
+
+@pytest.mark.parametrize("reason", ["STOP", " Stop ", "stop\n", ""])
+async def test_compatible_finish_reason_in_both_background_jobs(reason):
+    store, provider = InMemoryEventStore(), _Provider(finish_reason=reason)
+    _turn(store, "第一轮", "回答")
+    _turn(store, "第二轮", "保留")
+    cfg = CFG.with_overrides(compaction_trigger_tokens=1, compaction_keep_tokens=1)
+    result = await SleepTimeDaemon(cfg, provider, store).consolidate_session(SK)
+    assert result["consolidated"] and result["compacted"]
+    assert len(provider.inputs) == 2
+
+
+@pytest.mark.parametrize("bad_content,reason", [("broken", "stop"), ('{"episode_summary":"半句"}', "length")])
+async def test_failed_consolidation_does_not_starve_compaction_or_repeat_every_poll(monkeypatch, bad_content, reason):
+    from fish_harness.engine import sleep_time
+
+    class Provider:
+        def __init__(self):
+            self.calls = []
+            self.recovered = False
+
+        async def chat(self, messages, **kwargs):
+            if "episode_title" in messages[0].content:
+                self.calls.append("memory")
+                if not self.recovered:
+                    return LLMResponse(content=bad_content, finish_reason=reason)
+                return LLMResponse(content='{"episode_summary":"已整理"}')
+            self.calls.append("compaction")
+            return LLMResponse(content='{"summary":"已压缩"}')
+
+    now = 1000
+    monkeypatch.setattr(sleep_time, "monotonic", lambda: now)
+    provider, store = Provider(), InMemoryEventStore()
+    _turn(store, "提问", "回答")
+    _turn(store, "下一轮", "保留")
+    cfg = CFG.with_overrides(compaction_trigger_tokens=1, compaction_keep_tokens=1)
+    daemon = SleepTimeDaemon(cfg, provider, store, session_activity_provider=lambda: {SK.canonical: 0})
+
+    first = await daemon.run_idle_sweep()
+    assert first["compacted_sessions"] == [SK.canonical]
+    assert store.list_compactions(SK)[0].end_seq == 4
+    assert not daemon.status()["tracked_sessions"]
+    assert provider.calls == ["memory", "compaction"]
+    now += 30
+    await daemon.run_idle_sweep()
+    assert provider.calls == ["memory", "compaction"]
+    now += 30
+    await daemon.run_idle_sweep()
+    assert provider.calls.count("memory") == 2
+    now += 60
+    _turn(store, "再来一轮", "回答")
+    again = await daemon.run_idle_sweep()
+    assert again["compacted_sessions"] == [SK.canonical]
+    assert provider.calls.count("memory") == 2
+    assert not daemon.status()["tracked_sessions"]
+    now += 60
+    provider.recovered = True
+    assert (await daemon.run_idle_sweep())["consolidated_sessions"] == [SK.canonical]
+    assert daemon.status()["tracked_sessions"][SK.canonical] == 12
+    _turn(store, "下一批", "收到")
+    assert (await daemon.run_idle_sweep())["consolidated_sessions"] == [SK.canonical]
+    assert provider.calls.count("memory") == 4
+
+
+async def test_compaction_backoff_independent_of_new_memory_and_force_retry():
+    store, provider = InMemoryEventStore(), _Provider('{"episode_summary":"ok"}')
+    _turn(store, "问题", "回答")
+    _turn(store, "下一轮", "保留")
+    cfg = CFG.with_overrides(compaction_trigger_tokens=1, compaction_keep_tokens=1)
+    daemon = SleepTimeDaemon(cfg, provider, store, session_activity_provider=lambda: {SK.canonical: 0})
+    # JSON valid for memory but missing the required compaction summary.
+    assert (await daemon.run_idle_sweep())["consolidated_sessions"] == [SK.canonical]
+    assert len(provider.inputs) == 2 and not store.list_compactions(SK)
+    _turn(store, "下一批", "回答")
+    await daemon.run_idle_sweep()
+    assert len(provider.inputs) == 3
+    assert daemon.status()["tracked_sessions"][SK.canonical] == 12
+    provider.content = '{"summary":"记得保留"}'
+    assert (await daemon.run_idle_sweep(force=True))["compacted_sessions"] == [SK.canonical]
+    assert len(provider.inputs) == 4
+
+
+async def test_independent_retry_cap_and_explicit_recovery(monkeypatch):
+    from fish_harness.engine import sleep_time
+
+    now = 1000
+    monkeypatch.setattr(sleep_time, "monotonic", lambda: now)
+    store, provider = InMemoryEventStore(), _Provider("malformed")
+    _turn(store, "问题", "答复")
+    _turn(store, "后续", "保留")
+    cfg = CFG.with_overrides(compaction_trigger_tokens=1, compaction_keep_tokens=1)
+    daemon = SleepTimeDaemon(cfg, provider, store, session_activity_provider=lambda: {SK.canonical: 0})
+    for attempt, delay in enumerate((60, 120, 240, 480, 960, 1920, 3600, 3600), start=1):
+        await daemon.run_idle_sweep()
+        assert len(provider.inputs) == 2 * attempt
+        assert not daemon.status()["tracked_sessions"] and not store.list_compactions(SK)
+        now += delay - 1
+        with monkeypatch.context() as scoped:
+            scoped.setattr(store, "list_events", lambda *_: pytest.fail("both stages should back off"))
+            await daemon.run_idle_sweep()
+        now += 1
+
+    await daemon.run_idle_sweep()
+    assert len(provider.inputs) == 18
+    provider.content = '{"episode_summary":"ok","summary":"ok"}'
+    result = await daemon.consolidate_session(SK)
+    assert result["compacted"] and result["consolidated"]
+    assert daemon.status()["tracked_sessions"][SK.canonical] == 8
