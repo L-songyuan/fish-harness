@@ -30,6 +30,12 @@ def _is_valid_numeric_qq(user_id: str) -> bool:
     return s.isascii() and s.isdecimal() and int(s) > 0
 
 
+def _is_verified_owner(ctx: ToolContext, config: HarnessConfig) -> bool:
+    owner_qq = str(config.owner_qq or "").strip()
+    sender_id = str(ctx.sender_id or "").strip()
+    return ctx.sender_role == "owner" and bool(owner_qq) and sender_id == owner_qq
+
+
 def _validate_mention_user_ids(
     raw_mentions: Any,
     ctx: ToolContext,
@@ -41,18 +47,20 @@ def _validate_mention_user_ids(
     if ctx.session_key.is_private:
         return [], None
 
+    is_owner = _is_verified_owner(ctx, config)
+    sender_id = str(ctx.sender_id or "").strip()
+
     if raw_mentions is None:
         if default_to_sender:
-            uid = str(ctx.sender_id or "").strip()
             if (
-                _is_valid_numeric_qq(uid)
-                and uid != str(config.bot_qq or "").strip()
-                and uid != str(ctx.bot_qq or "").strip()
-                and not ctx.is_peer_bot_user(uid)
-                and not config.is_peer_bot(uid, ctx.session_key.chat_id)
-                and not config.is_peer_bot(uid)
+                _is_valid_numeric_qq(sender_id)
+                and sender_id != str(config.bot_qq or "").strip()
+                and sender_id != str(ctx.bot_qq or "").strip()
+                and not ctx.is_peer_bot_user(sender_id)
+                and not config.is_peer_bot(sender_id, ctx.session_key.chat_id)
+                and not config.is_peer_bot(sender_id)
             ):
-                return [uid], None
+                return [sender_id], None
         return [], None
 
     items = [raw_mentions] if isinstance(raw_mentions, (str, int)) else list(raw_mentions) if isinstance(raw_mentions, (list, tuple, set)) else None
@@ -76,22 +84,23 @@ def _validate_mention_user_ids(
             return [], "bot_self_mention_forbidden"
         if ctx.is_peer_bot_user(uid) or config.is_peer_bot(uid, group_id) or config.is_peer_bot(uid):
             return [], "peer_bot_mention_forbidden"
+        if not is_owner and uid != sender_id:
+            return [], "third_party_mention_forbidden"
         if uid not in seen:
             seen.add(uid)
             cleaned.append(uid)
             if len(cleaned) >= _MAX_MENTION_TARGETS:
                 break
 
-    if not cleaned and default_to_sender:
-        uid = str(ctx.sender_id or "").strip()
+    if not cleaned and default_to_sender and raw_mentions is None:
         if (
-            _is_valid_numeric_qq(uid)
-            and uid not in bot_qqs
-            and not ctx.is_peer_bot_user(uid)
-            and not config.is_peer_bot(uid, group_id)
-            and not config.is_peer_bot(uid)
+            _is_valid_numeric_qq(sender_id)
+            and sender_id not in bot_qqs
+            and not ctx.is_peer_bot_user(sender_id)
+            and not config.is_peer_bot(sender_id, group_id)
+            and not config.is_peer_bot(sender_id)
         ):
-            return [uid], None
+            return [sender_id], None
     return cleaned, None
 
 
@@ -187,6 +196,11 @@ def register_scheduler_tools(
             default_to_sender=True,
         )
         if mention_err is not None:
+            err_msg = (
+                "群聊中普通成员仅可@自己，不可代@其他群成员"
+                if mention_err == "third_party_mention_forbidden"
+                else "mention_user_ids 包含非法QQ号或禁止@的机器人账号"
+            )
             return ToolExecutionResult(
                 tool_call_id="",
                 name="schedule_task_create",
@@ -194,7 +208,7 @@ def register_scheduler_tools(
                     {
                         "ok": False,
                         "error": mention_err,
-                        "message": "mention_user_ids 包含非法QQ号或禁止@的机器人账号",
+                        "message": err_msg,
                     },
                     ensure_ascii=False,
                 ),
@@ -474,6 +488,21 @@ def register_scheduler_tools(
                 ),
                 is_error=True,
             )
+        if not _is_verified_owner(ctx, config) and existing.creator_user_id != str(ctx.sender_id or "").strip():
+            return ToolExecutionResult(
+                tool_call_id="",
+                name="schedule_task_update",
+                output=json.dumps(
+                    {
+                        "ok": False,
+                        "error": "task_owner_mismatch",
+                        "task_id": task_id,
+                        "message": "只能修改或取消自己创建的定时任务（群内主人可管理全部任务）",
+                    },
+                    ensure_ascii=False,
+                ),
+                is_error=True,
+            )
         if existing.status != "pending":
             return ToolExecutionResult(
                 tool_call_id="",
@@ -521,6 +550,11 @@ def register_scheduler_tools(
                 default_to_sender=True,
             )
             if mention_err is not None:
+                err_msg = (
+                    "群聊中普通成员仅可@自己，不可代@其他群成员"
+                    if mention_err == "third_party_mention_forbidden"
+                    else "mention_user_ids 包含非法QQ号或禁止@的机器人账号"
+                )
                 return ToolExecutionResult(
                     tool_call_id="",
                     name="schedule_task_update",
@@ -528,7 +562,7 @@ def register_scheduler_tools(
                         {
                             "ok": False,
                             "error": mention_err,
-                            "message": "mention_user_ids 包含非法QQ号或禁止@的机器人账号",
+                            "message": err_msg,
                         },
                         ensure_ascii=False,
                     ),
@@ -739,6 +773,21 @@ def register_scheduler_tools(
                         "error": "task_not_found",
                         "task_id": task_id,
                         "message": "当前会话中未找到该定时任务",
+                    },
+                    ensure_ascii=False,
+                ),
+                is_error=True,
+            )
+        if not _is_verified_owner(ctx, config) and existing.creator_user_id != str(ctx.sender_id or "").strip():
+            return ToolExecutionResult(
+                tool_call_id="",
+                name="schedule_task_cancel",
+                output=json.dumps(
+                    {
+                        "ok": False,
+                        "error": "task_owner_mismatch",
+                        "task_id": task_id,
+                        "message": "只能修改或取消自己创建的定时任务（群内主人可管理全部任务）",
                     },
                     ensure_ascii=False,
                 ),

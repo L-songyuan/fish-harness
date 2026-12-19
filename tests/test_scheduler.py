@@ -1454,3 +1454,166 @@ async def test_sandbox_dry_run_isolation_and_web_gui_api(tmp_path: Path) -> None
             assert app_st["scheduler"]["acl"]["allowed_user_ids"] == [OWNER_QQ]
     finally:
         await app.stop()
+
+
+@pytest.mark.asyncio
+async def test_group_human_creator_isolation_and_mention_guard(tmp_path: Path):
+    """Non-owner group members can manage only their own tasks and can only @ themselves."""
+    cfg = _make_config(
+        tmp_path,
+        scheduler_overrides={
+            "enabled": True,
+            "allow_owner_private": True,
+            "allow_owner_group": True,
+            "allow_human_private": False,
+            "allow_human_group": True,
+            "allowed_user_ids": [],
+        },
+    )
+    db = HarnessDB(cfg.db_path)
+    store = ScheduledTaskStore(db)
+    registry = build_default_tool_registry(
+        config=cfg,
+        db=db,
+        memory_engine=MemoryEngine(db),
+        emoji_store=EmojiStore(db, cfg.emoji_dir),
+        tool_result_store=ToolResultStore(db),
+        scheduler_store=store,
+    )
+    group_sk = SessionKey(chat_type="group", chat_id=GROUP_ID)
+
+    def _ctx(uid: str, role: str) -> ToolContext:
+        return ToolContext(
+            session_key=group_sk,
+            turn_id=f"turn_{uid}",
+            bot_qq=BOT_QQ,
+            owner_qq=OWNER_QQ,
+            peer_bot_ids={PEER_BOT_A},
+            sender_id=uid,
+            sender_name=f"User-{uid}",
+            sender_role=role,  # type: ignore[arg-type]
+        )
+
+    async def _call(name: str, args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
+        res = await registry.execute(
+            LLMToolCall(id=f"call_{name}", name=name, arguments=json.dumps(args, ensure_ascii=False)),
+            ctx,
+        )
+        data = json.loads(res.output)
+        assert (not res.is_error) == bool(data.get("ok"))
+        return data
+
+    ctx_a = _ctx(HUMAN_A, "human")
+    ctx_b = _ctx(HUMAN_B, "human")
+    ctx_owner = _ctx(OWNER_QQ, "owner")
+
+    # 1. HUMAN_A creates own task (default @ self) -> allowed.
+    created_a = await _call(
+        "schedule_task_create",
+        {"title": "A的提醒", "reminder_text": "记得开会", "delay_seconds": 300},
+        ctx_a,
+    )
+    assert created_a["ok"] is True
+    assert created_a["mention_user_ids"] == [HUMAN_A]
+    task_a_id = created_a["task_id"]
+
+    # 2. HUMAN_A can explicitly @ self or omit mentions via empty list.
+    updated_self = await _call(
+        "schedule_task_update",
+        {"task_id": task_a_id, "mention_user_ids": [HUMAN_A], "title": "A的新提醒"},
+        ctx_a,
+    )
+    assert updated_self["ok"] is True
+    assert updated_self["task"]["mention_user_ids"] == [HUMAN_A]
+    updated_empty = await _call(
+        "schedule_task_update",
+        {"task_id": task_a_id, "mention_user_ids": []},
+        ctx_a,
+    )
+    assert updated_empty["ok"] is True
+    assert updated_empty["task"]["mention_user_ids"] == []
+
+    # 3. HUMAN_A is blocked from @-mentioning OWNER_QQ or HUMAN_B on create and update.
+    for bad_target in (OWNER_QQ, HUMAN_B):
+        deny_create = await _call(
+            "schedule_task_create",
+            {
+                "title": "代@他人",
+                "reminder_text": "测试",
+                "delay_seconds": 300,
+                "mention_user_ids": [bad_target],
+            },
+            ctx_a,
+        )
+        assert deny_create["ok"] is False
+        assert deny_create["error"] == "third_party_mention_forbidden"
+
+        deny_update = await _call(
+            "schedule_task_update",
+            {"task_id": task_a_id, "mention_user_ids": [HUMAN_A, bad_target]},
+            ctx_a,
+        )
+        assert deny_update["ok"] is False
+        assert deny_update["error"] == "third_party_mention_forbidden"
+
+    # 4. HUMAN_B is blocked from updating or cancelling HUMAN_A's task.
+    deny_b_upd = await _call(
+        "schedule_task_update",
+        {"task_id": task_a_id, "title": "越权修改"},
+        ctx_b,
+    )
+    assert deny_b_upd["ok"] is False
+    assert deny_b_upd["error"] == "task_owner_mismatch"
+
+    deny_b_cancel = await _call(
+        "schedule_task_cancel",
+        {"task_id": task_a_id},
+        ctx_b,
+    )
+    assert deny_b_cancel["ok"] is False
+    assert deny_b_cancel["error"] == "task_owner_mismatch"
+
+    # 5. Verified owner can manage HUMAN_A's task and @ another human member.
+    owner_upd = await _call(
+        "schedule_task_update",
+        {"task_id": task_a_id, "mention_user_ids": [HUMAN_A, HUMAN_B]},
+        ctx_owner,
+    )
+    assert owner_upd["ok"] is True
+    assert owner_upd["task"]["mention_user_ids"] == [HUMAN_A, HUMAN_B]
+
+    owner_task = await _call(
+        "schedule_task_create",
+        {
+            "title": "主人提醒",
+            "reminder_text": "喊B起来",
+            "delay_seconds": 300,
+            "mention_user_ids": [HUMAN_B],
+        },
+        ctx_owner,
+    )
+    assert owner_task["ok"] is True
+    assert owner_task["mention_user_ids"] == [HUMAN_B]
+
+    # HUMAN_A cannot cancel owner's task.
+    deny_a_cancel_owner = await _call(
+        "schedule_task_cancel",
+        {"task_id": owner_task["task_id"]},
+        ctx_a,
+    )
+    assert deny_a_cancel_owner["ok"] is False
+    assert deny_a_cancel_owner["error"] == "task_owner_mismatch"
+
+    # Owner can cancel HUMAN_A's task, and HUMAN_A can cancel a task they own.
+    owner_cancel_a = await _call("schedule_task_cancel", {"task_id": task_a_id}, ctx_owner)
+    assert owner_cancel_a["ok"] is True
+    assert owner_cancel_a["status"] == "cancelled"
+
+    own_task_a2 = await _call(
+        "schedule_task_create",
+        {"title": "A的自建任务", "reminder_text": "喝水", "delay_seconds": 300},
+        ctx_a,
+    )
+    self_cancel = await _call("schedule_task_cancel", {"task_id": own_task_a2["task_id"]}, ctx_a)
+    assert self_cancel["ok"] is True
+    assert self_cancel["status"] == "cancelled"

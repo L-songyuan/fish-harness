@@ -114,10 +114,10 @@ source .venv/bin/activate
 pip install fish_harness-*.whl
 ```
 
-或者通过 Git 检出对应稳定版 Tag（例如 `v0.2.0`）：
+或者通过 Git 检出对应稳定版 Tag（例如 `v0.3.0`）：
 
 ```bash
-git clone --branch v0.2.0 https://github.com/bianwuqiong/fish-harness.git
+git clone --branch v0.3.0 https://github.com/bianwuqiong/fish-harness.git
 cd fish-harness
 
 python -m venv .venv
@@ -245,13 +245,13 @@ FishHarness 自带零外部前端构建依赖的深色实时控制台（默认�
 
 | 标签页 | 核心功能 |
 | --- | --- |
-| **Dashboard** | 实时在线状态、OneBot 连接与账号一致性锁、并发槽位与 `429` 冷却遥测、KV-Cache 命中率 / TTFT / 每轮 LLM 调用均值趋势图、Shadow/Live 一键切换 |
+| **Dashboard** | 实时在线状态、OneBot 连接与账号一致性锁、并发槽位与 `429` 冷却遥测、待触发定时任务数角标、KV-Cache 命中率 / TTFT / 每轮 LLM 调用均值趋势图、Shadow/Live 一键切换 |
 | **Traces** | 基于 **SSE (`/api/traces/stream`)** 实时推送每轮 `TurnTrace`，可展开查看完整 `reasoning_content` 思维链、并行工具入参与耗时、气泡预览与送达回执 |
 | **Memory** | 管理三层记忆：L1 精准置顶规则（`pinned_facts` 增删改）、L2/L3 混合检索记忆条目（FTS5 + NumPy Cosine）、人物画像与别名、Episode 摘要及手动触发 Sleep-Time |
 | **Emojis** | 表情包画廊预览，支持内容指纹去重、一键注册/取消注册/禁用表情 |
 | **Sandbox** | **强制 Dry-Run 演练沙盒（永远不向真实 QQ 发消息）**：自由切换私聊/群聊、模拟主人/群友/同群其他机器人身份、引用消息、上传图片验证多模态与工具链 |
 | **Insights（改进洞察）** | **零 LLM 成本自动化诊断面板**：健康总评（0–100 / A–D 分级）、8 阶段耗时瀑布图（p50/p95）、Pre-Gate 门控漏斗、KV-Cache 断崖归因（点击 `trace_id` 直达 Traces）、工具健康与并行度、P0/P1/P2 优化建议与一键导出脱敏回归集（`.json`） |
-| **System** | 版本与更新卡片（支持一键检查更新）、脱敏配置视图（`/api/config`）、OneBot 心跳与重连诊断、Sleep-Time 守护进程状态及手动触发按钮 |
+| **System** | 版本与更新卡片（支持一键检查更新）、定时任务管理与沙盒试触发（Dry-Run）卡片、脱敏配置视图（`/api/config`）、OneBot 心跳与重连诊断、Sleep-Time 守护进程状态及手动触发按钮 |
 
 ---
 
@@ -384,6 +384,30 @@ FishHarness 内置**100% 零打扰、纯拉取（Pull-Based）、零遥测**的 
   update_check_repo = "bianwuqiong/fish-harness"
   ```
 - **官方发布通道与订阅推荐**：你可以在 [GitHub Releases](https://github.com/bianwuqiong/fish-harness/releases) 下载包含 `.whl` / `.tar.gz` 与 `SHA256SUMS.txt` 的正式发布包，在 [Discussions 公告区](https://github.com/bianwuqiong/fish-harness/discussions/categories/announcements) 浏览版本公告与讨论，并点击本仓库右上角 **Watch → Custom → Releases** 接收 GitHub 原生新版本通知。
+
+---
+
+## 定时任务与主动提醒
+
+FishHarness 内置**单脑原生、SQLite 持久化、默认拒绝（Fail-Closed）**的定时任务与主动提醒系统，让机器人能在指定时间以自然人设主动发出提醒，并支持群聊必 `@` 目标账号：
+
+- **持久化与多周期支持**：任务存储在 SQLite `scheduled_tasks` 表中（重启不丢失），支持单次（`once`）、每日（`daily`）、每周指定星期（`weekly`）与固定间隔（`interval`），支持绝对时间或相对延迟。
+- **4 个静态冻结工具（KV-Cache 零回退）**：`schedule_task_create`、`schedule_task_list`、`schedule_task_update`、`schedule_task_cancel` 静态注册在冻结的 `ToolRegistry` 中；`<turn_context>` 自动附带本地时间与中文星期，帮助模型准确解析“明天早上”“下周一”等口语表达。
+- **事件驱动守护协程 `SchedulerDaemon`**：创建/修改/取消立即唤醒，原子事务抢占防重触发，启动自动恢复异常 `firing` 状态，支持漏触发宽限期（`misfire_grace_seconds`）。
+- **单脑主动唤醒 + 群聊强制 `@` + 失败兜底**：到点后经 `<scheduled_task_trigger>` 串行唤醒主模型生成贴合人设与上下文的提醒；群聊任务由宿主层强制确保首条气泡携带目标 `at_user_ids`（严禁 `@` 同群其他机器人，且默认不折叠为转发卡片以免吞掉 `@` 提醒）；若到点时模型异常超时，自动发送确定性文本兜底（`⏰ 定时提醒：...`）。
+- **沙盒安全隔离**：Sandbox 或 Dry-Run 会话创建的任务自动标记 `dry_run_only = true`，后台守护进程绝不会自动将其发送到真实 QQ，但可在 Web GUI「系统与配置 → 定时任务」中安全执行**沙盒试触发（Dry-Run）**。
+- **严格权限控制与多人防滥用**：支持按角色与会话维度独立开关，并在工具执行、Web GUI 接口与到期投递三处强制校验。**群聊中普通成员仅可管理自己创建的任务，且只能 `@` 自己（禁止代 `@` 主人或其他群成员）**；群内经校验的主人可管理本群全部任务并指定任意合法真人 `@` 目标。
+
+```toml
+[scheduler]
+enabled = true
+timezone_offset_hours = 8.0
+allow_owner_private = true   # 默认仅开放主人私聊
+allow_owner_group = false    # 按需开启：允许主人在群聊创建定时提醒
+allow_human_private = false  # 按需开启：允许其他真人私聊创建提醒
+allow_human_group = false    # 按需开启：允许群内普通成员创建提醒（仅限管理自己任务、仅可@自己）
+allowed_user_ids = []        # 非空时仅允许白名单内的 QQ 号使用
+```
 
 ---
 

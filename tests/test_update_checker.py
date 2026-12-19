@@ -33,7 +33,7 @@ from fish_harness.update_checker import (
 def test_version_sync_between_pyproject_and_package():
     pyproject = Path(__file__).resolve().parents[1] / "pyproject.toml"
     meta = tomllib.loads(pyproject.read_text(encoding="utf-8"))
-    assert meta["project"]["version"] == "0.2.0"
+    assert meta["project"]["version"] == "0.3.0"
     assert fish_harness.__version__ == meta["project"]["version"]
 
 
@@ -364,7 +364,7 @@ async def test_gui_update_endpoints_banner_and_secret_scrubbing(tmp_path: Path):
         r_st = await client.get("/api/status")
         assert r_st.status_code == 200
         st_data = r_st.json()
-        assert st_data["version"] == "0.2.0"
+        assert st_data["version"] == "0.3.0"
         assert st_data["update"]["update_available"] is True
         assert st_data["update"]["latest_version"] == "0.2.3"
         assert st_data["update"]["dismissed"] is False
@@ -385,7 +385,7 @@ async def test_gui_update_endpoints_banner_and_secret_scrubbing(tmp_path: Path):
         st_plain = (await client.get("/api/status")).json()
         assert st_plain["update"] is None
         upd_plain = (await client.get("/api/update")).json()
-        assert upd_plain["current_version"] == "0.2.0"
+        assert upd_plain["current_version"] == "0.3.0"
         assert upd_plain["update_available"] is False
 
 
@@ -401,9 +401,9 @@ def test_cli_check_update_json_and_text(tmp_path: Path, monkeypatch, capsys):
             200,
             headers={"ETag": '"etag-cli"'},
             json={
-                "tag_name": "v0.2.4",
-                "name": "v0.2.4 — CLI Test Release",
-                "html_url": "https://github.com/bianwuqiong/fish-harness/releases/tag/v0.2.4",
+                "tag_name": "v0.3.4",
+                "name": "v0.3.4 — CLI Test Release",
+                "html_url": "https://github.com/bianwuqiong/fish-harness/releases/tag/v0.3.4",
                 "body": "- Feature A\n- Fix B",
                 "published_at": "2026-12-23T09:00:00Z",
                 "draft": False,
@@ -422,8 +422,8 @@ def test_cli_check_update_json_and_text(tmp_path: Path, monkeypatch, capsys):
     rc = cli_main(["check-update", "--config", str(cfg_path), "--json"])
     assert rc == 0
     out_json = json.loads(capsys.readouterr().out)
-    assert out_json["current_version"] == "0.2.0"
-    assert out_json["latest_version"] == "0.2.4"
+    assert out_json["current_version"] == "0.3.0"
+    assert out_json["latest_version"] == "0.3.4"
     assert out_json["update_available"] is True
     assert out_json["upgrade_command_git"] == UPGRADE_COMMAND_GIT
     assert out_json["upgrade_command_docker"] == "git pull && docker compose up -d --build"
@@ -432,9 +432,9 @@ def test_cli_check_update_json_and_text(tmp_path: Path, monkeypatch, capsys):
     rc2 = cli_main(["check-update", "--config", str(cfg_path)])
     assert rc2 == 0
     out_text = capsys.readouterr().out
-    assert "v0.2.0" in out_text
-    assert "v0.2.4" in out_text
-    assert "https://github.com/bianwuqiong/fish-harness/releases/tag/v0.2.4" in out_text
+    assert "v0.3.0" in out_text
+    assert "v0.3.4" in out_text
+    assert "https://github.com/bianwuqiong/fish-harness/releases/tag/v0.3.4" in out_text
     assert UPGRADE_COMMAND_GIT in out_text
     assert UPGRADE_COMMAND_DOCKER in out_text
 

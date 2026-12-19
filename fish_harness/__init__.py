@@ -49,7 +49,7 @@ from fish_harness.types import (
     strip_internal_tags,
 )
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 from fish_harness.update_checker import UpdateChecker, UpdateStatus
 

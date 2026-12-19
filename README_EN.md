@@ -112,10 +112,10 @@ source .venv/bin/activate
 pip install fish_harness-*.whl
 ```
 
-Or check out a specific release tag via Git (for example `v0.2.0`):
+Or check out a specific release tag via Git (for example `v0.3.0`):
 
 ```bash
-git clone --branch v0.2.0 https://github.com/bianwuqiong/fish-harness.git
+git clone --branch v0.3.0 https://github.com/bianwuqiong/fish-harness.git
 cd fish-harness
 
 python -m venv .venv
@@ -243,13 +243,13 @@ FishHarness ships a dark-mode real-time console with zero external frontend buil
 
 | Tab | Core Capabilities |
 | --- | --- |
-| **Dashboard** | Live online status, OneBot connection & account-consistency lock, concurrency slots & `429` cooldown telemetry, KV-Cache hit rate / TTFT / average LLM calls per turn charts, and one-click Shadow/Live toggle |
+| **Dashboard** | Live online status, OneBot connection & account-consistency lock, concurrency slots & `429` cooldown telemetry, pending scheduled task count badge, KV-Cache hit rate / TTFT / average LLM calls per turn charts, and one-click Shadow/Live toggle |
 | **Traces** | Real-time per-turn `TurnTrace` stream via **SSE (`/api/traces/stream`)** with expandable full `reasoning_content` chains, parallel tool arguments & durations, bubble previews, and delivery receipts |
 | **Memory** | Manage 3-tier memory: L1 precision pinned rules (`pinned_facts` CRUD), L2/L3 hybrid search entries (FTS5 + NumPy Cosine), person profiles & aliases, Episode summaries, and manual Sleep-Time trigger |
 | **Emojis** | Sticker/emoji gallery preview with perceptual/content fingerprint deduplication and one-click register / unregister / disable controls |
 | **Sandbox** | **Guaranteed dry-run simulator (never sends real QQ messages)**: switch freely between private and group chats, impersonate owner / member / peer-bot identities, quote messages, and upload images to test multimodal & tool chains |
 | **Insights** | **Zero-LLM automated diagnostics dashboard**: 0–100 / A–D health grade, 8-stage latency waterfall (p50/p95), Pre-Gate funnel, KV-Cache cliff attribution (click `trace_id` to jump directly to Traces), tool health & concurrency stats, prioritized P0/P1/P2 recommendations, and one-click anonymized regression export (`.json`) |
-| **System** | Version & update card (one-click manual check), redacted config viewer (`/api/config`), OneBot heartbeat & reconnect diagnostics, and Sleep-Time daemon status & manual trigger |
+| **System** | Version & update card (one-click manual check), Scheduled Tasks management & dry-run test card, redacted config viewer (`/api/config`), OneBot heartbeat & reconnect diagnostics, and Sleep-Time daemon status & manual trigger |
 
 ---
 
@@ -382,6 +382,30 @@ FishHarness includes a **100% non-intrusive, pull-based, zero-telemetry** GitHub
   update_check_repo = "bianwuqiong/fish-harness"
   ```
 - **Official Release Channels & Subscriptions**: Download official release packages (`.whl`, `.tar.gz`, and `SHA256SUMS.txt`) from [GitHub Releases](https://github.com/bianwuqiong/fish-harness/releases), browse release notes and discussions in [GitHub Discussions Announcements](https://github.com/bianwuqiong/fish-harness/discussions/categories/announcements), and click **Watch → Custom → Releases** at the top right of the repository for native GitHub release notifications.
+
+---
+
+## Scheduled Tasks & Proactive Reminders
+
+FishHarness includes a **single-brain, SQLite-persistent, fail-closed** scheduled tasks and reminders subsystem so your bot can proactively send natural, persona-consistent reminders at the requested time—and deterministically `@`-mention target users in group chats:
+
+- **Persistent & Multi-Schedule**: Stored in the SQLite `scheduled_tasks` table (survives restarts) with support for one-shot (`once`), daily (`daily`), weekly on specified weekdays (`weekly`), and fixed-interval (`interval`) schedules using either absolute timestamps or relative delays.
+- **4 Static Frozen Tools (Zero KV-Cache Regression)**: `schedule_task_create`, `schedule_task_list`, `schedule_task_update`, and `schedule_task_cancel` are registered statically in the frozen `ToolRegistry`. `<turn_context>` includes local time and weekday so expressions like "tomorrow morning" or "next Monday" resolve accurately.
+- **Event-Driven `SchedulerDaemon`**: Wakes immediately on task create/update/cancel, uses atomic DB claims to prevent double-firing, recovers stuck `firing` tasks on startup, and honors `misfire_grace_seconds`.
+- **Single-Brain Wake-Up + Guaranteed Group `@`-Mentions + Fallback**: Triggers wake the primary LLM via `<scheduled_task_trigger>` through the session actor queue. For group reminders, the host layer guarantees the first deliverable bubble includes all valid target `at_user_ids` (strictly blocking peer bots and skipping auto-forward collapse so `@` pings are never swallowed). If the LLM errors or times out, a deterministic text fallback (`⏰ 定时提醒：...`) is delivered automatically so critical reminders are never silently dropped.
+- **Sandbox Dry-Run Isolation**: Tasks created in Sandbox or Dry-Run mode are automatically stamped `dry_run_only = true` and are never dispatched to real QQ by the background daemon, while remaining safely testable via **Dry-Run Trigger** in **System → Scheduled Tasks**.
+- **Fail-Closed ACLs & Multi-User Group Safety**: Independent scope switches are enforced at tool execution, Web GUI APIs, and pre-delivery checks. **In group chats, non-owner members can only update or cancel tasks they created and can only `@`-mention themselves (third-party `@` mentions are rejected)**; the verified owner can manage all tasks in the group and target any valid non-bot human.
+
+```toml
+[scheduler]
+enabled = true
+timezone_offset_hours = 8.0
+allow_owner_private = true   # Default: owner private chat only
+allow_owner_group = false    # Opt-in: allow owner to schedule reminders in groups
+allow_human_private = false  # Opt-in: allow non-owner humans in private chat
+allow_human_group = false    # Opt-in: allow group members (own tasks & self-@ only)
+allowed_user_ids = []        # Optional allowlist of QQ IDs (empty = all allowed by scope flags)
+```
 
 ---
 
