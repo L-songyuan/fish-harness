@@ -400,6 +400,15 @@ def register_action_tools(
                     known_msg_ids.add(s_mid)
         eff_telemetry = telemetry or ctx.extra.get("telemetry")
 
+        trigger_reason = str(ctx.extra.get("trigger_reason") or "").strip()
+        suppress_ambient_at = ctx.session_key.is_group and trigger_reason in (
+            "ambient_human_group",
+            "human_group_photo",
+        )
+        seen_turn_at_uids: set[str] = set()
+        suppressed_ambient_at_uids: list[str] = []
+        deduped_at_uids: list[str] = []
+
         validated: list[BubbleSpec] = []
         deduped_delivered_image = False
         dropped_quote_msg_ids: list[str] = []
@@ -446,6 +455,16 @@ def register_action_tools(
                     )
                 if suid == ctx.bot_qq:
                     continue
+                if ctx.session_key.is_private:
+                    continue
+                if suppress_ambient_at:
+                    if suid not in suppressed_ambient_at_uids:
+                        suppressed_ambient_at_uids.append(suid)
+                    continue
+                if suid in seen_turn_at_uids:
+                    if suid not in deduped_at_uids:
+                        deduped_at_uids.append(suid)
+                    continue
                 if suid not in at_ids:
                     at_ids.append(suid)
 
@@ -486,6 +505,8 @@ def register_action_tools(
 
             if not clean_text and not emoji_id and not image_path:
                 continue
+
+            seen_turn_at_uids.update(at_ids)
 
             b_as_forward = bool(item.get("as_forward", False)) or top_as_forward
             raw_b_title = strip_internal_tags(str(item.get("forward_title") or "")).strip()[:60] or None
@@ -546,6 +567,11 @@ def register_action_tools(
         }
         if dropped_quote_msg_ids:
             out_dict["dropped_quote_msg_ids"] = dropped_quote_msg_ids
+        if suppressed_ambient_at_uids:
+            out_dict["suppressed_ambient_at_user_ids"] = suppressed_ambient_at_uids
+            out_dict["at_note"] = "日常群聊旁听插话无需@人，已自动省略 at_user_ids；仅定时提醒或确需强提醒时才使用。"
+        if deduped_at_uids:
+            out_dict["deduped_at_user_ids"] = deduped_at_uids
         return ToolExecutionResult(
             tool_call_id="",
             name="emit_reply",
@@ -584,7 +610,7 @@ def register_action_tools(
                                 "at_user_ids": {
                                     "type": "array",
                                     "items": {"type": "string"},
-                                    "description": "可选：需要@的真人QQ号列表",
+                                    "description": "可选：仅在定时提醒、跨话题点名或确需强提醒时填写需要@的真人QQ号列表；日常群聊接话默认留空（优先直接称呼或用 quote_msg_id 引用），私聊自动忽略，同轮多气泡中同一账号最多只在首次出现时保留@",
                                 },
                                 "emoji_id": {"type": "string", "description": "可选：附带发送的表情包ID"},
                                 "image_path": {

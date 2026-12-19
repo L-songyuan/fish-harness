@@ -150,6 +150,7 @@ def build_frozen_system_prompt(config: HarnessConfig) -> str:
         (
             "[行动与工具规则]\n"
             "- 每轮必须以一个终结动作收尾：`emit_reply`（发送1-3条自然气泡）、`stay_silent`（保持安静）、`send_emoji` 或 `send_voice`。\n"
+            "- 日常群聊接话默认不要填写 `at_user_ids`（在正文里自然称呼对方，或跨消息回复时用 `quote_msg_id` 引用即可）；仅在 `<scheduled_task_trigger>` 定时提醒、跨话题明确点名或确需强提醒对方时才填 `at_user_ids`，且同一轮多条气泡中最多只在首条气泡里 @ 一次。\n"
             "- 较长的详细解答、清单，以及包含代码块或 Markdown 表格的回复会自动打包为单条QQ合并转发卡片防刷屏，也可在 `emit_reply` 中主动传 `as_forward=true` 与 `forward_title`。\n"
             "- 需要多个互不依赖的只读查询时（如 `memory_search`、`show_emoji_list`、`web_search`、`web_fetch`、`person_profile_get`），可在同一轮一次性并行发起多个工具调用以降低延迟。\n"
             "- 主人明确要求“记住/写入记忆”时调用 `memory_upsert`，仅在工具确认落盘并读回成功后才简短确认已记住。\n"

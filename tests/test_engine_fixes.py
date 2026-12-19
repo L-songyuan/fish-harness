@@ -889,3 +889,124 @@ async def test_ambient_stay_silent_refunds_speaking_budget_and_default_limit_is_
         assert d4.action == "passive_buffer" and d4.reason == "ambient_rate_limited"
     finally:
         await actor.close()
+
+
+@pytest.mark.asyncio
+async def test_emit_reply_at_mention_restraint_and_dedup(tmp_path: Path) -> None:
+    """Suppress gratuitous ambient/private @-mentions, dedup across bubbles, and keep Contract C2."""
+    from fish_harness.engine.surface import build_frozen_system_prompt
+
+    cfg = _make_cfg(tmp_path)
+    p1 = build_frozen_system_prompt(cfg)
+    p2 = build_frozen_system_prompt(cfg)
+    assert p1 == p2
+    assert "日常群聊接话默认不要填写 `at_user_ids`" in p1
+
+    reg = _build_registry(cfg)
+    group_sk = SessionKey(chat_type="group", chat_id=GROUP_ID)
+    priv_sk = SessionKey(chat_type="private", chat_id=OWNER_QQ)
+
+    async def _emit(
+        sk: SessionKey,
+        bubbles: list[dict[str, Any]],
+        *,
+        trigger_reason: str = "",
+    ) -> ToolExecutionResult:
+        extra: dict[str, Any] = {}
+        if trigger_reason:
+            extra["trigger_reason"] = trigger_reason
+        ctx = ToolContext(
+            session_key=sk,
+            turn_id="t_at_test",
+            owner_qq=OWNER_QQ,
+            bot_qq=BOT_QQ,
+            peer_bot_ids={PEER_BOT_QQ},
+            extra=extra,
+        )
+        return await reg.execute(
+            LLMToolCall(
+                id="call_emit_at",
+                name="emit_reply",
+                arguments=json.dumps({"bubbles": bubbles}, ensure_ascii=False),
+            ),
+            ctx,
+        )
+
+    # 1. Cross-bubble dedup keeps @ only on the first surviving bubble.
+    r_dedup = await _emit(
+        group_sk,
+        [
+            {"text": "第一条提醒", "at_user_ids": [OWNER_QQ]},
+            {"text": "第二条补充", "at_user_ids": [OWNER_QQ, HUMAN_A]},
+            {"text": "第三条尾巴", "at_user_ids": [HUMAN_A]},
+        ],
+        trigger_reason="at_bot",
+    )
+    assert not r_dedup.is_error
+    d_dedup = json.loads(r_dedup.output)
+    assert d_dedup["deduped_at_user_ids"] == [OWNER_QQ, HUMAN_A]
+    assert [b["at_user_ids"] for b in r_dedup.payload["bubbles"]] == [
+        [OWNER_QQ],
+        [HUMAN_A],
+        [],
+    ]
+
+    # 2. If bubble 0 is empty after internal tag stripping and dropped, bubble 1 retains the @.
+    r_drop0 = await _emit(
+        group_sk,
+        [
+            {"text": "<event></event>", "at_user_ids": [OWNER_QQ]},
+            {"text": "实际回复", "at_user_ids": [OWNER_QQ]},
+        ],
+        trigger_reason="at_bot",
+    )
+    assert not r_drop0.is_error
+    assert len(r_drop0.payload["bubbles"]) == 1
+    assert r_drop0.payload["bubbles"][0]["at_user_ids"] == [OWNER_QQ]
+
+    # 3. Ambient group triggers suppress non-peer-bot at_user_ids cleanly while keeping text.
+    for trig in ("ambient_human_group", "human_group_photo"):
+        r_amb = await _emit(
+            group_sk,
+            [{"text": "顺便接个话", "at_user_ids": [OWNER_QQ, OWNER_QQ, HUMAN_A]}],
+            trigger_reason=trig,
+        )
+        assert not r_amb.is_error
+        d_amb = json.loads(r_amb.output)
+        assert d_amb["suppressed_ambient_at_user_ids"] == [OWNER_QQ, HUMAN_A]
+        assert "at_note" in d_amb
+        assert r_amb.payload["bubbles"][0]["at_user_ids"] == []
+        assert r_amb.payload["bubbles"][0]["text"] == "顺便接个话"
+
+    # 4. Direct / scheduled / unset triggers preserve valid human at_user_ids.
+    for trig in ("at_bot", "reply_to_bot", "name_mentioned", "scheduled_task", ""):
+        r_keep = await _emit(
+            group_sk,
+            [{"text": "直接提醒你", "at_user_ids": [OWNER_QQ]}],
+            trigger_reason=trig,
+        )
+        assert not r_keep.is_error
+        assert r_keep.payload["bubbles"][0]["at_user_ids"] == [OWNER_QQ]
+
+    # 5. Private chat strips non-peer-bot at_user_ids silently.
+    r_priv = await _emit(
+        priv_sk,
+        [{"text": "私聊不用@", "at_user_ids": [OWNER_QQ]}],
+        trigger_reason="private_chat",
+    )
+    assert not r_priv.is_error
+    assert r_priv.payload["bubbles"][0]["at_user_ids"] == []
+
+    # 6. Contract C2 preserved: confirmed peer bot is ALWAYS rejected even in ambient/private turns.
+    for sk, trig in (
+        (group_sk, "ambient_human_group"),
+        (group_sk, "human_group_photo"),
+        (priv_sk, "private_chat"),
+    ):
+        r_peer = await _emit(
+            sk,
+            [{"text": "不应放行", "at_user_ids": [PEER_BOT_QQ]}],
+            trigger_reason=trig,
+        )
+        assert r_peer.is_error
+        assert json.loads(r_peer.output)["error"] == "peer_bot_target_forbidden"
