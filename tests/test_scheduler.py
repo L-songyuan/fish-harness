@@ -7,6 +7,7 @@ import json
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Sequence
 
 import httpx
@@ -1650,6 +1651,7 @@ async def test_preview_preserves_real_task_history_and_permissions(tmp_path):
         stack["config"].scheduler.allow_owner_group = False
         denied = await daemon.trigger_task_now(task.task_id, dry_run_override=True)
         assert denied["status"] == "revoked"
+        assert denied["task_id"] == task.task_id
         assert store.get_task(task.task_id) == task and len(provider.calls) == 1
 
         stack["config"].scheduler.allow_owner_group = True
@@ -1719,6 +1721,76 @@ async def test_silent_reminder_does_not_count_as_delivered(tmp_path):
         assert result["error"] == "no_delivery_receipt:stay_silent"
         assert result["task"].status == "failed" and result["task"].fire_count == 0
         assert stack["daemon"].status()["fires_succeeded"] == 0
+    finally:
+        await stack["session_manager"].close_all()
+        stack["db"].close()
+
+
+@pytest.mark.asyncio
+async def test_preview_exception_is_safe_and_delay_overrides_are_isolated(tmp_path, monkeypatch):
+    stack = _build_engine_stack(
+        tmp_path, _ScriptedProvider([]), scheduler_overrides={"fallback_on_llm_error": False},
+    )
+    store, daemon = stack["sched_store"], stack["daemon"]
+    cfg = stack["config"]
+    cfg.engine.bubble_delay_min_s, cfg.engine.bubble_delay_max_s = 1.0, 2.0
+    seen = []
+
+    async def fail_preview(self, task, **kwargs):
+        seen.append((self.config.bubble_delay_min_s, self.config.bubble_delay_max_s))
+        raise RuntimeError("sensitive provider detail")
+
+    monkeypatch.setattr(SessionManager, "run_scheduled_task", fail_preview)
+    try:
+        task = store.create_task(
+            session_key=f"private:{OWNER_QQ}", creator_user_id=OWNER_QQ,
+            title="提醒", reminder_text="喝水", due_at=time.time() + 60,
+        )
+        result = await daemon.trigger_task_now(task.task_id, dry_run_override=True)
+        assert result["ok"] is False and result["status"] == "preview_failed"
+        assert result["dry_run"] is True and result["task_id"] == task.task_id
+        assert result["error"] and "sensitive provider detail" not in str(result)
+        assert seen == [(0.0, 0.0)]
+        assert (cfg.bubble_delay_min_s, cfg.bubble_delay_max_s) == (1.0, 2.0)
+        assert store.get_task(task.task_id) == task
+        assert daemon.status()["fires_failed"] == 0
+    finally:
+        await stack["session_manager"].close_all()
+        stack["db"].close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["exception", "turn_error", "delivery_failed"])
+async def test_cancel_at_failure_writeback_suppresses_failure(tmp_path, monkeypatch, failure):
+    stack = _build_engine_stack(tmp_path, _ScriptedProvider([]))
+    store, daemon = stack["sched_store"], stack["daemon"]
+    mark_failed = store.mark_fire_failed
+
+    def cancel_then_fail(task_id, **kwargs):
+        store.cancel_task(task_id)
+        return mark_failed(task_id, **kwargs)
+
+    async def fail_task(task, **kwargs):
+        if failure == "exception":
+            raise RuntimeError("failed")
+        return SimpleNamespace(
+            action_taken="error" if failure == "turn_error" else "stay_silent",
+            bubbles=[],
+            trace=SimpleNamespace(trace_id="test", error="failed", bubbles_delivered=[], shadow_mode=True),
+        )
+
+    monkeypatch.setattr(store, "mark_fire_failed", cancel_then_fail)
+    monkeypatch.setattr(stack["session_manager"], "run_scheduled_task", fail_task)
+    try:
+        task = store.create_task(
+            session_key=f"private:{OWNER_QQ}", creator_user_id=OWNER_QQ,
+            title="提醒", reminder_text="喝水", due_at=time.time() + 60,
+        )
+        before = daemon.status()
+        result = await daemon.trigger_task_now(task.task_id)
+        assert result["status"] == result["task"].status == "cancelled"
+        assert daemon.status()["fires_failed"] == 0
+        assert daemon.status()["last_error"] == before["last_error"]
     finally:
         await stack["session_manager"].close_all()
         stack["db"].close()

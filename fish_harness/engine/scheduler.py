@@ -324,9 +324,14 @@ class SchedulerDaemon:
 
         allowed, reason = is_task_delivery_authorized(task, self.config)
         if not allowed:
-            return {"ok": False, "status": "revoked", "reason": reason, "task": task, "dry_run": True}
+            return {
+                "ok": False, "status": "revoked", "reason": reason,
+                "task_id": task.task_id, "task": task, "dry_run": True,
+            }
 
-        cfg = self.config.with_overrides(outbound_enabled=False)
+        cfg = self.config.with_overrides(
+            outbound_enabled=False, bubble_delay_min_s=0.0, bubble_delay_max_s=0.0,
+        )
         source = self.session_manager.agent_loop
         actions = ToolRegistry()
         register_action_tools(actions, config=cfg)
@@ -343,6 +348,12 @@ class SchedulerDaemon:
         preview = SessionManager(cfg, AgentLoop(cfg, provider, registry.freeze()))
         try:
             outcome = await preview.run_scheduled_task(task, dry_run_override=True)
+        except Exception:
+            # Provider exceptions can contain credentials or request payloads.
+            return {
+                "ok": False, "status": "preview_failed", "error": "preview_execution_failed",
+                "task_id": task.task_id, "task": task, "dry_run": True,
+            }
         finally:
             await preview.close_all()
         trace = outcome.trace
@@ -457,13 +468,15 @@ class SchedulerDaemon:
                 return cancelled()
             duration_ms = (time.perf_counter() - t0) * 1000.0
             err_msg = f"{type(exc).__name__}: {exc}"
-            self._last_error = err_msg
-            self._fires_failed += 1
             updated = self.store.mark_fire_failed(
                 task.task_id,
                 error=err_msg,
                 failed_at=self._clock_fn(),
             )
+            if updated is None or updated.status == "cancelled":
+                return cancelled()
+            self._last_error = err_msg
+            self._fires_failed += 1
             self._record_telemetry(
                 task,
                 status="failed",
@@ -498,14 +511,16 @@ class SchedulerDaemon:
 
         if outcome.action_taken == "error" and not outcome.bubbles:
             err_msg = str(outcome.trace.error or "turn_error")
-            self._last_error = err_msg
-            self._fires_failed += 1
             updated = self.store.mark_fire_failed(
                 task.task_id,
                 error=err_msg,
                 trace_id=outcome.trace.trace_id,
                 failed_at=self._clock_fn(),
             )
+            if updated is None or updated.status == "cancelled":
+                return cancelled()
+            self._last_error = err_msg
+            self._fires_failed += 1
             self._record_telemetry(
                 task,
                 status="failed",
@@ -540,14 +555,16 @@ class SchedulerDaemon:
                 (str(r.get("error") or r.get("status")) for r in receipts if isinstance(r, dict)),
                 "no_delivery_receipt:" + (outcome.action_taken or "unknown"),
             )
-            self._last_error = first_err
-            self._fires_failed += 1
             updated = self.store.mark_fire_failed(
                 task.task_id,
                 error=first_err,
                 trace_id=outcome.trace.trace_id,
                 failed_at=self._clock_fn(),
             )
+            if updated is None or updated.status == "cancelled":
+                return cancelled()
+            self._last_error = first_err
+            self._fires_failed += 1
             self._record_telemetry(
                 task,
                 status="delivery_failed",

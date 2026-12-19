@@ -1767,6 +1767,7 @@
               <select class="select" id="sys-sched-filter" onchange="loadScheduledTasks()" style="padding:5px 8px;font-size:12px;">
                 <option value="">全部状态</option>
                 <option value="pending">待触发 (pending)</option>
+                <option value="firing">执行中 (firing)</option>
                 <option value="completed">已完成 (completed)</option>
                 <option value="cancelled">已取消 (cancelled)</option>
                 <option value="failed">失败 (failed)</option>
@@ -3638,10 +3639,13 @@
         const mentions = Array.isArray(t.mention_user_ids) && t.mention_user_ids.length
           ? `<div class="flex" style="margin-top:4px;gap:4px;">${t.mention_user_ids.map(u => `<span class="badge badge-violet">@${esc(u)}</span>`).join('')}</div>`
           : '';
-        const actionsHtml = t.status === 'pending'
+        const preview = t.status === 'pending'
+          ? `<button class="btn btn-primary btn-sm" type="button" data-id="${esc(t.task_id)}" onclick="triggerScheduledTaskDryRun(this.dataset.id)">沙盒试触发 (Dry-Run)</button>`
+          : '';
+        const actionsHtml = t.status === 'pending' || t.status === 'firing'
           ? `<div class="flex" style="gap:6px;">
-               <button class="btn btn-primary btn-sm" type="button" onclick="triggerScheduledTaskDryRun('${esc(t.task_id)}')">沙盒试触发 (Dry-Run)</button>
-               <button class="btn btn-danger btn-sm" type="button" onclick="cancelScheduledTask('${esc(t.task_id)}')">取消</button>
+               ${preview}
+               <button class="btn btn-danger btn-sm" type="button" data-id="${esc(t.task_id)}" onclick="cancelScheduledTask(this.dataset.id)">取消</button>
              </div>`
           : (t.last_trace_id
               ? `<button class="trace-link" type="button" onclick="jumpToTrace('${esc(t.last_trace_id)}', '${esc(t.session_key || '')}')">${esc(t.last_trace_id)}</button>`

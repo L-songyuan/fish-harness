@@ -1982,7 +1982,7 @@ def create_gui_app(
 
         cancelled = store.cancel_task(task_id)
         if not cancelled:
-            raise HTTPException(status_code=404, detail="Scheduled task not found or not pending")
+            raise HTTPException(status_code=404, detail="Scheduled task not found or no longer cancellable")
 
         daemon = _scheduled_daemon()
         if daemon is not None and hasattr(daemon, "wake"):
