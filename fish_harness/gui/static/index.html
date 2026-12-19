@@ -2403,6 +2403,8 @@
         html += `<div class="chat-bubble-silent">已拦截纯文本回复（${esc(reasons[t.fallback_block_reason] || '未知原因')}）</div>`;
       } else if (t.action_taken === 'superseded') {
         html += `<div class="chat-bubble-silent">有新的群消息，留到下一轮一起判断。本轮未发言。</div>`;
+      } else if (t.action_taken === 'preempted' && t.preemption_reason === 'recalled') {
+        html += `<div class="chat-bubble-silent">相关消息已撤回，已停止本轮回复。</div>`;
       } else if (t.action_taken === 'preempted') {
         html += `<div class="chat-bubble-silent" style="border-color:rgba(251,191,36,0.45);color:var(--accent-amber);">本轮被新消息打断/抢占 (preempted) — 未发送气泡</div>`;
       } else if (t.action_taken === 'max_rounds_stopped') {
@@ -3014,6 +3016,7 @@
         { label: '被动缓冲 (passive)', val: Number(gf.passive_buffer || 0), color: 'var(--accent-cyan)' },
         { label: '防抖合并 (merged)', val: Number(gf.debounce_merged || 0), color: 'var(--accent-indigo)' },
         { label: '群聊限流 (rate_limit)', val: Number(gf.ambient_rate_limited || 0), color: 'var(--accent-amber)' },
+        { label: '应群友要求暂缓接话', val: Number(gf.by_reason?.speaker_requested_space || 0), color: 'var(--accent-violet)' },
         { label: '纯表情跳过 (sticker)', val: Number(gf.ambient_sticker_only || 0), color: 'var(--accent-violet)' },
         { label: 'Peer-Bot 隔离', val: Number(gf.peer_bot_passive || 0), color: 'var(--accent-violet)' },
         { label: '跳过抢占 (preempt_skip)', val: Number(gf.preempt_skipped || 0), color: 'var(--accent-amber)' },

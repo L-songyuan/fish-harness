@@ -310,6 +310,7 @@ def serialize_trace(
         "reasoning_steps": list(raw.get("reasoning_steps") or []),
         "tool_calls_log": tool_calls_log,
         "action_taken": str(raw.get("action_taken") or ""),
+        "preemption_reason": str(raw.get("preemption_reason") or ""),
         "fallback_block_reason": raw.get("fallback_block_reason"),
         "conversation_cue_count": int(raw.get("conversation_cue_count") or 0),
         "bubbles_emitted": bubbles_emitted,
@@ -2181,6 +2182,7 @@ def create_gui_app(
         if db is None:
             now = time.time()
             empty_ds = ReplayDataset(
+                isolate_scenarios=True,
                 exported_at=now,
                 source_db="harness.db" if req.redact else "memory",
                 total_source_messages=0,
@@ -2189,6 +2191,8 @@ def create_gui_app(
             ).model_dump(mode="json")
             empty_ds["mined_summary"] = {
                 "total_mined": 0,
+                "skipped_missing_trigger": 0,
+                "skipped_recalled_trigger": 0,
                 "scanned_traces": 0,
                 "window_hours": float(req.hours),
                 "redacted": bool(req.redact),

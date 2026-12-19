@@ -9,7 +9,7 @@ Privacy-first by default (``redact=True``):
 - Deterministically pseudonymizes user IDs, group IDs, session keys, message IDs,
   and display names (``owner_1``, ``user_1``, ``peer_bot_1``, ``group_1``).
 - Masks emails, phone numbers, API keys, Bearer tokens, URL secret query params,
-  and local filesystem paths so mined suites can be safely shared or committed.
+  and local filesystem paths as a first pass before manual review.
 """
 
 from __future__ import annotations
@@ -18,9 +18,11 @@ import json
 import re
 import time
 from collections import Counter
+from functools import cache
 from typing import Any, Mapping, Sequence
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
+from fish_harness.engine.recall import RecallIndex
 from fish_harness.replay import (
     LegacyBaseline,
     ReplayCategory,
@@ -28,6 +30,7 @@ from fish_harness.replay import (
     ReplayScenario,
 )
 from fish_harness.store.db import HarnessDB
+from fish_harness.store.events import SessionEventStore
 from fish_harness.store.telemetry import (
     EVENT_DELIVERY_OUTCOME,
     EVENT_QUALITY_SIGNAL,
@@ -55,15 +58,16 @@ _KV_SECRET_RE = re.compile(
     r"secret|password|passwd|client_secret)\s*([:=])\s*([^\s&\"',;}{]{4,})",
     re.IGNORECASE,
 )
-_EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+_EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b", re.ASCII)
 _CN_PHONE_RE = re.compile(r"(?<!\d)(?:\+?86[-\s]?)?1[3-9]\d{9}(?!\d)")
 _INTL_PHONE_RE = re.compile(r"(?<!\d)\+\d{1,3}[-\s]?\d{2,4}[-\s]?\d{3,4}[-\s]?\d{3,4}(?!\d)")
 _URL_RE = re.compile(r"https?://[^\s<>\"'\]\)]+")
-_WIN_PATH_RE = re.compile(
-    r"[A-Za-z]:(?:\\(?:[^\s\"'<>|:*?]+\\)*[^\s\"'<>|:*?]+|/(?:[^\s\"'<>|:*?]+/)*[^\s\"'<>|:*?]+)"
-)
-_POSIX_LOCAL_PATH_RE = re.compile(
-    r"(?<![A-Za-z0-9_])/(?:Users|home|root|var|etc|opt|mnt|tmp)/[^\s\"'<>|]+"
+# Keep ordinary trailing prose. Continue past spaces only when there is
+# another directory separator or a filename extension in the next word.
+_PATH_WORD = r"[^\s\"'<>|:*?，。！？；,;]+"
+_LOCAL_PATH_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(?:[A-Za-z]:[\\/]|/(?:Users|home|root|var|etc|opt|mnt|tmp)/)"
+    rf"{_PATH_WORD}(?:[ \t]+(?={_PATH_WORD}(?:[\\/]|\.[a-zA-Z0-9])){_PATH_WORD})*"
 )
 _BARE_NUMERIC_ID_RE = re.compile(r"(?<![A-Za-z0-9_.\-])([1-9]\d{7,11})(?![A-Za-z0-9_.\-])")
 
@@ -143,11 +147,13 @@ class PIIRedactor:
     def __init__(self) -> None:
         self._user_map: dict[str, str] = {}
         self._group_map: dict[str, str] = {}
-        self._msg_map: dict[str, str] = {}
+        self._msg_map: dict[tuple[str, str], str] = {}
         self._name_map: dict[str, str] = {}
         self._role_counters: Counter[str] = Counter()
         self._group_counter = 0
         self._msg_counter = 0
+        self._alias_pattern: re.Pattern[str] | None = None
+        self._aliases: dict[str, str] = {}
 
     def map_user_id(self, user_id: str, *, role: str = "human") -> str:
         raw = str(user_id or "").strip()
@@ -165,12 +171,14 @@ class PIIRedactor:
         self._role_counters[prefix] += 1
         alias = f"{prefix}_{self._role_counters[prefix]}"
         self._user_map[raw] = alias
+        self._alias_pattern = None
         return alias
 
     def register_name(self, name: str | None, pseudonym: str) -> None:
         cleaned = str(name or "").strip()
-        if len(cleaned) >= 2 and cleaned not in self._name_map:
+        if cleaned and cleaned not in self._name_map:
             self._name_map[cleaned] = pseudonym
+            self._alias_pattern = None
 
     def map_group_id(self, group_id: str) -> str:
         raw = str(group_id or "").strip()
@@ -181,18 +189,38 @@ class PIIRedactor:
         self._group_counter += 1
         alias = f"group_{self._group_counter}"
         self._group_map[raw] = alias
+        self._alias_pattern = None
         return alias
 
-    def map_msg_id(self, msg_id: str) -> str:
+    def map_msg_id(self, msg_id: str, *, session: str = "") -> str:
         raw = str(msg_id or "").strip()
         if not raw:
             return "msg_0"
-        if raw in self._msg_map:
-            return self._msg_map[raw]
+        key = (session, raw)
+        if key in self._msg_map:
+            return self._msg_map[key]
         self._msg_counter += 1
         alias = f"msg_{self._msg_counter}"
-        self._msg_map[raw] = alias
+        self._msg_map[key] = alias
+        self._alias_pattern = None
         return alias
+
+    def register_events(self, events: Sequence[InboundEvent]) -> None:
+        """Learn identities before rendering earlier mentions or quoted previews."""
+        for ev in events:
+            self.redact_session_key(ev.session_key, private_role=ev.sender_role)
+            sender = self.map_user_id(ev.sender_id, role=ev.sender_role)
+            self.register_name(ev.sender_name, sender)
+            self.register_name(ev.group_card, sender)
+            self.map_msg_id(ev.msg_id, session=ev.session_key.canonical)
+        for ev in events:
+            if q := ev.quote:
+                self.map_msg_id(q.msg_id, session=ev.session_key.canonical)
+                self.register_name(q.sender_name, self.map_user_id(q.sender_id, role=q.sender_role))
+        for ev in events:
+            for uid in ev.mentioned_ids:
+                if uid != "all":
+                    self.map_user_id(uid)
 
     def redact_session_key(
         self,
@@ -214,6 +242,24 @@ class PIIRedactor:
         except Exception:
             return self.redact_text(raw)
 
+    def _compile_aliases(self) -> None:
+        # Bare message IDs are ambiguous across sessions. Mask them without
+        # attribution. Replace in one pass so aliases cannot be remapped.
+        ids = {mid: "[REDACTED_MSG]" for _, mid in self._msg_map}
+        ids.update(self._group_map)
+        ids.update(self._user_map)
+        self._aliases = {k: v for k, v in ids.items() if len(k) >= 4}
+        self._aliases.update(self._name_map)
+
+        def pattern(key: str) -> str:
+            escaped = re.escape(key)
+            if len(key) == 1:
+                return rf"(?<=[@＠]){escaped}(?!\w)"
+            return rf"(?<!\d){escaped}(?!\d)" if key.isdecimal() else escaped
+
+        regex = "|".join(pattern(k) for k in sorted(self._aliases, key=len, reverse=True))
+        self._alias_pattern = re.compile(regex) if regex else None
+
     def redact_text(self, text: str) -> str:
         if not text:
             return ""
@@ -227,18 +273,11 @@ class PIIRedactor:
         out = _EMAIL_RE.sub("[REDACTED_EMAIL]", out)
         out = _CN_PHONE_RE.sub("[REDACTED_PHONE]", out)
         out = _INTL_PHONE_RE.sub("[REDACTED_PHONE]", out)
-        out = _WIN_PATH_RE.sub("[REDACTED_PATH]", out)
-        out = _POSIX_LOCAL_PATH_RE.sub("[REDACTED_PATH]", out)
-        # 3. Replace known mapped user/group IDs and names (longest first).
-        for raw_id, pseudo in sorted(self._group_map.items(), key=lambda kv: len(kv[0]), reverse=True):
-            if len(raw_id) >= 4:
-                out = out.replace(raw_id, pseudo)
-        for raw_id, pseudo in sorted(self._user_map.items(), key=lambda kv: len(kv[0]), reverse=True):
-            if len(raw_id) >= 4:
-                out = out.replace(raw_id, pseudo)
-        for raw_name, pseudo in sorted(self._name_map.items(), key=lambda kv: len(kv[0]), reverse=True):
-            if raw_name and raw_name != pseudo:
-                out = out.replace(raw_name, pseudo)
+        out = _LOCAL_PATH_RE.sub("[REDACTED_PATH]", out)
+        if self._alias_pattern is None:
+            self._compile_aliases()
+        if self._alias_pattern:
+            out = self._alias_pattern.sub(lambda m: self._aliases[m[0]], out)
         # 4. Mask remaining bare 8-12 digit numeric IDs (except Unix epoch seconds ~17xxxxxxxx).
         def _mask_num(m: re.Match[str]) -> str:
             val = m.group(1)
@@ -268,7 +307,7 @@ class PIIRedactor:
             if q.sender_name and q_pseudo:
                 self.register_name(q.sender_name, q_pseudo)
             redacted_quote = QuoteInfo(
-                msg_id=self.map_msg_id(q.msg_id) if q.msg_id else "",
+                msg_id=self.map_msg_id(q.msg_id, session=event.session_key.canonical) if q.msg_id else "",
                 sender_id=q_pseudo,
                 sender_name=q_pseudo or "user_0",
                 sender_role=q.sender_role,
@@ -284,7 +323,10 @@ class PIIRedactor:
                 MediaAttachment(
                     media_id=f"media_{idx + 1}_{att.kind}",
                     kind=att.kind,
-                    mime_type=att.mime_type,
+                    mime_type=(
+                        att.mime_type if re.fullmatch(r"[\w.+-]+/[\w.+-]+", att.mime_type)
+                        else "application/octet-stream"
+                    ),
                     local_path=None,
                     data_b64=None,
                     animated=att.animated,
@@ -299,7 +341,7 @@ class PIIRedactor:
                 )
             )
 
-        pseudo_msg_id = self.map_msg_id(event.msg_id)
+        pseudo_msg_id = self.map_msg_id(event.msg_id, session=event.session_key.canonical)
         return InboundEvent(
             event_id=f"ev_{pseudo_msg_id}",
             msg_id=pseudo_msg_id,
@@ -440,50 +482,62 @@ def _load_session_inbound_batches(
     return batches
 
 
+def _without_recalls(events: Sequence[InboundEvent], index: RecallIndex) -> list[InboundEvent]:
+    visible = []
+    for event in events:
+        item = index.filter_inbound(event)
+        if item is None:
+            continue
+        if event.quote and not item.quote:
+            # Raw OneBot reply segments can duplicate the removed preview.
+            item = item.model_copy(update={"raw_segments": []})
+        visible.append(item)
+    return visible
+
+
 def _find_context_and_trigger(
     trace: Mapping[str, Any],
     sk: SessionKey,
     batches: Sequence[tuple[int, float, list[InboundEvent]]],
     *,
     context_window: int,
-) -> tuple[list[InboundEvent], list[InboundEvent]]:
-    target_ids = {str(mid) for mid in (trace.get("inbound_msg_ids") or []) if str(mid)}
-    started_at = float(trace.get("started_at") or 0.0)
+) -> tuple[list[InboundEvent], list[InboundEvent], str]:
+    started = float(trace.get("started_at") or 0.0)
+    summary = _reconstruct_from_trace_summary(trace, sk)
+    ids = {str(mid) for mid in trace.get("inbound_msg_ids") or [] if mid}
+    if not ids:
+        ids = {
+            str(row["msg_id"]) for row in trace.get("inbound_summary") or []
+            if isinstance(row, Mapping) and row.get("msg_id")
+        }
 
-    matched_idx: int | None = None
-    if target_ids:
-        for idx, (_, _, evs) in enumerate(batches):
-            if any(ev.msg_id in target_ids for ev in evs):
-                matched_idx = idx
-                break
-
-    if matched_idx is None and batches and started_at > 0:
-        best_delta = 15.0
-        for idx, (_, ts, _) in enumerate(batches):
-            delta = abs(ts - started_at)
-            if delta <= best_delta:
-                best_delta = delta
-                matched_idx = idx
-
-    if matched_idx is not None:
-        trigger_batch = list(batches[matched_idx][2])
-        flat_prev: list[InboundEvent] = []
-        for _, _, evs in batches[:matched_idx]:
-            flat_prev.extend(evs)
-        context_events = flat_prev[-max(0, int(context_window)) :] if context_window > 0 else []
-        return context_events, trigger_batch
-
-    # Fallback: reconstruct trigger_batch from trace.inbound_summary and grab prior context by timestamp.
-    trigger_batch = _reconstruct_from_trace_summary(trace, sk)
-    flat_prev = [
-        ev
-        for _, ts, evs in batches
-        if started_at <= 0 or ts <= started_at
-        for ev in evs
-        if not target_ids or ev.msg_id not in target_ids
+    # Never substitute a nearby conversation for a known, missing message.
+    prior = [
+        batch for batch in batches if 0 < batch[1] <= started
+        and all(ev.session_key == sk and ev.timestamp <= started for ev in batch[2])
     ]
-    context_events = flat_prev[-max(0, int(context_window)) :] if context_window > 0 else []
-    return context_events, trigger_batch
+    # A partial or contradictory summary cannot stand in for the requested
+    # batch. An exact persisted match still takes priority over a bad summary.
+    def exact_match(events: Sequence[InboundEvent]) -> bool:
+        return len(events) == len(ids) and {ev.msg_id for ev in events} == ids
+
+    trigger = summary if not ids or exact_match(summary) else []
+    source = "trace_summary"
+    if ids:
+        for idx in range(len(prior) - 1, -1, -1):
+            events = prior[idx][2]
+            if exact_match(events):
+                trigger, source = events, "message_ids"
+                prior = prior[:idx]
+                break
+    elif not summary and prior and started - prior[-1][1] <= 15:
+        trigger, source = prior.pop()[2], "prior_timestamp"
+
+    context = [
+        ev for _, _, events in prior for ev in events
+        if ev.msg_id not in ids
+    ]
+    return (context[-context_window:] if context_window > 0 else []), trigger, source
 
 
 def _load_compaction_times(db: HarnessDB, session_key: str | None = None) -> dict[str, list[float]]:
@@ -559,6 +613,14 @@ def mine_regression_cases(
         if ev["trace_id"]:
             delivery_by_trace[ev["trace_id"]] = ev["payload"]
 
+    # Apply current withdrawals even to historical snapshots, including
+    # correction excerpts that were recorded on an earlier bot turn.
+    store = SessionEventStore(db)
+
+    @cache
+    def recalls(session: str) -> RecallIndex:
+        return RecallIndex(store.recall_marks(session))
+
     signals_by_trace: dict[str, list[QualitySignal]] = {}
     seen_sig_keys: set[tuple[str, str, str]] = set()
 
@@ -577,6 +639,10 @@ def mine_regression_cases(
         if not sig_code:
             continue
         details = p.get("details") if isinstance(p.get("details"), dict) else {}
+        if sig_code == "user_correction_hint" and recalls(traces_by_id[tid]["session_key"]).withdrawn(
+            str(details.get("msg_id") or "")
+        ):
+            continue
         dedup_key = (tid, sig_code, str(details.get("tool_name") or ""))
         if dedup_key in seen_sig_keys:
             continue
@@ -648,7 +714,7 @@ def mine_regression_cases(
             if delta_s > 180.0:
                 break
             for ev in evs:
-                if ev.sender_role not in ("human", "owner"):
+                if ev.sender_role not in ("human", "owner") or recalls(sk_str).withdrawn(ev.msg_id, ev.sender_id):
                     continue
                 replies_to_bot = bool(ev.quote and ev.quote.sender_role == "self")
                 match = detect_user_correction_hint(
@@ -709,8 +775,11 @@ def mine_regression_cases(
     anomaly_code_counts: Counter[str] = Counter()
     anomaly_cat_counts: Counter[str] = Counter()
 
+    selected = []
+    skipped_missing_trigger = 0
+    skipped_recalled_trigger = 0
     for _, _, _, tid, sigs in candidates:
-        if len(scenarios) >= max_cases:
+        if len(selected) >= max_cases:
             break
         trace = traces_by_id[tid]
         sk_raw = str(trace.get("session_key") or "")
@@ -720,12 +789,36 @@ def mine_regression_cases(
             continue
 
         batches = _get_batches(sk.canonical)
-        ctx_events, trig_events = _find_context_and_trigger(
+        ctx_events, trig_events, source = _find_context_and_trigger(
             trace, sk, batches, context_window=context_window
         )
+        index = recalls(sk.canonical)
+        # Summary-only traces can have synthetic sender IDs. Match missing
+        # authors by message ID, never by the placeholder generated above.
+        known = {ev.msg_id for ev in trig_events} if source == "message_ids" else set()
+        target_ids = {str(mid) for mid in trace.get("inbound_msg_ids") or []}
+        if source == "trace_summary":
+            target_ids.update(ev.msg_id for ev in trig_events)
+        clean_trigger = _without_recalls(trig_events, index)
+        if (
+            trace.get("preemption_reason") == "recalled" or len(clean_trigger) != len(trig_events)
+            or any(index.withdrawn(mid) for mid in target_ids - known)
+        ):
+            skipped_recalled_trigger += 1
+            continue
         if not trig_events:
+            skipped_missing_trigger += 1
             continue
 
+        clean_context = _without_recalls(ctx_events, index)
+        # Legacy output may repeat a withdrawn input or quoted preview.
+        receipts = trace.get("bubbles_delivered") or []
+        own_recall = isinstance(receipts, list) and any(
+            index.own_withdrawn(str(r.get("msg_id") or "")) for r in receipts if isinstance(r, Mapping)
+        )
+        if clean_context != ctx_events or clean_trigger != trig_events or own_recall:
+            trace = {**trace, "bubbles_emitted": []}
+        ctx_events, trig_events = clean_context, clean_trigger
         replay_cat = _infer_replay_category(sk, trig_events, trace)
 
         # Apply optional categories filter (matches anomaly category, signal code, OR replay category).
@@ -741,6 +834,12 @@ def mine_regression_cases(
                 continue
             sigs = matched_sigs
 
+        selected.append((tid, trace, sk, sigs, replay_cat, ctx_events, trig_events, source))
+
+    if redactor is not None:
+        redactor.register_events([ev for *_, ctx, trig, _source in selected for ev in (*ctx, *trig)])
+
+    for tid, trace, sk, sigs, replay_cat, ctx_events, trig_events, source in selected:
         # Ensure at least one trigger event is active (not context_only) when human/owner present.
         if all(ev.context_only for ev in trig_events):
             trig_events = [
@@ -799,6 +898,7 @@ def mine_regression_cases(
             expect_reply=False,
             metadata={
                 "mined_regression": True,
+                "trigger_source": source,
                 "redacted": bool(redact),
                 "source_trace_ref": source_trace_ref,
                 "severity": highest_sev,
@@ -819,6 +919,7 @@ def mine_regression_cases(
             anomaly_cat_counts[scat] += 1
 
     dataset = ReplayDataset(
+        isolate_scenarios=True,
         exported_at=now,
         source_db="harness.db" if redact else str(db.db_path),
         total_source_messages=len(traces),
@@ -828,6 +929,8 @@ def mine_regression_cases(
     result = dataset.model_dump(mode="json")
     result["mined_summary"] = {
         "total_mined": len(scenarios),
+        "skipped_missing_trigger": skipped_missing_trigger,
+        "skipped_recalled_trigger": skipped_recalled_trigger,
         "scanned_traces": len(traces),
         "window_hours": window_hours,
         "redacted": bool(redact),
