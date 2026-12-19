@@ -147,7 +147,7 @@ class UpdateStatus(BaseModel):
 
     enabled: bool = True
     repo: str = DEFAULT_UPDATE_REPO
-    current_version: str = "0.3.1"
+    current_version: str = "0.4.0"
     latest_version: str = ""
     update_available: bool = False
     dismissed: bool = False
