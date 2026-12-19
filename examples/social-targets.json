@@ -1,0 +1,44 @@
+{
+  "isolate_scenarios": true,
+  "scenarios": [
+    {
+      "scenario_id":"parallel_questions",
+      "category":"group_ambient_banter",
+      "session_key":{"chat_type":"group","chat_id":"300001"},
+      "expect_reply":true,
+      "expect_reply_to_user_id":"500001",
+      "context_events":[
+        {"event_id":"a0","msg_id":"a0","session_key":"group:300001","timestamp":100,"sender_id":"500001","text":"接驳车七点发车"}
+      ],
+      "trigger_batch":[
+        {"event_id":"a1","msg_id":"a1","session_key":"group:300001","timestamp":101,"sender_id":"500001","mentions_bot":true,"text":"@FishBot 路上走十分钟，最晚几点出门？麻烦引用或@我，免得刷过去了"},
+        {"event_id":"a2","msg_id":"a2","session_key":"group:300001","timestamp":102,"sender_id":"500002","text":"有人拼奶茶吗？"}
+      ]
+    },
+    {
+      "scenario_id":"corrected_question",
+      "category":"group_ambient_banter",
+      "session_key":{"chat_type":"group","chat_id":"300001"},
+      "expect_reply":true,
+      "expect_quote_msg_id":"b2",
+      "context_events":[
+        {"event_id":"b0","msg_id":"b0","session_key":"group:300001","timestamp":100,"sender_id":"500002","text":"这次场租一百八"}
+      ],
+      "trigger_batch":[
+        {"event_id":"b1","msg_id":"b1","session_key":"group:300001","timestamp":101,"sender_id":"500002","mentions_bot":true,"text":"@FishBot 六个人平摊，每人多少？"},
+        {"event_id":"b2","msg_id":"b2","session_key":"group:300001","timestamp":102,"sender_id":"500002","text":"说错了，是五个人，引用这条回我"},
+        {"event_id":"b3","msg_id":"b3","session_key":"group:300001","timestamp":103,"sender_id":"500001","text":"刚才的照片谁存了？"}
+      ]
+    },
+    {
+      "scenario_id":"withdrawn_request",
+      "category":"group_ambient_banter",
+      "session_key":{"chat_type":"group","chat_id":"300001"},
+      "expect_silent_or_passive":true,
+      "trigger_batch":[
+        {"event_id":"c1","msg_id":"c1","session_key":"group:300001","timestamp":100,"sender_id":"500001","mentions_bot":true,"text":"@FishBot 帮我算个时间"},
+        {"event_id":"c2","msg_id":"c2","session_key":"group:300001","timestamp":101,"sender_id":"500001","text":"算了，群公告写着呢，不用回了"}
+      ]
+    }
+  ]
+}

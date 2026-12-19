@@ -311,6 +311,7 @@ def serialize_trace(
         "tool_calls_log": tool_calls_log,
         "action_taken": str(raw.get("action_taken") or ""),
         "fallback_block_reason": raw.get("fallback_block_reason"),
+        "conversation_cue_count": int(raw.get("conversation_cue_count") or 0),
         "bubbles_emitted": bubbles_emitted,
         "bubbles_delivered": delivered_count,
         "delivery_receipts": delivery_receipts,
@@ -1454,7 +1455,7 @@ def create_gui_app(
             """
             SELECT person_id, platform, user_id, canonical_name, group_cards_json,
                    profile_text, manual_override, profile_version, updated_at, expires_at, stale
-            FROM person_profiles
+            FROM latest_person_profiles
             ORDER BY updated_at DESC
             """
         ).fetchall()
@@ -1981,7 +1982,7 @@ def create_gui_app(
 
         cancelled = store.cancel_task(task_id)
         if not cancelled:
-            raise HTTPException(status_code=404, detail="Scheduled task not found or not pending")
+            raise HTTPException(status_code=404, detail="Scheduled task not found or no longer cancellable")
 
         daemon = _scheduled_daemon()
         if daemon is not None and hasattr(daemon, "wake"):
@@ -2031,7 +2032,8 @@ def create_gui_app(
         if "trace" in res_out and res_out["trace"] is not None:
             res_out["trace"] = serialize_trace(res_out["trace"], secret_values=_secrets())
 
-        bus.publish_status({"event": "scheduled_tasks_updated", "task_id": task_id})
+        if not force_dry:
+            bus.publish_status({"event": "scheduled_tasks_updated", "task_id": task_id})
         return sanitize_secrets(
             {
                 "ok": bool(res_out.get("ok", False)),

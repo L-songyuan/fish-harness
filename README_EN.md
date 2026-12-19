@@ -68,9 +68,23 @@ flowchart LR
 
 ### When Someone Else Replies in Group Chat
 
-In ordinary group chats, another member may answer the question while the bot is still looking up information. If a new human message has already passed the Pre-Gate and entered the queue, the bot yields the current turn before the next inference step or before executing a pure reply action (shown as `superseded` in Traces). The next turn sees the original question, any completed read-only tool results, and the new message, and decides on its own whether to add context, correct something, or stay silent. Unexecuted drafts never enter chat history, and the turn's ambient reply budget is refunded.
+In ordinary group chats, another member may answer the question while the bot is still looking up information. If a potentially related human message has already passed the Pre-Gate and entered the queue, the bot yields the current turn before the next inference step or before executing a pure reply action (shown as `superseded` in Traces). The next turn sees the original question, any completed read-only tool results, and the new message, and decides on its own whether to add context, correct something, or stay silent. Unexecuted drafts never enter chat history, and the turn's ambient reply budget is refunded.
 
 Yielding happens at most once in a row. Direct prompts (`@`-mentions, quoting the bot, or calling it by name), private chats, and turns that have already executed write operations proceed unchanged. Context-only messages do not trigger re-evaluation and cannot serve as authorization for pinning memories or generating images in that turn. Messages that have already started sending are not recalled.
+
+### Following a conversation
+
+Explicit replies and mentions in a separate thread can wait without interrupting the current answer. A single-character nickname such as 鱼 is recognized in direct calls like “鱼，你怎么看”, while “今晚吃烤鱼” follows ordinary chat rules. Short follow-up bubbles generally arrive sooner, within the configured delay range.
+
+After the bot delivers an unsolicited question, the intended speaker can answer once within the existing cooldown without an @. Consecutive messages in that burst stay together. The normal quota, pause, peer isolation and tool permissions still apply. The optional `emit_reply.await_reply_to` identifies a human message in the current batch. A short final question with one clear addressee also qualifies.
+
+### Shared history and memory scope
+
+- Consolidation and compaction use incoming messages and delivery receipts. Drafts, previews, failed sends and reasoning are excluded. Old sent receipts may only have previews. The background worker advances in whole turns and labels omissions within an oversized turn.
+- Set `[engine].conversation_cues_enabled` to `false` to disable both cues below. They are on by default. With `stay_silent.revisit_msg_id`, a short update can resurface once when the same member speaks again after 30 minutes and within seven days. With `emit_reply.remember_keyword`, a literal keyword from a short, delivered reply can recall the original wording in that group for 30 days.
+- Automatic retries start after 60 seconds and double up to one hour per session and stage. Failed consolidation leaves its cursor unchanged and does not prevent compaction. Manual runs bypass the delay and restarting resets it.
+- The runtime looks at up to 64 recent conversation cue notes in the session and shows at most two cues per turn. Time limits govern recall. Notes remain in the event log. A cue cannot wake the bot, schedule work or authorize tools. Traces show the number of cues provided.
+- **Upgrade**. Back up your data directory before upgrading. Startup adds a session profile table, administrative view and indexes while keeping existing data. Inference uses only profiles, aliases, memories and paged tool results in the current chat, including legacy `scope=all` requests. Unscoped legacy profiles and manual overrides stay available to administrators. Legacy aliases stored under numeric group IDs require a matching profile in that group. Explicit global pins are searchable across chats and cannot be retracted from an ordinary chat. Existing chat histories and summaries are preserved.
 
 ## Anonymized Production Benchmark
 
@@ -344,6 +358,8 @@ Annotate scenarios with `expect_reply: true` or `expect_silent_or_passive: true`
 
 The built-in mock responds deterministically to human messages, so two `unexpected_reply` cases are expected in mock mode. Evaluating a real model requires configuring API keys and switching to `--mode live`, which consumes model quota. Static replay does not simulate arrival timing; asynchronous preemption and yielding tests live in `tests/test_group_participation.py`.
 
+To test reply targets, run `fish-harness replay run --dataset examples/social-targets.json --config config.example.toml --mode mock`. Label an expected reply with `expect_quote_msg_id` or `expect_reply_to_user_id` and inspect `target_counts`. Only explicit quotes or @-mentions count as evidence. A missing target is reported separately. Set dataset-level `isolate_scenarios: true` to rebuild the temporary database and agent per scenario, including any seed imports. The default keeps a continuous session. Replay and diagnostics count deliberate silence in `silent_turns` and empty or blocked completions in `unresolved_turns`.
+
 Common CLI subcommands:
 - `fish-harness init [--output config.toml] [--force]` — Generate a fully commented initial configuration file
 - `fish-harness run [--config config.toml] [--live|--shadow] [--no-onebot] [--no-sleep-time] [--host 127.0.0.1] [--port 18002] [--log-level INFO] [--log-file PATH]` — Launch FishHarness runtime and Web GUI
@@ -393,7 +409,7 @@ FishHarness includes a **single-brain, SQLite-persistent, fail-closed** schedule
 - **4 Static Frozen Tools (Zero KV-Cache Regression)**: `schedule_task_create`, `schedule_task_list`, `schedule_task_update`, and `schedule_task_cancel` are registered statically in the frozen `ToolRegistry`. `<turn_context>` includes local time and weekday so expressions like "tomorrow morning" or "next Monday" resolve accurately.
 - **Event-Driven `SchedulerDaemon`**: Wakes immediately on task create/update/cancel, uses atomic DB claims to prevent double-firing, recovers stuck `firing` tasks on startup, and honors `misfire_grace_seconds`.
 - **Single-Brain Wake-Up + Guaranteed Group `@`-Mentions + Fallback**: Triggers wake the primary LLM via `<scheduled_task_trigger>` through the session actor queue. For group reminders, the host layer guarantees the first deliverable bubble includes all valid target `at_user_ids` (strictly blocking peer bots and skipping auto-forward collapse so `@` pings are never swallowed). If the LLM errors or times out, a deterministic text fallback (`⏰ 定时提醒：...`) is delivered automatically so critical reminders are never silently dropped.
-- **Sandbox Dry-Run Isolation**: Tasks created in Sandbox or Dry-Run mode are automatically stamped `dry_run_only = true` and are never dispatched to real QQ by the background daemon, while remaining safely testable via **Dry-Run Trigger** in **System → Scheduled Tasks**.
+- **Sandbox Dry-Run Isolation**: Tasks created in Sandbox or Dry-Run mode are automatically stamped `dry_run_only = true` and are never dispatched to real QQ by the background daemon, while remaining safely testable via **Dry-Run Trigger** in **System → Scheduled Tasks**. The preview uses an isolated temporary session with only text reply and silence actions. It may use model quota. It leaves the task, fire count and live history untouched. Pending and firing tasks can both be cancelled. Cancellation stops subsequent bubbles but cannot retract a request already sent to the gateway. A reminder needs a successful receipt to count as delivered.
 - **Fail-Closed ACLs & Multi-User Group Safety**: Independent scope switches are enforced at tool execution, Web GUI APIs, and pre-delivery checks. **In group chats, non-owner members can only update or cancel tasks they created and can only `@`-mention themselves (third-party `@` mentions are rejected)**; the verified owner can manage all tasks in the group and target any valid non-bot human.
 
 ```toml

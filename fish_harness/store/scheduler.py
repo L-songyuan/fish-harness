@@ -1020,6 +1020,10 @@ class ScheduledTaskStore:
             if row is None:
                 return None
             task = _row_to_task(row)
+            # BEGIN IMMEDIATE holds the write lock through the update. A
+            # cancellation while queued or in flight must remain terminal.
+            if task.status != "firing":
+                return task
             new_fire_count = task.fire_count + 1
             probe = task.model_copy(update={"fire_count": new_fire_count})
             next_due = compute_next_due_at(probe, after_ts=now)
@@ -1081,6 +1085,10 @@ class ScheduledTaskStore:
             if row is None:
                 return None
             task = _row_to_task(row)
+            # BEGIN IMMEDIATE holds the write lock through the update. A
+            # cancellation while queued or in flight must remain terminal.
+            if task.status != "firing":
+                return task
             new_status: ScheduledTaskStatus = "failed"
             new_due_at = task.due_at
             if reschedule_recurring and task.schedule_kind != "once":

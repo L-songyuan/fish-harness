@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from copy import copy
 from typing import Any, Callable
 
 from fish_harness.config import HarnessConfig
@@ -272,6 +273,7 @@ class SchedulerDaemon:
                 "succeeded": 0,
                 "failed": 0,
                 "revoked": 0,
+                "cancelled": 0,
                 "skipped": "scheduler_disabled",
                 "results": [],
             }
@@ -287,6 +289,7 @@ class SchedulerDaemon:
         succeeded = 0
         failed = 0
         revoked = 0
+        cancelled = 0
         for task in claimed:
             eff_dry_run = True if task.dry_run_only else None
             res = await self._execute_claimed_task(task, dry_run_override=eff_dry_run)
@@ -294,6 +297,8 @@ class SchedulerDaemon:
             st = res.get("status")
             if st == "succeeded":
                 succeeded += 1
+            elif st == "cancelled":
+                cancelled += 1
             elif st == "revoked":
                 revoked += 1
             else:
@@ -306,8 +311,66 @@ class SchedulerDaemon:
             "succeeded": succeeded,
             "failed": failed,
             "revoked": revoked,
+            "cancelled": cancelled,
             "ran_at": self._last_tick_at,
             "results": results,
+        }
+
+    async def _preview_task(self, task: ScheduledTask) -> dict[str, Any]:
+        """Run an isolated text preview without claiming the task or touching live history."""
+        from fish_harness.engine.loop import AgentLoop
+        from fish_harness.tools.builtin_actions import register_action_tools
+        from fish_harness.tools.registry import ToolRegistry
+
+        allowed, reason = is_task_delivery_authorized(task, self.config)
+        if not allowed:
+            return {
+                "ok": False, "status": "revoked", "reason": reason,
+                "task_id": task.task_id, "task": task, "dry_run": True,
+            }
+
+        cfg = self.config.with_overrides(
+            outbound_enabled=False, bubble_delay_min_s=0.0, bubble_delay_max_s=0.0,
+        )
+        source = self.session_manager.agent_loop
+        actions = ToolRegistry()
+        register_action_tools(actions, config=cfg)
+        registry = ToolRegistry()
+        for name in ("emit_reply", "stay_silent"):
+            action = actions.get(name)
+            if action and source.tool_registry.has_tool(name):
+                registry.register(action.spec, action.handler)
+        # Share the provider's HTTP pool and concurrency limits, not its trace sink.
+        provider = source.provider
+        if getattr(provider, "telemetry", None) is not None:
+            provider = copy(provider)
+            provider.telemetry = None
+        preview = SessionManager(cfg, AgentLoop(cfg, provider, registry.freeze()))
+        try:
+            outcome = await preview.run_scheduled_task(task, dry_run_override=True)
+        except Exception:
+            # Provider exceptions can contain credentials or request payloads.
+            return {
+                "ok": False, "status": "preview_failed", "error": "preview_execution_failed",
+                "task_id": task.task_id, "task": task, "dry_run": True,
+            }
+        finally:
+            await preview.close_all()
+        trace = outcome.trace
+        ok = any(r.get("status") == "dry_run" for r in trace.bubbles_delivered)
+        return {
+            "ok": ok,
+            "status": "preview" if ok else "preview_failed",
+            "task_id": task.task_id,
+            "task": task,
+            "dry_run": True,
+            "trace_id": trace.trace_id,
+            "trace": trace,
+            "action_taken": outcome.action_taken,
+            "fallback_used": outcome.action_taken == "scheduled_fallback",
+            "bubbles_emitted": trace.bubbles_emitted,
+            "bubbles_delivered": trace.bubbles_delivered,
+            "error": None if ok else trace.error or outcome.action_taken,
         }
 
     async def trigger_task_now(
@@ -316,7 +379,12 @@ class SchedulerDaemon:
         *,
         dry_run_override: bool | None = None,
     ) -> dict[str, Any]:
-        """Atomically claim and immediately execute one pending task (safe for dry-run preview)."""
+        """Preview without side effects on explicit dry run, otherwise claim and execute."""
+        if dry_run_override is True:
+            pending = self.store.get_task(task_id)
+            if pending is not None and pending.status == "pending":
+                return await self._preview_task(pending)
+            return {"ok": False, "status": "not_found", "error": "task_not_found_or_not_pending", "task_id": task_id}
         now = self._clock_fn()
         task = self.store.claim_task_now(task_id, now_ts=now)
         if task is None:
@@ -343,6 +411,18 @@ class SchedulerDaemon:
         *,
         dry_run_override: bool | None = None,
     ) -> dict[str, Any]:
+        def is_current() -> bool:
+            current = self.store.get_task(task.task_id)
+            return current is not None and current.status == "firing"
+
+        def cancelled() -> dict[str, Any]:
+            return {
+                "ok": False, "status": "cancelled", "task_id": task.task_id,
+                "task": self.store.get_task(task.task_id),
+            }
+
+        if not is_current():
+            return cancelled()
         t0 = time.perf_counter()
         allowed, auth_reason = is_task_delivery_authorized(task, self.config)
         if not allowed:
@@ -381,17 +461,22 @@ class SchedulerDaemon:
             outcome = await self.session_manager.run_scheduled_task(
                 task,
                 dry_run_override=dry_run_override,
+                is_current=is_current,
             )
         except Exception as exc:
+            if not is_current():
+                return cancelled()
             duration_ms = (time.perf_counter() - t0) * 1000.0
             err_msg = f"{type(exc).__name__}: {exc}"
-            self._last_error = err_msg
-            self._fires_failed += 1
             updated = self.store.mark_fire_failed(
                 task.task_id,
                 error=err_msg,
                 failed_at=self._clock_fn(),
             )
+            if updated is None or updated.status == "cancelled":
+                return cancelled()
+            self._last_error = err_msg
+            self._fires_failed += 1
             self._record_telemetry(
                 task,
                 status="failed",
@@ -416,23 +501,26 @@ class SchedulerDaemon:
             }
 
         duration_ms = (time.perf_counter() - t0) * 1000.0
+        if not is_current():
+            return cancelled()
         receipts = list(outcome.trace.bubbles_delivered or [])
         delivered_ok = any(
             isinstance(r, dict) and r.get("status") in ("sent", "dry_run")
             for r in receipts
         )
-        all_receipts_failed = bool(outcome.bubbles) and bool(receipts) and not delivered_ok
 
         if outcome.action_taken == "error" and not outcome.bubbles:
             err_msg = str(outcome.trace.error or "turn_error")
-            self._last_error = err_msg
-            self._fires_failed += 1
             updated = self.store.mark_fire_failed(
                 task.task_id,
                 error=err_msg,
                 trace_id=outcome.trace.trace_id,
                 failed_at=self._clock_fn(),
             )
+            if updated is None or updated.status == "cancelled":
+                return cancelled()
+            self._last_error = err_msg
+            self._fires_failed += 1
             self._record_telemetry(
                 task,
                 status="failed",
@@ -462,19 +550,21 @@ class SchedulerDaemon:
                 "trace": outcome.trace,
             }
 
-        if all_receipts_failed:
+        if not delivered_ok:
             first_err = next(
                 (str(r.get("error") or r.get("status")) for r in receipts if isinstance(r, dict)),
-                "delivery_failed",
+                "no_delivery_receipt:" + (outcome.action_taken or "unknown"),
             )
-            self._last_error = first_err
-            self._fires_failed += 1
             updated = self.store.mark_fire_failed(
                 task.task_id,
                 error=first_err,
                 trace_id=outcome.trace.trace_id,
                 failed_at=self._clock_fn(),
             )
+            if updated is None or updated.status == "cancelled":
+                return cancelled()
+            self._last_error = first_err
+            self._fires_failed += 1
             self._record_telemetry(
                 task,
                 status="delivery_failed",
@@ -510,6 +600,8 @@ class SchedulerDaemon:
             trace_id=outcome.trace.trace_id,
             fired_at=self._clock_fn(),
         )
+        if updated is None or updated.status == "cancelled":
+            return cancelled()
         self._fires_succeeded += 1
         self._record_telemetry(
             task,

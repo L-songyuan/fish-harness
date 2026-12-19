@@ -563,6 +563,7 @@ class EngineConfig(BaseModel):
     recent_image_turns_keep: int = 6
     plain_text_fallback: Literal["off", "private", "all"] = "private"
 
+    conversation_cues_enabled: bool = True
     group_talk_value: float = 0.7
     group_image_auto_analyze: bool = True
     group_chat_paused: bool = False
@@ -637,6 +638,7 @@ _FLAT_FIELD_MAP: dict[str, tuple[str, str]] = {
     "max_tool_rounds": ("engine", "max_tool_rounds"),
     "recent_image_turns_keep": ("engine", "recent_image_turns_keep"),
     "plain_text_fallback": ("engine", "plain_text_fallback"),
+    "conversation_cues_enabled": ("engine", "conversation_cues_enabled"),
     "group_talk_value": ("engine", "group_talk_value"),
     "group_image_auto_analyze": ("engine", "group_image_auto_analyze"),
     "group_chat_paused": ("engine", "group_chat_paused"),
@@ -930,6 +932,10 @@ class HarnessConfig(BaseModel):
     @property
     def plain_text_fallback(self) -> Literal["off", "private", "all"]:
         return self.engine.plain_text_fallback
+
+    @property
+    def conversation_cues_enabled(self) -> bool:
+        return self.engine.conversation_cues_enabled
 
     @property
     def group_talk_value(self) -> float:
@@ -1401,6 +1407,7 @@ compaction_keep_tokens = 16000
 max_tool_rounds = 8
 recent_image_turns_keep = 6
 plain_text_fallback = "private"  # "off" | "private" | "all" (includes groups)
+conversation_cues_enabled = true  # Session-local, optional callbacks. Never schedules a new turn.
 group_talk_value = 0.7
 group_image_auto_analyze = true
 group_chat_paused = false

@@ -110,30 +110,25 @@ class SessionEventStore:
         limit: int | None = None,
     ) -> list[SessionEvent]:
         """Return ordered raw events for a session (never mutates or deletes history)."""
-        key = _canon_key(session_key)
-        conn = self.db.connect()
-        if limit is not None:
-            rows = conn.execute(
-                """
-                SELECT seq, session_key, kind, timestamp, payload_json, token_estimate
-                FROM session_events
-                WHERE session_key = ? AND seq > ?
-                ORDER BY seq ASC
-                LIMIT ?
-                """,
-                (key, int(after_seq), max(1, int(limit))),
-            ).fetchall()
-        else:
-            rows = conn.execute(
-                """
-                SELECT seq, session_key, kind, timestamp, payload_json, token_estimate
-                FROM session_events
-                WHERE session_key = ? AND seq > ?
-                ORDER BY seq ASC
-                """,
-                (key, int(after_seq)),
-            ).fetchall()
+        return self._range(_canon_key(session_key), after_seq, limit=limit)
 
+    def _range(
+        self, key: str, after: int, *, before: int | None = None, limit: int | None = None
+    ) -> list[SessionEvent]:
+        sql = """SELECT seq, session_key, kind, timestamp, payload_json, token_estimate
+                 FROM session_events WHERE session_key = ? AND seq > ?"""
+        args: list[Any] = [key, after]
+        if before is not None:
+            sql += " AND seq < ?"
+            args.append(before)
+        sql += " ORDER BY seq"
+        if limit is not None:
+            sql += " LIMIT ?"
+            args.append(max(1, int(limit)))
+        return self._decode_events(self.db.connect().execute(sql, args))
+
+    @staticmethod
+    def _decode_events(rows: Any) -> list[SessionEvent]:
         events: list[SessionEvent] = []
         for row in rows:
             try:
@@ -151,6 +146,58 @@ class SessionEventStore:
                 )
             )
         return events
+
+    def list_turn_events(
+        self, session_key: SessionKey, compactions: Sequence[SurfaceCompaction],
+    ) -> list[SessionEvent]:
+        """Skip decoding archived payloads. Keep raw tails needed by quote validation and crop_zoom.
+
+        SurfaceBuilder emits one summary at the first event of each covered range.
+        A lightweight marker suffices for an archived span. Never assume contiguous
+        seq numbers — SQLite interleaves sessions, and manual compactions can have gaps.
+        """
+        if not compactions:
+            return self.list_events(session_key)
+        key = session_key.canonical
+        row = self.db.connect().execute(
+            """SELECT
+                (SELECT seq FROM session_events WHERE session_key = ? ORDER BY seq DESC LIMIT 1 OFFSET 39),
+                (SELECT seq FROM session_events WHERE session_key = ? AND kind = 'inbound_batch'
+                 ORDER BY seq DESC LIMIT 1 OFFSET 24)""", (key, key)
+        ).fetchone()
+        if row[0] is None or row[1] is None:
+            return self.list_events(session_key)
+        keep_from = min(row[0], row[1])
+        cursor = 0
+        events = []
+        for span in sorted(compactions, key=lambda c: (c.start_seq, c.end_seq)):
+            if span.start_seq >= keep_from:
+                break
+            if span.start_seq <= cursor or span.session_key != session_key:
+                return self.list_events(session_key)  # overlapping legacy spans
+            if span.start_seq > cursor + 1:
+                events.extend(self._range(key, cursor, before=span.start_seq))
+            cursor = min(span.end_seq, keep_from - 1)
+            first = self.db.connect().execute(
+                """SELECT seq FROM session_events WHERE session_key = ? AND seq BETWEEN ? AND ?
+                   ORDER BY seq LIMIT 1""", (key, span.start_seq, cursor),
+            ).fetchone()
+            if first:
+                events.append(SessionEvent(
+                    session_key=session_key, seq=first[0], kind="compaction_checkpoint",
+                    timestamp=0, payload={}, token_estimate=span.token_estimate,
+                ))
+        events.extend(self._range(key, cursor))
+        return events
+
+    def recent_notes(self, session_key: SessionKey) -> list[SessionEvent]:
+        """Filter before LIMIT, using the partial idx_social_cues_session_seq index."""
+        return self._decode_events(self.db.connect().execute(
+            """SELECT seq, session_key, kind, timestamp, payload_json, token_estimate
+               FROM session_events WHERE session_key = ? AND kind = 'system_note'
+                 AND CASE WHEN json_valid(payload_json) THEN json_type(payload_json, '$.social_cue') END = 'object'
+               ORDER BY seq DESC LIMIT 64""", (session_key.canonical,)
+        ))
 
     def add_compaction(self, compaction: SurfaceCompaction) -> SurfaceCompaction:
         """Persist a SurfaceOp::replace checkpoint without touching raw session_events."""
@@ -276,6 +323,12 @@ class SessionEventStore:
                 continue
             active.append(ev)
         return active
+
+    def latest_seq(self, session_key: SessionKey | str) -> int:
+        row = self.db.connect().execute(
+            "SELECT MAX(seq) FROM session_events WHERE session_key = ?", (_canon_key(session_key),)
+        ).fetchone()
+        return int(row[0] or 0)
 
     def last_activity_timestamp(self, session_key: SessionKey | str) -> float:
         key = _canon_key(session_key)

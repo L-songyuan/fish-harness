@@ -156,6 +156,7 @@ compaction_keep_tokens = 16000
 max_tool_rounds = 8
 recent_image_turns_keep = 6
 plain_text_fallback = "private"  # "off" | "private" | "all" (includes groups)
+conversation_cues_enabled = true  # Session-local, optional callbacks. Never schedules a new turn.
 group_talk_value = 0.7
 group_image_auto_analyze = true
 group_chat_paused = false

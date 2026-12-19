@@ -795,9 +795,9 @@ def test_diagnostics_analyzer_day1_retroactive_without_telemetry(tmp_path: Path)
         assert report.delivery_health.failed_count == 1
         assert report.delivery_health.avg_nodes_per_forward == pytest.approx(3.0)
 
-        # Retroactive user feedback hint paired with tr_3
+        # tr_3 failed to send; the last visible reply is tr_2.
         assert len(report.user_feedback_hints) == 1
-        assert report.user_feedback_hints[0].preceding_trace_id == "tr_3"
+        assert report.user_feedback_hints[0].preceding_trace_id == "tr_2"
 
         # Deterministic recommendations generated (P0 delivery failure + P0 warm cache / P1 TTFT)
         rec_codes = {r.code for r in report.recommendations}

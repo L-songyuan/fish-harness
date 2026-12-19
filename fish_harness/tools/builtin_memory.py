@@ -30,15 +30,14 @@ def register_memory_tools(
                 output=json.dumps({"ok": False, "error": "empty_query"}, ensure_ascii=False),
                 is_error=True,
             )
-        scope = str(args.get("scope") or "session").strip().lower()
         person_id = str(args.get("person_id") or "").strip() or None
         limit = max(1, min(20, int(args.get("limit") or 8)))
         include_episodes = bool(args.get("include_episodes", True))
-        target_session = None if scope == "all" else ctx.session_key
 
+        # A model-supplied scope (including legacy "all") cannot widen host access.
         hits = await memory_engine.search_async(
             query,
-            session_key=target_session,
+            session_key=ctx.session_key,
             person_id=person_id,
             limit=limit,
             include_episodes=include_episodes,
@@ -50,7 +49,7 @@ def register_memory_tools(
                 {
                     "ok": True,
                     "query": query,
-                    "scope": scope,
+                    "scope": "session",
                     "count": len(hits),
                     "results": hits,
                 },
@@ -73,7 +72,7 @@ def register_memory_tools(
                     "scope": {
                         "type": "string",
                         "enum": ["session", "all"],
-                        "description": "检索范围：session=当前会话（默认），all=跨会话全局",
+                        "description": "仅检索当前会话（兼容旧参数 all，范围同 session）",
                     },
                     "person_id": {"type": "string", "description": "可选：按特定人物ID过滤"},
                     "limit": {"type": "integer", "minimum": 1, "maximum": 20, "description": "最多返回条数（默认8）"},
@@ -176,8 +175,8 @@ def register_memory_tools(
         is_pinned_target = entry_id.startswith("pin_") or entry_id.startswith("pin_entry:")
         if not is_pinned_target:
             row = memory_engine.db.connect().execute(
-                "SELECT authority FROM memory_entries WHERE entry_id = ?",
-                (entry_id,),
+                "SELECT authority FROM memory_entries WHERE entry_id = ? AND session_key = ?",
+                (entry_id, ctx.session_key.canonical),
             ).fetchone()
             if row is not None and str(row["authority"]) == "owner_pinned":
                 is_pinned_target = True
@@ -226,7 +225,6 @@ def register_memory_tools(
 
     # 4. person_profile_get (read_only=True, C5 1.5s non-blocking cap)
     async def handle_person_profile_get(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionResult:
-        del ctx
         ident = str(args.get("user_id_or_name") or "").strip()
         if not ident:
             return ToolExecutionResult(
@@ -235,7 +233,7 @@ def register_memory_tools(
                 output=json.dumps({"ok": False, "error": "missing_identifier"}, ensure_ascii=False),
                 is_error=True,
             )
-        profile = await memory_engine.get_person_profile_fast(ident, timeout_s=1.5)
+        profile = await memory_engine.get_person_profile_fast(ident, session_key=ctx.session_key, timeout_s=1.5)
         if profile is None:
             return ToolExecutionResult(
                 tool_call_id="",
@@ -269,7 +267,6 @@ def register_memory_tools(
 
     # 5. read_tool_result (read_only=True)
     async def handle_read_tool_result(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionResult:
-        del ctx
         result_id = str(args.get("result_id") or "").strip()
         if not result_id:
             return ToolExecutionResult(
@@ -281,7 +278,9 @@ def register_memory_tools(
         offset = int(args.get("offset") or 0)
         limit = int(args.get("limit") or 2500)
         keyword = str(args.get("keyword") or "")
-        data = tool_result_store.read(result_id, offset=offset, limit=limit, keyword=keyword)
+        data = tool_result_store.read(
+            result_id, offset=offset, limit=limit, keyword=keyword, session_key=ctx.session_key.canonical
+        )
         return ToolExecutionResult(
             tool_call_id="",
             name="read_tool_result",
