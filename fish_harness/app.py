@@ -718,19 +718,6 @@ class FishHarnessApp:
         )
         excluded_bot_uids = {uid for uid in (*peer_ids, self.config.bot_qq) if uid}
 
-        episodes_added = 0
-        if payload.episode_title.strip() or payload.episode_summary.strip():
-            self.memory_engine.add_episode(
-                title=payload.episode_title.strip() or f"{sk} 对话摘要",
-                summary=payload.episode_summary.strip() or payload.episode_title.strip(),
-                session_key=sk,
-                event_time_start=ts_start,
-                event_time_end=ts_end,
-                keywords=list(payload.keywords),
-                source="sleep_time",
-            )
-            episodes_added += 1
-
         # Process profile updates FIRST (excluding peer_bot/self) so canonical person_ids exist
         # before fact claims are linked!
         profiles_updated_count = 0
@@ -740,8 +727,8 @@ class FishHarnessApp:
             uid = str(prof.user_id or "").strip()
             if not uid or uid.lower() in _PLACEHOLDER_TOKENS or uid in excluded_bot_uids:
                 continue
-            existing = self.memory_engine.get_person_profile(uid)
-            pid = existing["person_id"] if existing else f"qq_{uid}"
+            pid = self.memory_engine.person_id_for_user(uid) or f"qq_{uid}"
+            existing = self.memory_engine.get_session_profile_by_id(session_key, pid)
             existing_text = existing["profile_text"] if existing else ""
             raw_delta = str(prof.summary_delta or "").strip()
             if uid != self.config.owner_qq:
@@ -755,6 +742,7 @@ class FishHarnessApp:
             )
             self.memory_engine.upsert_person_profile(
                 person_id=pid,
+                session_key=session_key,
                 user_id=uid,
                 canonical_name=prof.canonical_name.strip() or (existing["canonical_name"] if existing else uid),
                 profile_text=merged_text,
@@ -783,10 +771,8 @@ class FishHarnessApp:
 
             canonical_pid = ""
             if raw_uid:
-                existing_prof = self.memory_engine.get_person_profile(raw_uid)
-                if existing_prof is not None:
-                    canonical_pid = str(existing_prof["person_id"])
-                else:
+                canonical_pid = self.memory_engine.person_id_for_user(raw_uid) or ""
+                if not canonical_pid:
                     claims_unmapped_person_id_count += 1
 
             res = await self.memory_engine.upsert_fact_async(
@@ -815,6 +801,22 @@ class FishHarnessApp:
                         claims_embedded_count += 1
                 except Exception:
                     pass
+
+        # The episode is the recovery checkpoint if sleep_time_state.json is
+        # missing. Only publish it once all profile and claim writes succeeded.
+        episodes_added = 0
+        if payload.episode_title.strip() or payload.episode_summary.strip():
+            self.memory_engine.add_episode(
+                title=payload.episode_title.strip() or f"{sk} 对话摘要",
+                summary=payload.episode_summary.strip() or payload.episode_title.strip(),
+                session_key=sk,
+                event_time_start=ts_start,
+                event_time_end=ts_end,
+                keywords=list(payload.keywords),
+                evidence_ids=[f"session_event:{e.seq}" for e in events],
+                source="sleep_time",
+            )
+            episodes_added += 1
 
         return {
             "claims_added": claims_added,

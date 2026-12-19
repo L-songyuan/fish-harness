@@ -87,9 +87,9 @@ class _VectorIndexCache:
         self.db = db
         self._lock = threading.RLock()
         self._dirty = True
-        self._entry_ids: list[str] = []
-        self._matrix: np.ndarray | None = None
-        self._dim: int = 0
+        # Each dimension is an independent vector space. Rows for one chat
+        # form a contiguous slice, so a scoped query does no cross-chat matmul.
+        self._matrices: dict[int, tuple[list[str], np.ndarray, dict[str, tuple[int, int]]]] = {}
 
     def invalidate(self) -> None:
         with self._lock:
@@ -98,48 +98,35 @@ class _VectorIndexCache:
     def _reload_locked(self) -> None:
         rows = self.db.connect().execute(
             """
-            SELECT mv.entry_id, mv.dimension, mv.vector_blob
+            SELECT mv.entry_id, mv.dimension, mv.vector_blob, me.session_key
             FROM memory_vectors mv
             INNER JOIN memory_entries me ON me.entry_id = mv.entry_id
             WHERE me.is_retracted = 0
-            ORDER BY mv.entry_id ASC
+            ORDER BY me.session_key, mv.entry_id
             """
-        ).fetchall()
-        if not rows:
-            self._entry_ids = []
-            self._matrix = None
-            self._dim = 0
-            self._dirty = False
-            return
-
-        # Group by the dominant dimension so mixed test dimensions cannot crash reshape.
-        first_dim = int(rows[0]["dimension"])
-        ids: list[str] = []
-        vecs: list[np.ndarray] = []
-        expected_bytes = first_dim * 4
+        )
+        groups: dict[int, list[tuple[str, str, np.ndarray]]] = {}
         for row in rows:
-            if int(row["dimension"]) != first_dim:
-                continue
+            dim = int(row["dimension"])
             blob = row["vector_blob"]
-            if not isinstance(blob, (bytes, bytearray, memoryview)) or len(blob) != expected_bytes:
+            if dim <= 0 or not isinstance(blob, (bytes, bytearray, memoryview)) or len(blob) != dim * 4:
                 continue
             arr = np.frombuffer(blob, dtype="<f4")
-            if arr.shape != (first_dim,):
-                continue
-            ids.append(str(row["entry_id"]))
-            vecs.append(arr)
+            if np.isfinite(arr).all():
+                groups.setdefault(dim, []).append((str(row["session_key"]), str(row["entry_id"]), arr))
 
-        if not vecs:
-            self._entry_ids = []
-            self._matrix = None
-            self._dim = 0
-        else:
-            mat = np.vstack(vecs).astype(np.float32, copy=False)
-            norms = np.linalg.norm(mat, axis=1, keepdims=True)
-            norms = np.where(norms > 1e-12, norms, 1.0)
-            self._matrix = mat / norms
-            self._entry_ids = ids
-            self._dim = first_dim
+        self._matrices.clear()
+        for dim, entries in groups.items():
+            ids = []
+            bounds: dict[str, tuple[int, int]] = {}
+            for i, (session, eid, _) in enumerate(entries):
+                start = bounds[session][0] if session in bounds else i
+                bounds[session] = (start, i + 1)
+                ids.append(eid)
+            matrix = np.vstack([arr for _, _, arr in entries])
+            norms = np.linalg.norm(matrix, axis=1, keepdims=True)
+            matrix /= np.where(norms > 1e-12, norms, 1.0)
+            self._matrices[dim] = (ids, matrix, bounds)
         self._dirty = False
 
     def search(
@@ -147,45 +134,36 @@ class _VectorIndexCache:
         query_vec: Sequence[float] | np.ndarray,
         *,
         top_k: int = 20,
-        allowed_ids: set[str] | None = None,
+        session_key: str = "",
     ) -> list[tuple[str, float]]:
         with self._lock:
             if self._dirty:
                 self._reload_locked()
-            if self._matrix is None or not self._entry_ids:
-                return []
             q = np.asarray(query_vec, dtype=np.float32).reshape(-1)
-            if q.shape[0] != self._dim:
+            index = self._matrices.get(len(q))
+            if index is None:
                 return []
+            ids, matrix, bounds = index
+            start, stop = bounds.get(session_key, (0, 0)) if session_key else (0, len(ids))
             q_norm = float(np.linalg.norm(q))
-            if not np.isfinite(q_norm) or q_norm <= 1e-12:
+            if start == stop or not np.isfinite(q_norm) or q_norm <= 1e-12:
                 return []
-            q = q / q_norm
-            scores = self._matrix @ q
-            n = len(self._entry_ids)
-            if allowed_ids is not None:
-                candidates = [
-                    (self._entry_ids[i], float(scores[i]))
-                    for i in range(n)
-                    if self._entry_ids[i] in allowed_ids
-                ]
-                candidates.sort(key=lambda pair: pair[1], reverse=True)
-                return candidates[:top_k]
-
+            scores = matrix[start:stop] @ (q / q_norm)
+            n = len(scores)
             k = min(max(1, int(top_k)), n)
             if k < n:
                 idx = np.argpartition(scores, -k)[-k:]
                 idx = idx[np.argsort(scores[idx])[::-1]]
             else:
                 idx = np.argsort(scores)[::-1]
-            return [(self._entry_ids[int(i)], float(scores[int(i)])) for i in idx]
+            return [(ids[start + i], float(scores[i])) for i in idx]
 
     @property
     def size(self) -> int:
         with self._lock:
             if self._dirty:
                 self._reload_locked()
-            return len(self._entry_ids)
+            return sum(len(index[0]) for index in self._matrices.values())
 
 
 class MemoryEngine:
@@ -375,17 +353,23 @@ class MemoryEngine:
             updated_at=float(row["updated_at"]),
         )
 
-    def retract_pinned_fact(self, fact_id: str, reason: str = "") -> bool:
+    def retract_pinned_fact(
+        self, fact_id: str, reason: str = "", *, session_key: SessionKey | str | None = None
+    ) -> bool:
         fid = str(fact_id or "").strip()
         if not fid:
             return False
         now = time.time()
         entry_id = f"pin_entry:{fid}"
+        sk = _canon_session_str(session_key) if session_key is not None else None
         with self.db.transaction() as conn:
             cur = conn.execute(
-                "UPDATE pinned_facts SET is_active = 0, updated_at = ? WHERE id = ? AND is_active = 1",
-                (now, fid),
+                """UPDATE pinned_facts SET is_active = 0, updated_at = ?
+                   WHERE id = ? AND is_active = 1 AND (? IS NULL OR session_key = ?)""",
+                (now, fid, sk, sk),
             )
+            if not cur.rowcount:
+                return False
             conn.execute(
                 """
                 UPDATE memory_entries
@@ -395,10 +379,8 @@ class MemoryEngine:
                 (now, str(reason or "retracted"), now, now, entry_id),
             )
             conn.execute("DELETE FROM memory_fts WHERE entry_id = ?", (entry_id,))
-            changed = cur.rowcount > 0
-        if changed:
-            self._vector_cache.invalidate()
-        return changed
+        self._vector_cache.invalidate()
+        return True
 
     @staticmethod
     def verify_owner_memory_acl(ctx: ToolContext) -> tuple[bool, str, InboundEvent | None]:
@@ -422,7 +404,10 @@ class MemoryEngine:
         owner_events = [
             ev
             for ev in ctx.inbound_batch
-            if str(ev.sender_id).strip() == owner_qq and ev.sender_role == "owner"
+            if not ev.context_only
+            and ev.session_key == ctx.session_key
+            and str(ev.sender_id).strip() == owner_qq
+            and ev.sender_role == "owner"
         ]
         if not owner_events:
             return False, "sender_is_not_owner", None
@@ -514,15 +499,17 @@ class MemoryEngine:
                     seen.add(line)
                     hits.append(line)
 
-        # 2. Exact person alias matches from person_aliases -> person_profiles.
+        # 2. Match both the alias and the name in this chat, never the admin snapshot.
         conn = self.db.connect()
         alias_rows = conn.execute(
             """
-            SELECT pa.alias, pp.user_id, pp.canonical_name
+            SELECT pa.alias, pp.user_id, sp.canonical_name
             FROM person_aliases pa
-            INNER JOIN person_profiles pp ON pp.person_id = pa.person_id
-            WHERE LENGTH(pa.alias) >= 2
-            """
+            JOIN person_profiles pp ON pp.person_id = pa.person_id
+            JOIN session_person_profiles sp ON sp.person_id = pa.person_id AND sp.session_key = pa.group_id
+            WHERE pa.group_id = ? AND LENGTH(pa.alias) >= 2
+            """,
+            (_canon_session_str(session_key),),
         ).fetchall()
         for row in alias_rows:
             al = str(row["alias"] or "").strip()
@@ -688,7 +675,7 @@ class MemoryEngine:
         if not eid:
             return False
         if eid.startswith("pin_"):
-            return self.retract_pinned_fact(eid, reason=reason)
+            return self.retract_pinned_fact(eid.removeprefix("pin_entry:"), reason=reason, session_key=session_key)
         now = time.time()
         sk = _canon_session_str(session_key) if session_key else None
         with self.db.transaction() as conn:
@@ -697,7 +684,7 @@ class MemoryEngine:
                     """
                     UPDATE memory_entries
                     SET is_retracted = 1, retracted_at = ?, retract_reason = ?, valid_to = ?, updated_at = ?
-                    WHERE entry_id = ? AND is_retracted = 0 AND (session_key = '' OR session_key = ?)
+                    WHERE entry_id = ? AND is_retracted = 0 AND session_key = ?
                     """,
                     (now, str(reason), now, now, eid, sk),
                 )
@@ -712,11 +699,6 @@ class MemoryEngine:
                 )
             if cur.rowcount > 0:
                 conn.execute("DELETE FROM memory_fts WHERE entry_id = ?", (eid,))
-                if eid.startswith("pin_entry:"):
-                    conn.execute(
-                        "UPDATE pinned_facts SET is_active = 0, updated_at = ? WHERE id = ?",
-                        (now, eid[len("pin_entry:") :]),
-                    )
                 self._vector_cache.invalidate()
                 return True
         return False
@@ -785,11 +767,11 @@ class MemoryEngine:
                     """
                     SELECT entry_id, bm25(memory_fts) AS rank
                     FROM memory_fts
-                    WHERE memory_fts MATCH ?
+                    WHERE memory_fts MATCH ? AND (? = '' OR session_key = ?)
                     ORDER BY rank ASC
                     LIMIT 60
                     """,
-                    (fts_query,),
+                    (fts_query, sk, sk),
                 ).fetchall()
                 for rank_idx, r in enumerate(fts_rows):
                     eid = str(r["entry_id"])
@@ -804,10 +786,11 @@ class MemoryEngine:
                 """
                 SELECT entry_id FROM memory_entries
                 WHERE is_retracted = 0 AND (content LIKE ? OR fact_key LIKE ?)
+                  AND (? = '' OR session_key = ?)
                 ORDER BY updated_at DESC
                 LIMIT 30
                 """,
-                (like, like),
+                (like, like, sk, sk),
             ).fetchall()
             for r in sub_rows:
                 eid = str(r["entry_id"])
@@ -816,7 +799,7 @@ class MemoryEngine:
         # --- Layer 2B: In-memory numpy float32 cosine similarity ---
         vec_scores: dict[str, float] = {}
         if query_vector is not None:
-            for eid, cos in self._vector_cache.search(query_vector, top_k=40):
+            for eid, cos in self._vector_cache.search(query_vector, top_k=40, session_key=sk):
                 if cos > 0.0:
                     vec_scores[eid] = cos
 
@@ -832,7 +815,7 @@ class MemoryEngine:
                     continue
                 row_sk = str(row["session_key"] or "")
                 row_pid = str(row["person_id"] or "")
-                if sk and row_sk and row_sk != sk and row["scope_type"] == "chat":
+                if sk and row_sk != sk:
                     continue
                 if pid and row_pid and row_pid != pid:
                     continue
@@ -878,7 +861,7 @@ class MemoryEngine:
                 ep_rows = conn.execute(
                     """
                     SELECT * FROM episodes
-                    WHERE (session_key = '' OR session_key = ?)
+                    WHERE session_key = ?
                       AND (title LIKE ? OR summary LIKE ? OR keywords_json LIKE ?)
                     ORDER BY COALESCE(event_time_start, created_at) DESC
                     LIMIT 10
@@ -1044,6 +1027,28 @@ class MemoryEngine:
             self._stale_profile_ids.clear()
             return ids
 
+    def person_id_for_user(self, user_id: str, *, platform: str = "qq") -> str | None:
+        """Resolve identity without matching another person's nickname or loading any biography."""
+        row = self.db.connect().execute(
+            """SELECT person_id FROM person_profiles WHERE platform = ? AND user_id = ?
+               ORDER BY updated_at DESC, person_id LIMIT 1""",
+            (platform, user_id),
+        ).fetchone()
+        return str(row["person_id"]) if row else None
+
+    def get_session_profile_by_id(
+        self, session_key: SessionKey | str, person_id: str
+    ) -> dict[str, Any] | None:
+        """Indexed lookup for host-resolved identities, independent of nicknames and aliases."""
+        sk = SessionKey.parse(session_key).canonical
+        row = self.db.connect().execute(
+            """SELECT sp.*, p.platform, p.user_id
+               FROM session_person_profiles sp JOIN person_profiles p ON p.person_id = sp.person_id
+               WHERE sp.session_key = ? AND sp.person_id = ?""",
+            (sk, person_id),
+        ).fetchone()
+        return self._hydrate_profile_row(row, now=time.time(), sk=sk) if row else None
+
     def upsert_person_profile(
         self,
         *,
@@ -1057,14 +1062,28 @@ class MemoryEngine:
         platform: str = "qq",
         ttl_seconds: float = 86400.0,
         source_note: str = "harness",
+        session_key: SessionKey | str | None = None,
     ) -> dict[str, Any]:
+        session = SessionKey.parse(session_key) if session_key is not None else None
+        sk = session.canonical if session else ""
         now = time.time()
         expires_at = now + max(60.0, float(ttl_seconds))
         with self.db.transaction() as conn:
-            existing = conn.execute(
+            identity = conn.execute(
                 "SELECT * FROM person_profiles WHERE person_id = ?",
                 (person_id,),
             ).fetchone()
+            eff_uid = user_id or (str(identity["user_id"]) if identity else "")
+            existing = identity
+            if session:
+                if identity and (identity["platform"] != platform or identity["user_id"] != eff_uid):
+                    raise ValueError("Profile identity mismatch")
+                existing = conn.execute(
+                    "SELECT * FROM session_person_profiles WHERE session_key = ? AND person_id = ?",
+                    (sk, person_id),
+                ).fetchone()
+                if group_cards is not None:
+                    group_cards = {k: v for k, v in group_cards.items() if session.is_group and k == session.chat_id}
             new_ver = (int(existing["profile_version"]) + 1) if existing else 1
             eff_override = (
                 str(manual_override)
@@ -1077,18 +1096,30 @@ class MemoryEngine:
                 else (json.loads(existing["group_cards_json"] or "{}") if existing else {})
             )
             eff_text = profile_text or (str(existing["profile_text"]) if existing else "")
-            eff_uid = user_id or (str(existing["user_id"]) if existing else "")
             eff_name = canonical_name or (str(existing["canonical_name"]) if existing else eff_uid)
+            if session:
+                # Create a bare directory entry, without publishing a chat name or summary.
+                conn.execute(
+                    """INSERT OR IGNORE INTO person_profiles (person_id, platform, user_id, updated_at, source_note)
+                       VALUES (?, ?, ?, ?, 'identity')""",
+                    (person_id, platform, eff_uid, now),
+                )
+                table = "session_person_profiles"
+                keys = "session_key, person_id"
+                values = (sk, person_id)
+            else:
+                table = "person_profiles"
+                keys = "person_id, platform, user_id"
+                values = (person_id, platform, eff_uid)
+            # Only fixed table and column names are interpolated. All profile data is bound.
             conn.execute(
-                """
-                INSERT INTO person_profiles (
-                    person_id, platform, user_id, canonical_name, group_cards_json,
-                    profile_text, manual_override, profile_version, updated_at,
-                    expires_at, stale, source_note
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
-                ON CONFLICT(person_id) DO UPDATE SET
-                    platform=excluded.platform,
-                    user_id=excluded.user_id,
+                f"""
+                INSERT INTO {table} (
+                    {keys}, canonical_name, group_cards_json, profile_text, manual_override,
+                    profile_version, updated_at, expires_at, stale, source_note
+                ) VALUES ({", ".join("?" for _ in values)}, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+                ON CONFLICT DO UPDATE SET
+                    {"" if session else "platform=excluded.platform, user_id=excluded.user_id,"}
                     canonical_name=excluded.canonical_name,
                     group_cards_json=excluded.group_cards_json,
                     profile_text=excluded.profile_text,
@@ -1100,9 +1131,7 @@ class MemoryEngine:
                     source_note=excluded.source_note
                 """,
                 (
-                    person_id,
-                    platform,
-                    eff_uid,
+                    *values,
                     eff_name,
                     json.dumps(eff_cards, ensure_ascii=False),
                     eff_text,
@@ -1113,24 +1142,29 @@ class MemoryEngine:
                     source_note,
                 ),
             )
+            # Use canonical group:/private: keys in the legacy group_id column.
+            # Imported raw group IDs and empty (unattributed) aliases remain admin-only.
             for al in aliases or []:
                 al_clean = str(al).strip()
                 if al_clean:
                     conn.execute(
                         """
                         INSERT INTO person_aliases (person_id, alias, group_id, first_seen, last_seen)
-                        VALUES (?, ?, '', ?, ?)
+                        VALUES (?, ?, ?, ?, ?)
                         ON CONFLICT(person_id, alias, group_id) DO UPDATE SET last_seen=excluded.last_seen
                         """,
-                        (person_id, al_clean, now, now),
+                        (person_id, al_clean, sk, now, now),
                     )
+        if session:
+            return self.get_session_profile_by_id(session, person_id) or {}
         return self.get_person_profile(person_id) or {}
 
-    def _hydrate_profile_row(self, row: Any, *, now: float) -> dict[str, Any]:
+    def _hydrate_profile_row(self, row: Any, *, now: float, sk: str | None = None) -> dict[str, Any]:
         pid = str(row["person_id"])
         alias_rows = self.db.connect().execute(
-            "SELECT DISTINCT alias FROM person_aliases WHERE person_id = ? ORDER BY last_seen DESC LIMIT 12",
-            (pid,),
+            """SELECT DISTINCT alias FROM person_aliases
+               WHERE person_id = ? AND (? IS NULL OR group_id = ?) ORDER BY last_seen DESC LIMIT 12""",
+            (pid, sk, sk),
         ).fetchall()
         aliases = [str(r["alias"]) for r in alias_rows if r["alias"]]
         try:
@@ -1166,16 +1200,35 @@ class MemoryEngine:
             "source_note": str(row["source_note"] or ""),
         }
 
-    def get_person_profile(self, identifier: str) -> dict[str, Any] | None:
-        """Non-blocking instant SQLite profile lookup by user_id, person_id, name, or alias."""
+    def get_person_profile(
+        self, identifier: str, *, session_key: SessionKey | str | None = None
+    ) -> dict[str, Any] | None:
+        """Read one chat's profile. Omitting session_key selects the administrative projection."""
         ident = str(identifier or "").strip()
         if not ident:
             return None
         now = time.time()
         conn = self.db.connect()
+        if session_key is not None:
+            sk = SessionKey.parse(session_key).canonical
+            row = conn.execute(
+                """
+                SELECT sp.*, p.platform, p.user_id
+                FROM session_person_profiles sp JOIN person_profiles p ON p.person_id = sp.person_id
+                WHERE sp.session_key = ? AND (
+                    p.user_id = ? OR sp.person_id = ? OR sp.canonical_name = ? OR EXISTS (
+                        SELECT 1 FROM person_aliases a WHERE a.person_id = sp.person_id
+                        AND a.group_id = sp.session_key AND a.alias = ? COLLATE NOCASE
+                    )
+                )
+                ORDER BY (p.user_id = ?) DESC, (sp.person_id = ?) DESC, sp.updated_at DESC LIMIT 1
+                """,
+                (sk, ident, ident, ident, ident, ident, ident),
+            ).fetchone()
+            return self._hydrate_profile_row(row, now=now, sk=sk) if row else None
         row = conn.execute(
             """
-            SELECT * FROM person_profiles
+            SELECT * FROM latest_person_profiles
             WHERE user_id = ? OR person_id = ? OR canonical_name = ?
             ORDER BY updated_at DESC
             LIMIT 1
@@ -1185,7 +1238,7 @@ class MemoryEngine:
         if row is None:
             row = conn.execute(
                 """
-                SELECT pp.* FROM person_profiles pp
+                SELECT pp.* FROM latest_person_profiles pp
                 INNER JOIN person_aliases pa ON pa.person_id = pp.person_id
                 WHERE LOWER(pa.alias) = LOWER(?)
                 ORDER BY pa.last_seen DESC
@@ -1202,11 +1255,12 @@ class MemoryEngine:
         identifier: str,
         *,
         timeout_s: float = 1.5,
+        session_key: SessionKey | str | None = None,
     ) -> dict[str, Any] | None:
         """C5 hard-capped non-blocking profile reader (<=1.5s, never runs synchronous LLM)."""
         try:
             return await asyncio.wait_for(
-                asyncio.to_thread(self.get_person_profile, identifier),
+                asyncio.to_thread(self.get_person_profile, identifier, session_key=session_key),
                 timeout=max(0.05, float(timeout_s)),
             )
         except TimeoutError:
@@ -1218,11 +1272,20 @@ class MemoryEngine:
         user_ids: Sequence[str],
     ) -> list[PersonProfileSummary]:
         """Fast synchronous profile loader directly compatible with ``AgentLoop.profile_loader``."""
-        del session_key
         summaries: list[PersonProfileSummary] = []
         for uid in user_ids:
-            prof = self.get_person_profile(str(uid))
+            pid = self.person_id_for_user(str(uid))
+            if not pid:
+                continue
+            prof = self.get_session_profile_by_id(session_key, pid)
             if not prof:
+                # Legacy directory entries may identify a speaker, never supply unscoped text.
+                legacy = self.db.connect().execute(
+                    "SELECT 1 FROM person_profiles WHERE person_id = ? AND source_note != 'identity'",
+                    (pid,),
+                ).fetchone()
+                if legacy:
+                    summaries.append(PersonProfileSummary(user_id=str(uid), canonical_name=str(uid)))
                 continue
             raw_summary = prof["effective_profile"]
             compact = " ".join(
@@ -1245,7 +1308,7 @@ class MemoryEngine:
         safe_limit = max(1, min(500, int(limit)))
         now = time.time()
         rows = self.db.connect().execute(
-            "SELECT * FROM person_profiles ORDER BY updated_at DESC LIMIT ?",
+            "SELECT * FROM latest_person_profiles ORDER BY updated_at DESC LIMIT ?",
             (safe_limit,),
         ).fetchall()
         return [self._hydrate_profile_row(r, now=now) for r in rows]

@@ -62,6 +62,13 @@ CREATE TABLE IF NOT EXISTS session_events (
 CREATE INDEX IF NOT EXISTS idx_session_events_key_seq
     ON session_events(session_key, seq);
 
+CREATE INDEX IF NOT EXISTS idx_session_events_activity
+    ON session_events(session_key, timestamp);
+CREATE INDEX IF NOT EXISTS idx_inbound_session_seq
+    ON session_events(session_key, seq) WHERE kind = 'inbound_batch';
+CREATE INDEX IF NOT EXISTS idx_notes_session_seq
+    ON session_events(session_key, seq) WHERE kind = 'system_note';
+
 CREATE TABLE IF NOT EXISTS surface_compactions (
     compaction_id INTEGER PRIMARY KEY AUTOINCREMENT,
     session_key TEXT NOT NULL,
@@ -160,6 +167,44 @@ CREATE INDEX IF NOT EXISTS idx_person_profiles_platform_user
 CREATE INDEX IF NOT EXISTS idx_person_profiles_user_id
     ON person_profiles(user_id);
 
+-- Keep the original table as the identity directory and unscoped legacy data.
+-- Never infer a chat for legacy text, names or aliases.
+CREATE TABLE IF NOT EXISTS session_person_profiles (
+    session_key TEXT NOT NULL,
+    person_id TEXT NOT NULL REFERENCES person_profiles(person_id),
+    canonical_name TEXT NOT NULL,
+    profile_text TEXT NOT NULL,
+    manual_override TEXT NOT NULL DEFAULT '',
+    group_cards_json TEXT NOT NULL DEFAULT '{}',
+    profile_version INTEGER NOT NULL,
+    updated_at REAL NOT NULL,
+    expires_at REAL,
+    stale INTEGER NOT NULL DEFAULT 0,
+    source_note TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (session_key, person_id)
+);
+CREATE INDEX IF NOT EXISTS idx_session_profiles_person_time
+    ON session_person_profiles(person_id, updated_at DESC);
+
+-- Administrative projection only. One row per person, never a merged biography.
+CREATE VIEW IF NOT EXISTS latest_person_profiles AS
+SELECT p.person_id, p.platform, p.user_id,
+       COALESCE(s.canonical_name, p.canonical_name) AS canonical_name,
+       p.group_cards_json,
+       COALESCE(s.profile_text, p.profile_text) AS profile_text,
+       COALESCE(NULLIF(p.manual_override, ''), s.manual_override, '') AS manual_override,
+       COALESCE(s.profile_version, p.profile_version) AS profile_version,
+       COALESCE(s.updated_at, p.updated_at) AS updated_at,
+       CASE WHEN s.person_id IS NULL THEN p.expires_at ELSE s.expires_at END AS expires_at,
+       COALESCE(s.stale, p.stale) AS stale,
+       COALESCE(s.source_note, p.source_note) AS source_note
+FROM person_profiles p
+LEFT JOIN session_person_profiles s ON s.rowid = (
+    SELECT rowid FROM session_person_profiles
+    WHERE person_id = p.person_id AND updated_at >= p.updated_at
+    ORDER BY updated_at DESC LIMIT 1
+);
+
 CREATE TABLE IF NOT EXISTS person_aliases (
     person_id TEXT NOT NULL,
     alias TEXT NOT NULL,
@@ -170,6 +215,8 @@ CREATE TABLE IF NOT EXISTS person_aliases (
 );
 CREATE INDEX IF NOT EXISTS idx_person_aliases_alias
     ON person_aliases(alias);
+CREATE INDEX IF NOT EXISTS idx_person_aliases_session
+    ON person_aliases(group_id, alias);
 
 CREATE TABLE IF NOT EXISTS episodes (
     episode_id TEXT PRIMARY KEY,

@@ -1454,7 +1454,7 @@ def create_gui_app(
             """
             SELECT person_id, platform, user_id, canonical_name, group_cards_json,
                    profile_text, manual_override, profile_version, updated_at, expires_at, stale
-            FROM person_profiles
+            FROM latest_person_profiles
             ORDER BY updated_at DESC
             """
         ).fetchall()

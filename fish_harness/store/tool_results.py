@@ -125,6 +125,7 @@ class ToolResultStore:
         offset: int = 0,
         limit: int = DEFAULT_READ_LIMIT,
         keyword: str = "",
+        session_key: str | None = None,
     ) -> dict[str, Any]:
         """Read a slice or keyword matches from a persisted tool result."""
         conn = self.db.connect()
@@ -132,9 +133,9 @@ class ToolResultStore:
             """
             SELECT result_id, tool_name, full_text, char_count, created_at
             FROM tool_results
-            WHERE result_id = ?
+            WHERE result_id = ? AND (? IS NULL OR session_key = ?)
             """,
-            (str(result_id).strip(),),
+            (str(result_id).strip(), session_key, session_key),
         ).fetchone()
         if row is None:
             return {
