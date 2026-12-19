@@ -114,10 +114,10 @@ source .venv/bin/activate
 pip install fish_harness-*.whl
 ```
 
-或者通过 Git 检出对应稳定版 Tag（例如 `v0.3.0`）：
+或者通过 Git 检出对应稳定版 Tag（例如 `v0.3.1`）：
 
 ```bash
-git clone --branch v0.3.0 https://github.com/bianwuqiong/fish-harness.git
+git clone --branch v0.3.1 https://github.com/bianwuqiong/fish-harness.git
 cd fish-harness
 
 python -m venv .venv

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "fish-harness"
-version = "0.3.0"
+version = "0.3.1"
 description = "DeepSeek-V4.1 native single-brain social agent harness for OneBot v11 / QQ, inspired by Codex & DeepSeek Harness, with real-time Trace Web GUI"
 readme = "README.md"
 license = {text = "Apache-2.0"}
