@@ -12,7 +12,7 @@ from fish_harness.types import BubbleSpec, DeliveryReceipt, InboundEvent, Sessio
 # A one-character nickname can occur inside common words ("摸鱼", "烤鱼").
 # Keep a narrow set of unpunctuated vocatives, e.g. "鱼你怎么看".
 _VOCATIVE = re.compile(r"^(?:你|您|在吗|在不在|帮我|帮忙|请问|觉得呢|怎么看|来一下|早安|晚安|早呀|早啊|你好)")
-_BOUNDARY = " \t\r\n，,。.!！?？~～、:：;；"
+_BOUNDARY = " \t\r\n，,。.!！?？~～:：;；"
 
 
 def addressed_by_name(text: str, aliases: Sequence[str]) -> bool:
@@ -153,16 +153,12 @@ def select_cues(
     now: float,
 ) -> tuple[list[str], list[str]]:
     """Select at most two session-local cues. A pending topic may be resurfaced once."""
-    speakers = {
-        ev.sender_id
-        for ev in active
-        if ev.sender_role in ("human", "owner")
-        and not ev.context_only
-        and not ev.is_forward
-        and not ev.quote
-        and not ev.mentioned_ids
-    }
-    texts = [ev.text for ev in active if not ev.context_only and not ev.is_forward]
+    humans = [
+        ev for ev in active
+        if ev.sender_role in ("human", "owner") and not ev.context_only and not ev.is_forward
+    ]
+    speakers = {ev.sender_id for ev in humans if not ev.quote and not ev.mentioned_ids}
+    texts = [ev.text for ev in humans]
     result: list[str] = []
     consumed: list[str] = []
     seen: set[tuple[str, str]] = set()

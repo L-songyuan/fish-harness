@@ -725,6 +725,7 @@ class OutboundDeliveryWorker:
             abort_event=abort_event if abort_event is not None else asyncio.Event(),
             on_first_shipped=on_first_shipped,
             allow_auto_forward=allow_auto_forward,
+            is_current=is_current,
         )
 
 

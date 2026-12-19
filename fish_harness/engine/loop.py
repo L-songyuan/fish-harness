@@ -12,6 +12,7 @@ import time
 import uuid
 from collections import deque
 from dataclasses import dataclass, field
+from itertools import islice
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Protocol, Sequence, runtime_checkable
 
@@ -89,7 +90,11 @@ class InMemoryEventStore:
         return list(self._events.get(session_key.canonical, []))
 
     def recent_notes(self, session_key: SessionKey) -> list[SessionEvent]:
-        return [e for e in self._events.get(session_key.canonical, ()) if e.kind == "system_note"][-64:][::-1]
+        cues = (
+            e for e in reversed(self._events.get(session_key.canonical, ()))
+            if e.kind == "system_note" and isinstance(e.payload.get("social_cue"), dict)
+        )
+        return list(islice(cues, 64))
 
     def add_compaction(self, compaction: SurfaceCompaction) -> None:
         key = compaction.session_key.canonical
@@ -766,6 +771,10 @@ class AgentLoop:
         specs_by_name = {spec.name: spec for spec in static_tools}
         shown_emoji_ids = self._session_shown_emoji_ids.setdefault(session_key.canonical, set())
         active_inbound = [ev for ev in in_mem_batch if not ev.context_only]
+        cue_sources = [
+            ev for ev in active_inbound
+            if ev.session_key == session_key and ev.sender_id not in peer_ids and ev.sender_id != self.config.bot_qq
+        ]
         is_context_only = bool(in_mem_batch) and not active_inbound
         is_scheduled_trigger = trigger_reason == "scheduled_task"
         tool_ctx_kwargs: dict[str, Any] = {
@@ -924,8 +933,8 @@ class AgentLoop:
 
             if record_inbound_event and persisted_batch_dicts:
                 read_notes = getattr(self.event_store, "recent_notes", None)
-                if cues_enabled and active_inbound and read_notes:
-                    cue_lines, consumed = select_cues(read_notes(session_key), active_inbound, started_at)
+                if cues_enabled and cue_sources and read_notes:
+                    cue_lines, consumed = select_cues(read_notes(session_key), cue_sources, started_at)
                     trace.conversation_cue_count = len(cue_lines)
                 turn_ctx_text = format_turn_context(
                     session_key=session_key,
@@ -1388,7 +1397,7 @@ class AgentLoop:
         ):
             cues = [{"type": "consumed", "speaker": uid} for uid in consumed]
             if action_taken == "stay_silent":
-                pending = pending_topic(active_inbound, (terminal_payload or {}).get("revisit_msg_id", ""))
+                pending = pending_topic(cue_sources, (terminal_payload or {}).get("revisit_msg_id", ""))
                 if pending:
                     cues.append(pending)
             for cue in cues:

@@ -23,6 +23,7 @@ from fish_harness.types import (
     LLMResponse,
     LLMToolCall,
     QuoteInfo,
+    SessionEvent,
     SessionKey,
 )
 
@@ -89,6 +90,8 @@ def make_actor(tmp_path, provider, *, store=None, status="sent", **opts):
         ("今晚吃烤鱼", False),
         ("我在摸鱼！", False),
         ("鱼香肉丝", False),
+        ("鱼、虾、蟹", False),
+        ("虾、鱼、蟹", False),
         ("fishbot你好", True),
         ("myFishBot2", False),
     ],
@@ -248,7 +251,8 @@ def test_forward_and_voice_receipts_use_their_actual_delivery_indices():
     assert [(m["kind"], m["text"]) for m in sent] == [("voice", "晚安")]
 
 
-async def test_cancel_after_first_bubble_stops_remaining_scheduled_messages(tmp_path):
+@pytest.mark.parametrize("method", ["deliver", "enqueue_and_deliver"])
+async def test_cancel_after_first_bubble_stops_remaining_scheduled_messages(tmp_path, method):
     shipped = []
 
     async def sender(*args):
@@ -258,7 +262,7 @@ async def test_cancel_after_first_bubble_stops_remaining_scheduled_messages(tmp_
     worker = OutboundDeliveryWorker(
         HarnessConfig(data_dir=tmp_path, bubble_delay_min_s=0, bubble_delay_max_s=0), sender
     )
-    outcome = await worker.deliver(
+    outcome = await getattr(worker, method)(
         GROUP,
         [BubbleSpec(text="一"), BubbleSpec(text="二")],
         outbound_enabled=True,
@@ -314,3 +318,52 @@ async def test_opt_out_does_not_persist_topic_or_assume_shadow_is_visible(tmp_pa
                 assert actor.agent_loop.get_last_bot_reply(GROUP) is None
         finally:
             await actor.close()
+
+
+@pytest.mark.parametrize("role", ["peer_bot", "system", "self"])
+def test_only_active_human_messages_can_recall_a_bot_quote(role):
+    note = SessionEvent(
+        session_key=GROUP, kind="system_note", timestamp=100,
+        payload={"social_cue": {"type": "self", "keyword": "北极站", "text": "就叫北极站吧"}},
+    )
+    events = [
+        msg("1", "北极站", sender_role=role),
+        msg("2", "北极站", sender_role="human", context_only=True),
+        msg("3", "北极站", sender_role="owner", is_forward=True),
+        msg("4", "不相关的提问"),
+    ]
+    assert select_cues([note], events, 200) == ([], [])
+    for human in ("human", "owner"):
+        assert len(select_cues([note], [msg("5", "北极站", sender_role=human)], 200)[0]) == 1
+
+
+def test_chat_notes_limit_counts_cues_only_in_both_stores(tmp_path):
+    from fish_harness.engine.loop import InMemoryEventStore
+
+    with HarnessDB(tmp_path / "notes.db") as db:
+        for store in (SessionEventStore(db), InMemoryEventStore()):
+            def add(key, payload):
+                store.append(SessionEvent(session_key=key, kind="system_note", timestamp=100, payload=payload))
+
+            for n in range(65):
+                add(GROUP, {"social_cue": {"type": "pending", "speaker": str(n)}})
+            add(OTHER, {"social_cue": {"type": "self", "keyword": "不应出现"}})
+            for _ in range(70):
+                add(GROUP, {"text": "superseded"})
+            add(GROUP, {"social_cue": None})
+            notes = store.recent_notes(GROUP)
+            assert [e.payload["social_cue"]["speaker"] for e in notes] == [str(n) for n in range(64, 0, -1)]
+
+
+async def test_direct_loop_does_not_use_a_known_peer_even_if_labeled_human(tmp_path):
+    provider = Script(action(revisit_msg_id="1"), action())
+    loop = make_actor(tmp_path, provider, peer_bots=[{"group_id": GROUP.chat_id, "qq": B}]).agent_loop
+    loop.event_store.append(SessionEvent(
+        session_key=GROUP, kind="system_note", timestamp=time.time() - 120,
+        payload={"social_cue": {"type": "self", "keyword": "北极站", "text": "就叫北极站吧"}},
+    ))
+    blocked = await loop.run_turn(GROUP, [msg("1", "北极站", B)])
+    assert blocked.trace.conversation_cue_count == 0
+    assert len(loop.event_store.recent_notes(GROUP)) == 1
+    valid = await loop.run_turn(GROUP, [msg("2", "北极站", A)])
+    assert valid.trace.conversation_cue_count == 1
