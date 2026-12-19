@@ -21,9 +21,9 @@ import logging
 import re
 import time
 
-from fish_harness.types import BubbleSpec, DeliveryReceipt, SessionKey, strip_internal_tags
+from fish_harness.types import BubbleSpec, DeliveryReceipt, QuoteInfo, SessionKey, strip_internal_tags
 from fish_harness.onebot.actions import OneBotActions, OutboundBlockedError
-from fish_harness.onebot.inbound import QuotePreviewCache
+from fish_harness.onebot.inbound import MAX_QUOTE_PREVIEW_CHARS, QuotePreviewCache
 from fish_harness.onebot.qq_face_map import find_qq_face_id_by_name
 
 
@@ -77,7 +77,7 @@ def _is_valid_qq_message_id(msg_id: Optional[str]) -> bool:
 
 def _is_valid_qq_user_id(user_id: Optional[str]) -> bool:
     s = str(user_id or "").strip()
-    return s.isascii() and s.isdecimal() and int(s) > 0
+    return bool(s and s[0] != "-" and _VALID_NUMERIC_ID_RE.fullmatch(s))
 
 
 def build_member_aliases(
@@ -585,12 +585,16 @@ class OneBotOutboundCodec:
         self,
         actions: OneBotActions,
         *,
+        bot_qq: str = "",
+        nickname: str = "FishBot",
         quote_cache: Optional[QuotePreviewCache] = None,
         emoji_path_resolver: Optional[Callable[[str], Optional[Path]]] = None,
         convert_face_slash: bool = False,
         log: Optional[logging.Logger] = None,
     ) -> None:
         self._actions = actions
+        self._bot_qq = bot_qq
+        self._nickname = nickname
         self._quote_cache = quote_cache
         self._emoji_path_resolver = emoji_path_resolver
         self._convert_face_slash = bool(convert_face_slash)
@@ -623,7 +627,10 @@ class OneBotOutboundCodec:
 
         segments: List[Dict[str, Any]] = []
 
-        if _is_valid_qq_message_id(bubble.quote_msg_id):
+        if _is_valid_qq_message_id(bubble.quote_msg_id) and not (
+            self._quote_cache is not None and session_key is not None
+            and self._quote_cache.is_recalled(session_key, str(bubble.quote_msg_id))
+        ):
             segments.append({"type": "reply", "data": {"id": str(bubble.quote_msg_id).strip()}})
 
         for uid in bubble.at_user_ids:
@@ -800,6 +807,19 @@ class OneBotOutboundCodec:
         data = response.get("data") if isinstance(response.get("data"), Mapping) else {}
         sent_msg_id = str(data.get("message_id") or "").strip() or None
         status = "dry_run" if response.get("dry_run") is True else "sent"
+        # Use actual wire segments: a record has no text and missing media may be omitted.
+        if status == "sent" and self._quote_cache is not None and self._bot_qq and _is_valid_qq_message_id(sent_msg_id):
+            kinds = {seg["type"] for seg in segments}
+            labels = {"face": "[表情]", "image": "[图片]", "record": "[语音消息]"}
+            preview = "".join(
+                seg["data"]["text"] if seg["type"] == "text" else labels.get(seg["type"], "")
+                for seg in segments
+            ).strip()
+            self._quote_cache.put(session_key, QuoteInfo(
+                msg_id=sent_msg_id, sender_id=self._bot_qq, sender_name=self._nickname,
+                sender_role="self", text_preview=preview[:MAX_QUOTE_PREVIEW_CHARS],
+                has_image="image" in kinds, has_voice="record" in kinds,
+            ))
         return DeliveryReceipt(
             bubble_index=bubble_index,
             status=status,
@@ -952,6 +972,12 @@ class OneBotOutboundCodec:
         data = response.get("data") if isinstance(response.get("data"), Mapping) else {}
         sent_msg_id = str(data.get("message_id") or "").strip() or None
         status = "dry_run" if response.get("dry_run") is True else "sent"
+        if status == "sent" and self._quote_cache is not None and bot_qq and _is_valid_qq_message_id(sent_msg_id):
+            self._quote_cache.put(session_key, QuoteInfo(
+                msg_id=sent_msg_id, sender_id=bot_qq, sender_name=eff_nickname,
+                sender_role="self", text_preview=text_preview,
+                has_image=any(seg["type"] == "image" for node in nodes for seg in node["data"]["content"]),
+            ))
         return DeliveryReceipt(
             bubble_index=0,
             status=status,

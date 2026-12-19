@@ -94,6 +94,7 @@ class QuotePreviewCache:
     def __init__(self, max_entries: int = 2000) -> None:
         self._max_entries = max(16, int(max_entries))
         self._entries: OrderedDict[Tuple[str, str], QuoteInfo] = OrderedDict()
+        self._recalled: OrderedDict[tuple[str, str], str] = OrderedDict()
 
     def _key(self, session_key: SessionKey | str, msg_id: str) -> Tuple[str, str]:
         sk = session_key.canonical if isinstance(session_key, SessionKey) else str(session_key).strip()
@@ -119,10 +120,28 @@ class QuotePreviewCache:
         if not info.msg_id or info.msg_id == "0":
             return
         key = self._key(session_key, info.msg_id)
+        if key in self._recalled:
+            return
         self._entries[key] = info
         self._entries.move_to_end(key)
         while len(self._entries) > self._max_entries:
             self._entries.popitem(last=False)
+
+    def recall(self, session_key: SessionKey, msg_id: str, sender_id: str) -> bool:
+        """Forget a preview and prevent a late decode or get_msg from restoring it."""
+        key = self._key(session_key, msg_id)
+        item = self._entries.get(key)
+        if key in self._recalled or (item and item.sender_id and item.sender_id != sender_id):
+            return False
+        self._entries.pop(key, None)
+        self._recalled[key] = sender_id
+        if len(self._recalled) > self._max_entries:
+            self._recalled.popitem(last=False)
+        return True
+
+    def is_recalled(self, session_key: SessionKey | str, msg_id: str, sender_id: str = "") -> bool:
+        author = self._recalled.get(self._key(session_key, msg_id))
+        return author is not None and (not sender_id or author == sender_id)
 
     def get_sender_role(self, session_key: SessionKey | str, msg_id: str) -> Optional[SenderRole]:
         item = self.get(session_key, msg_id)
@@ -579,6 +598,11 @@ class OneBotInboundCodec:
         combined_text = re.sub(r"[ \t]{2,}", " ", combined_text).strip()
         forward_preview = "\n".join(forward_previews).strip() if forward_previews else None
 
+        # A later slow segment may have yielded to a recall of the quote or this message.
+        if self._quote_cache.is_recalled(session_key, msg_id, sender_id):
+            return None
+        if quote_info and self._quote_cache.is_recalled(session_key, quote_info.msg_id):
+            quote_info = None
         event = InboundEvent(
             event_id=f"ob_{session_key.canonical}_{msg_id}_{uuid4().hex[:8]}",
             msg_id=msg_id,
@@ -971,9 +995,14 @@ class OneBotInboundCodec:
 
     async def _resolve_quote(self, session_key: SessionKey, reply_id: str) -> Optional[QuoteInfo]:
         """Resolve quoted message strictly within ``session_key``, recovering voice-only transcripts."""
+        if self._quote_cache.is_recalled(session_key, reply_id):
+            return None
         cached = self._quote_cache.get(session_key, reply_id)
         if cached is not None:
-            if cached.has_voice and not cached.voice_transcript and self._asr and self._asr.enabled:
+            if (
+                cached.sender_role != "self" and cached.has_voice and not cached.voice_transcript
+                and self._asr and self._asr.enabled
+            ):
                 recovered = await self._recover_quote_via_get_msg(session_key, reply_id)
                 if recovered is not None:
                     self._quote_cache.put(session_key, recovered)
@@ -995,13 +1024,15 @@ class OneBotInboundCodec:
         detail = await self._actions.get_msg(reply_id)
         if not isinstance(detail, Mapping):
             return None
+        if _clean_text(detail.get("message_id")) not in {"", reply_id}:
+            return None
 
         detail_type = _clean_text(detail.get("message_type")).lower()
         if session_key.is_group:
             if detail_type and detail_type != "group":
                 return None
             detail_group = _clean_text(detail.get("group_id"))
-            if detail_group and detail_group != session_key.chat_id:
+            if detail_group != session_key.chat_id:
                 return None
         else:
             if detail_type and detail_type != "private":
@@ -1013,7 +1044,10 @@ class OneBotInboundCodec:
                 detail.get("user_id")
                 or (raw_sender.get("user_id") if isinstance(raw_sender, Mapping) else "")
             )
-            if sender_check and sender_check not in {session_key.chat_id, self._config.bot_qq}:
+            if sender_check == self._config.bot_qq:
+                if _clean_text(detail.get("target_id")) != session_key.chat_id:
+                    return None
+            elif sender_check != session_key.chat_id:
                 return None
 
         sender_raw = detail.get("sender")

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Dict, Iterable, Mapping, Optional, Sequence
 from urllib.parse import urlsplit
@@ -47,6 +48,8 @@ from fish_harness.onebot.media import (
 from fish_harness.onebot.outbound import (
     OneBotOutboundCodec,
     PeerBotTargetError,
+    _is_valid_qq_message_id,
+    _is_valid_qq_user_id,
     build_member_aliases,
     convert_text_mentions,
     encode_forward_nodes,
@@ -94,6 +97,7 @@ class OneBotGateway:
         config: HarnessConfig,
         *,
         on_inbound_event: Optional[Callable[[InboundEvent], Awaitable[None]]] = None,
+        on_recall: Callable[[SessionKey, str, str], Awaitable[None]] | None = None,
         on_identity_mismatch: Optional[Callable[[str, str, str], Awaitable[None]]] = None,
         emoji_path_resolver: Optional[Callable[[str], Optional[Path]]] = None,
         ws_connector: Optional[Callable[[str, Dict[str, str], Optional[float]], Any]] = None,
@@ -103,6 +107,7 @@ class OneBotGateway:
         self._config = config
         self._logger = log or logger
         self._on_inbound_event = on_inbound_event
+        self._on_recall = on_recall
         self._telemetry = telemetry
 
         conn_cfg = connection_config_from_harness(config)
@@ -155,12 +160,15 @@ class OneBotGateway:
         )
         self.outbound = OneBotOutboundCodec(
             self.actions,
+            bot_qq=config.bot_qq,
+            nickname=config.nickname,
             quote_cache=self.quote_cache,
             emoji_path_resolver=emoji_path_resolver,
             log=self._logger,
         )
         # Serialize inbound decoding per session_key so fast text never overtakes slow image downloads.
         self._session_decode_locks: Dict[str, asyncio.Lock] = {}
+        self._recent_messages: OrderedDict[tuple[str, str, str], float] = OrderedDict()
 
     @property
     def outbound_enabled(self) -> bool:
@@ -346,7 +354,36 @@ class OneBotGateway:
             return f"private:{uid}" if uid else None
         return None
 
+    async def _handle_recall(self, payload: Mapping[str, Any]) -> None:
+        """Apply notices outside decode locks, including while a group is paused."""
+        kind = payload.get("notice_type")
+        sender = str(payload.get("user_id") or "").strip()
+        mid = str(payload.get("message_id") or "").strip()
+        gid = str(payload.get("group_id") or "").strip()
+        if not _is_valid_qq_message_id(mid) or not _is_valid_qq_user_id(sender):
+            return
+        if kind == "group_recall" and _is_valid_qq_user_id(gid):
+            sk = SessionKey(chat_type="group", chat_id=gid)
+        elif kind == "friend_recall" and gid in ("", "0") and sender != self._config.bot_qq:
+            sk = SessionKey(chat_type="private", chat_id=sender)
+        else:
+            return
+        if not self.is_allowed_outbound_session(sk) or not self.quote_cache.recall(sk, mid, sender):
+            return
+        if self._on_recall is not None:
+            await self._on_recall(sk, mid, sender)
+
     async def _handle_raw_payload(self, payload: Dict[str, Any]) -> None:
+        account = str(payload.get("self_id") or "").strip()
+        verified = getattr(self.transport, "verified_bot_qq", "")
+        if "self_id" in payload and (not account or account != self._config.bot_qq):
+            return
+        if verified and verified != self._config.bot_qq:
+            return
+        if payload.get("post_type") == "notice":
+            if account or (verified and self.transport.identity_verified):
+                await self._handle_recall(payload)
+            return
         if payload.get("post_type") != "message":
             return
         sk_key = self._raw_payload_session_key(payload)
@@ -362,9 +399,23 @@ class OneBotGateway:
                 )
             return
 
-        lock = self._session_decode_locks.setdefault(sk_key, asyncio.Lock()) if sk_key else None
-
-        async def _decode_and_dispatch() -> None:
+        raw_sender = payload.get("sender")
+        nested_uid = raw_sender.get("user_id") if isinstance(raw_sender, Mapping) else None
+        sender = str(payload.get("user_id") or nested_uid or "").strip()
+        if not sk_key or sender == self._config.bot_qq:
+            return
+        async with self._session_decode_locks.setdefault(sk_key, asyncio.Lock()):
+            # Serialize check + dispatch. Failed decodes/callbacks leave the ID retryable.
+            key = (sk_key, sender, raw_msg_id)
+            stable_id = _is_valid_qq_message_id(raw_msg_id)
+            if stable_id and (
+                self.quote_cache.is_recalled(sk_key, raw_msg_id, sender)
+                or self._recent_messages.get(key, 0) > time.monotonic()
+            ):
+                return
+            # Unusable IDs (including string "0") must not collapse unrelated messages.
+            if not stable_id:
+                payload = {**payload, "message_id": None}
             t0 = time.perf_counter()
             with track_media_download_stats() as dl_stats:
                 try:
@@ -428,12 +479,11 @@ class OneBotGateway:
                 return
             if self._on_inbound_event is not None:
                 await self._on_inbound_event(event)
-
-        if lock is not None:
-            async with lock:
-                await _decode_and_dispatch()
-        else:
-            await _decode_and_dispatch()
+            if stable_id:
+                self._recent_messages[key] = time.monotonic() + max(600, self._config.stale_message_cutoff_seconds)
+                self._recent_messages.move_to_end(key)
+                if len(self._recent_messages) > 4096:
+                    self._recent_messages.popitem(last=False)
 
 
 __all__ = [
