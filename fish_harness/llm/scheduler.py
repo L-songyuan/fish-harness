@@ -184,8 +184,11 @@ class ProviderConcurrencyScheduler:
         lane: PriorityLane = "foreground",
         *,
         provider_key: str | None = None,
+        cancel_event: asyncio.Event | None = None,
     ) -> AsyncIterator[None]:
         """Acquire a concurrency slot with cancel-safe waiter cleanup."""
+        if cancel_event is not None and cancel_event.is_set():
+            raise asyncio.CancelledError("Request cancelled before slot acquisition")
         bucket = self._get_bucket(provider_key)
         bucket._prune_waiters()
 
@@ -214,12 +217,26 @@ class ProviderConcurrencyScheduler:
             queue = bucket.fg_waiters if lane == "foreground" else bucket.bg_waiters
             queue.append(fut)
             try:
-                await fut
+                if cancel_event is None:
+                    await fut
+                else:
+                    cancel_task = asyncio.create_task(cancel_event.wait())
+                    try:
+                        done, _ = await asyncio.wait({fut, cancel_task}, return_when=asyncio.FIRST_COMPLETED)
+                    finally:
+                        cancel_task.cancel()
+                        await asyncio.gather(cancel_task, return_exceptions=True)
+                    # A grant and cancellation may occur in the same event-loop tick.
+                    # The exception path below refunds an already granted permit.
+                    if cancel_task in done or cancel_event.is_set():
+                        raise asyncio.CancelledError("Request cancelled while waiting for a slot")
+                    await fut
                 acquired = True
             except BaseException:
                 if fut.done() and not fut.cancelled():
                     self._release(bucket, lane)
                 else:
+                    fut.cancel()
                     try:
                         queue.remove(fut)
                     except ValueError:
@@ -319,13 +336,20 @@ class ProviderConcurrencyScheduler:
                     cd_t0 = time.perf_counter()
                     await self._sleep_interruptible(remaining, cancel_event)
                     total_queue_wait_ms += (time.perf_counter() - cd_t0) * 1000.0
+                    continue
 
                 try:
                     acq_t0 = time.perf_counter()
-                    async with self.acquire(lane=lane, provider_key=provider_key):
+                    async with self.acquire(lane=lane, provider_key=provider_key, cancel_event=cancel_event):
                         total_queue_wait_ms += (time.perf_counter() - acq_t0) * 1000.0
                         _sync_stats()
+                        # A peer may have received a 429 while this request was queued.
+                        # Release before sleeping, without spending a retry.
+                        if bucket.cooldown_until > time.monotonic():
+                            continue
                         return await fn()
+                except asyncio.CancelledError:
+                    raise
                 except BaseException as exc:
                     retry_after: float | None = None
                     matched_429 = False
@@ -339,14 +363,10 @@ class ProviderConcurrencyScheduler:
                         retry_after = getattr(exc, "retry_after", None)
 
                     if matched_429:
+                        self.record_429(provider_key=provider_key, cooldown_s=retry_after)
                         if attempt >= max_retries:
                             raise
-                        # Permit is already released by exiting `async with self.acquire(...)`!
                         attempt += 1
-                        delay = self.record_429(provider_key=provider_key, cooldown_s=retry_after)
-                        bo_t0 = time.perf_counter()
-                        await self._sleep_interruptible(delay, cancel_event)
-                        total_queue_wait_ms += (time.perf_counter() - bo_t0) * 1000.0
                         continue
 
                     if is_transient_error is not None and transient_attempt < max_transient_retries:

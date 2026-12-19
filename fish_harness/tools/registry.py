@@ -45,6 +45,23 @@ ToolHandler = Callable[
 ]
 
 
+def skipped_after_terminal(tool_call: LLMToolCall) -> ToolExecutionResult:
+    """Keep the assistant/tool history paired without performing a discarded action."""
+    return ToolExecutionResult(
+        tool_call_id=tool_call.id,
+        name=tool_call.name,
+        output=json.dumps({"ok": False, "error": "skipped_after_terminal"}),
+        is_error=True,
+        is_terminal=False,
+    )
+
+
+def _raise_if_cancelled(ctx: ToolContext) -> None:
+    cancel_event = ctx.extra.get("cancel_event")
+    if isinstance(cancel_event, asyncio.Event) and cancel_event.is_set():
+        raise asyncio.CancelledError("Turn cancelled before tool execution")
+
+
 @dataclass(frozen=True)
 class RegisteredTool:
     spec: LLMToolSpec
@@ -210,6 +227,7 @@ class ToolRegistry:
             return res
 
         try:
+            _raise_if_cancelled(ctx)
             raw_result = reg.handler(args, ctx)
             if asyncio.iscoroutine(raw_result) or isinstance(raw_result, asyncio.Future):
                 result = await raw_result
@@ -322,12 +340,23 @@ class ToolRegistry:
             for idx, res in zip(read_indices, read_outputs):
                 results[idx] = res
 
+        terminal_hit = False
         for idx in serial_indices:
+            # An in-flight write can finish after withdrawal. Never start the
+            # next one, even when a custom registry overrides execute().
+            _raise_if_cancelled(ctx)
+            if terminal_hit:
+                results[idx] = skipped_after_terminal(tool_calls[idx])
+                self._emit_tool_telemetry(
+                    results[idx], ctx, read_only=False, round_index=round_index, parallel_group_size=1,
+                )
+                continue
             results[idx] = await self.execute(
                 tool_calls[idx],
                 ctx,
                 round_index=round_index,
                 parallel_group_size=1,
             )
+            terminal_hit = results[idx].is_terminal and not results[idx].is_error
 
         return [results[i] for i in range(len(tool_calls))]

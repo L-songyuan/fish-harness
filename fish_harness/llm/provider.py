@@ -188,16 +188,27 @@ class _SSEAccumulator:
             self.usage = _extract_usage(payload["usage"])
 
         choices = payload.get("choices")
-        if not isinstance(choices, list) or not choices:
+        if choices is None or choices == []:
+            # Usage-only and provider metadata events can follow the final choice.
             return
+        if not isinstance(choices, list) or not isinstance(choices[0], dict):
+            raise LLMProviderError("Malformed SSE choice")
         choice = choices[0]
-        if not isinstance(choice, dict):
-            return
-        if choice.get("finish_reason"):
-            self.finish_reason = str(choice["finish_reason"])
-
         delta = choice.get("delta")
-        if not isinstance(delta, dict):
+        if delta is not None and not isinstance(delta, dict):
+            raise LLMProviderError("Malformed SSE delta")
+        if self.finish_reason and delta and any(
+            delta.get(k) for k in ("content", "reasoning_content", "reasoning", "tool_calls")
+        ):
+            raise LLMProviderError("SSE output after finish_reason")
+        if choice.get("finish_reason"):
+            if not isinstance(choice["finish_reason"], str):
+                raise LLMProviderError("Malformed SSE finish reason")
+            if self.finish_reason and self.finish_reason != choice["finish_reason"]:
+                raise LLMProviderError("Conflicting SSE finish reasons")
+            self.finish_reason = choice["finish_reason"]
+
+        if delta is None:
             return
 
         r_delta = delta.get("reasoning_content")
@@ -213,26 +224,48 @@ class _SSEAccumulator:
             self.content_parts.append(c_delta)
 
         tc_deltas = delta.get("tool_calls")
+        if tc_deltas is not None and not isinstance(tc_deltas, list):
+            raise LLMProviderError("Malformed SSE tool calls")
         if isinstance(tc_deltas, list):
             for tc in tc_deltas:
                 if not isinstance(tc, dict):
-                    continue
+                    raise LLMProviderError("Malformed SSE tool call")
                 self._mark_ttft()
-                idx = int(tc.get("index", len(self.tool_calls_by_index)))
+                raw_index = tc.get("index", len(self.tool_calls_by_index))
+                if isinstance(raw_index, bool) or not str(raw_index).isdecimal():
+                    raise LLMProviderError("Invalid SSE tool call index")
+                idx = int(raw_index)
                 slot = self.tool_calls_by_index.setdefault(
                     idx,
                     {"id": "", "name": "", "arguments": ""},
                 )
                 if tc.get("id"):
+                    if slot["id"] and slot["id"] != str(tc["id"]):
+                        raise LLMProviderError("Conflicting SSE tool call IDs")
                     slot["id"] = str(tc["id"])
                 fn = tc.get("function")
+                if fn is not None and not isinstance(fn, dict):
+                    raise LLMProviderError("Malformed SSE function")
                 if isinstance(fn, dict):
-                    if fn.get("name"):
-                        slot["name"] += str(fn["name"])
-                    if fn.get("arguments"):
-                        slot["arguments"] += str(fn["arguments"])
+                    for key in ("name", "arguments"):
+                        value = fn.get(key)
+                        if value is not None:
+                            if not isinstance(value, str):
+                                raise LLMProviderError("Malformed SSE function field")
+                            slot[key] += value
 
-    def finalize(self) -> LLMResponse:
+    def finalize(self, *, saw_done: bool = False) -> LLMResponse:
+        # Some gateways omit [DONE], others omit finish_reason. A clean TCP EOF
+        # alone is never proof that a partial draft or tool batch is complete.
+        reason = self.finish_reason.strip().lower()
+        if not reason and (not saw_done or self.first_token_monotonic is None):
+            raise LLMProviderError("Incomplete SSE response")
+        if self.tool_calls_by_index and reason not in ("", "stop", "tool_calls", "function_call"):
+            raise LLMProviderError("Incomplete SSE tool call batch")
+        if reason == "tool_calls" and not self.tool_calls_by_index:
+            raise LLMProviderError("Missing SSE tool calls")
+        if any(not slot["name"].strip() for slot in self.tool_calls_by_index.values()):
+            raise LLMProviderError("Missing SSE function name")
         end = time.monotonic()
         ttft_ms = (
             (self.first_token_monotonic - self.start_monotonic) * 1000.0
@@ -248,8 +281,18 @@ class _SSEAccumulator:
                 arguments=slot["arguments"] or "{}",
             )
             for idx, slot in sorted(self.tool_calls_by_index.items())
-            if slot["name"]
         ]
+        if len({tc.id for tc in tool_calls}) != len(tool_calls):
+            raise LLMProviderError("Duplicate SSE tool call IDs")
+        # A gateway can emit [DONE] after a truncated arguments fragment.
+        # Validate the whole batch before even the first write can run.
+        for call in tool_calls:
+            try:
+                arguments = json.loads(call.arguments)
+            except (ValueError, RecursionError):
+                raise LLMProviderError("Incomplete SSE tool arguments") from None
+            if not isinstance(arguments, dict):
+                raise LLMProviderError("Expected an SSE tool argument object")
         return LLMResponse(
             content="".join(self.content_parts),
             reasoning_content="".join(self.reasoning_parts),
@@ -604,6 +647,8 @@ class DeepSeekProvider:
         eff_total_timeout_s = max(self.total_timeout_s, idle_timeout_s + 60.0)
         req_timeout = httpx.Timeout(connect=15.0, read=idle_timeout_s, write=30.0, pool=15.0)
         received_any_chunk = False
+        saw_done = False
+        pending_data: list[str] = []
 
         try:
             async with asyncio.timeout(eff_total_timeout_s):
@@ -657,44 +702,59 @@ class DeepSeekProvider:
                                             t.cancel()
                                             await _await_cancelled_child(t)
                         except StopAsyncIteration:
-                            break
+                            if not pending_data:
+                                break
+                            line = ""  # Flush a multiline event without a final blank line.
                         except asyncio.TimeoutError as exc:
                             raise LLMProviderError(
                                 f"SSE idle timeout after {idle_timeout_s:.1f}s"
                             ) from exc
 
                         stripped = line.strip()
-                        if not stripped or stripped.startswith(":"):
-                            continue
-                        if not stripped.startswith("data:"):
-                            continue
-                        data_str = stripped[5:].strip()
-                        if not data_str:
+                        if not stripped and pending_data:
+                            data_str = "\n".join(pending_data)
+                            pending_data.clear()
+                        elif stripped.startswith("data:"):
+                            data_str = stripped[5:].strip()
+                            if not data_str:
+                                continue
+                            received_any_chunk = True
+                            if pending_data:
+                                pending_data.append(data_str)
+                                continue
+                        else:
                             continue
                         if data_str == "[DONE]":
+                            saw_done = True
                             break
                         try:
                             chunk = json.loads(data_str)
-                        except json.JSONDecodeError:
-                            continue
-                        if isinstance(chunk, dict):
-                            received_any_chunk = True
-                            if chunk.get("error"):
-                                err_obj = chunk["error"]
-                                msg = err_obj.get("message", str(err_obj)) if isinstance(err_obj, dict) else str(err_obj)
-                                raise LLMProviderError(f"Stream error chunk: {msg}")
-                            prev_r = len(acc.reasoning_parts)
-                            prev_c = len(acc.content_parts)
+                        except (ValueError, RecursionError):
+                            # Accept multiline data fields, but never drop a malformed
+                            # event and accidentally join two unrelated token fragments.
+                            if stripped:
+                                pending_data.append(data_str)
+                                continue
+                            raise LLMProviderError("Malformed SSE JSON") from None
+                        if not isinstance(chunk, dict):
+                            raise LLMProviderError("Malformed SSE event")
+                        if chunk.get("error"):
+                            raise LLMProviderError("Stream error chunk")
+                        prev_r = len(acc.reasoning_parts)
+                        prev_c = len(acc.content_parts)
+                        try:
                             acc.feed_chunk(chunk)
-                            if on_delta is not None:
-                                if len(acc.reasoning_parts) > prev_r:
-                                    res = on_delta("reasoning", acc.reasoning_parts[-1])
-                                    if asyncio.iscoroutine(res):
-                                        await res
-                                if len(acc.content_parts) > prev_c:
-                                    res = on_delta("content", acc.content_parts[-1])
-                                    if asyncio.iscoroutine(res):
-                                        await res
+                        except (ValueError, TypeError, OverflowError):
+                            raise LLMProviderError("Malformed SSE field") from None
+                        if on_delta is not None:
+                            if len(acc.reasoning_parts) > prev_r:
+                                res = on_delta("reasoning", acc.reasoning_parts[-1])
+                                if asyncio.iscoroutine(res):
+                                    await res
+                            if len(acc.content_parts) > prev_c:
+                                res = on_delta("content", acc.content_parts[-1])
+                                if asyncio.iscoroutine(res):
+                                    await res
                 except BaseException as exc:
                     await stream_cm.__aexit__(type(exc), exc, exc.__traceback__)
                     raise
@@ -713,4 +773,4 @@ class DeepSeekProvider:
                 raise _TransientProviderError(f"HTTP transport error: {type(exc).__name__}: {exc}") from exc
             raise LLMProviderError(f"HTTP transport error: {type(exc).__name__}: {exc}") from exc
 
-        return acc.finalize()
+        return acc.finalize(saw_done=saw_done)
