@@ -640,6 +640,7 @@ class TurnTrace(BaseModel):
     reasoning_steps: list[str] = Field(default_factory=list)
     tool_calls_log: list[dict[str, Any]] = Field(default_factory=list)
     action_taken: str = ""
+    conversation_cue_count: int = 0
     fallback_block_reason: Literal["policy", "internal_markup", "incomplete"] | None = None
     bubbles_emitted: list[dict[str, Any]] = Field(default_factory=list)
     bubbles_delivered: list[dict[str, Any]] = Field(default_factory=list)

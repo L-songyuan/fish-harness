@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable, Protocol, Sequence, runtime_checkable
 
 from fish_harness.config import HarnessConfig
+from fish_harness.engine.conversation import pending_topic, select_cues
 from fish_harness.engine.surface import (
     SurfaceBuilder,
     estimate_text_tokens,
@@ -86,6 +87,9 @@ class InMemoryEventStore:
 
     def list_events(self, session_key: SessionKey) -> list[SessionEvent]:
         return list(self._events.get(session_key.canonical, []))
+
+    def recent_notes(self, session_key: SessionKey) -> list[SessionEvent]:
+        return [e for e in self._events.get(session_key.canonical, ()) if e.kind == "system_note"][-64:][::-1]
 
     def add_compaction(self, compaction: SurfaceCompaction) -> None:
         key = compaction.session_key.canonical
@@ -175,6 +179,7 @@ class TurnOutcome:
     preempted: bool = False
     inbound_committed: bool = False
     terminal_payload: dict[str, Any] | None = None
+    turn_id: str = ""
 
     @property
     def error(self) -> str | None:
@@ -488,6 +493,9 @@ class AgentLoop:
     def get_last_bot_reply(self, session_key: SessionKey | str) -> tuple[float, str] | None:
         sk = session_key.canonical if isinstance(session_key, SessionKey) else str(session_key)
         return self._session_last_bot_reply.get(sk)
+
+    def note_delivery(self, session_key: SessionKey, when: float, trace_id: str) -> None:
+        self._session_last_bot_reply[session_key.canonical] = (when, trace_id)
 
     async def _maybe_await(self, value: Any) -> Any:
         if asyncio.iscoroutine(value) or isinstance(value, asyncio.Future):
@@ -878,13 +886,25 @@ class AgentLoop:
                 self._session_last_compaction_id[sk_key] = latest_compaction_id
                 self._session_last_sys_sha[sk_key] = sys_sha8
                 self._session_last_pinned_sha[sk_key] = pinned_sha8
-            if bubbles:
-                self._session_last_bot_reply[sk_key] = (trace.ended_at or time.time(), trace_id)
+
+        # A session actor serializes its turns. Keep one immutable history snapshot
+        # and append this turn's events locally instead of re-reading the DB per tool.
+        base_events: list[SessionEvent] = []
+
+        def _append(event: SessionEvent) -> None:
+            base_events.append(self.event_store.append(event))
+
+        cue_lines: list[str] = []
+        consumed: list[str] = []
+        cues_enabled = (
+            self.config.engine.conversation_cues_enabled and session_key.is_group
+            and record_inbound_event and not is_scheduled_trigger and not dry_run
+        )
 
         def _commit_pending_inbound() -> None:
             nonlocal inbound_committed
             if pending_inbound_event is not None and not inbound_committed:
-                self.event_store.append(pending_inbound_event)
+                _append(pending_inbound_event)
                 inbound_committed = True
                 if on_inbound_committed is not None:
                     try:
@@ -903,8 +923,13 @@ class AgentLoop:
             pinned_sha8 = pinned_facts_sha8(pinned_facts)
 
             if record_inbound_event and persisted_batch_dicts:
+                read_notes = getattr(self.event_store, "recent_notes", None)
+                if cues_enabled and active_inbound and read_notes:
+                    cue_lines, consumed = select_cues(read_notes(session_key), active_inbound, started_at)
+                    trace.conversation_cue_count = len(cue_lines)
                 turn_ctx_text = format_turn_context(
                     session_key=session_key,
+                    conversation_cues=cue_lines,
                     now_ts=started_at,
                     trigger_reason=trigger_reason,
                     profiles=speaker_profiles,
@@ -931,7 +956,11 @@ class AgentLoop:
                     + visual_tokens,
                 )
 
-            base_events = self.event_store.list_events(session_key)
+            base_compactions = self.event_store.list_compactions(session_key)
+            load_turn = getattr(self.event_store, "list_turn_events", None)
+            base_events = list(
+                load_turn(session_key, base_compactions) if load_turn else self.event_store.list_events(session_key)
+            )
             # Background images are still readable by crop_zoom, even though
             # their messages cannot authorize writes or a new drawing request.
             tool_ctx.extra["recent_media_attachments"] = [
@@ -945,7 +974,6 @@ class AgentLoop:
                     recent_msg_ids.add(str(ev.quote.msg_id).strip())
             tool_ctx.extra["recent_msg_ids"] = recent_msg_ids
 
-            base_compactions = self.event_store.list_compactions(session_key)
             if base_compactions:
                 latest_compaction_id = max(base_compactions, key=lambda c: c.end_seq).compaction_id
                 compacted_since_prev = bool(prev_trace is not None and latest_compaction_id != prev_compaction_id)
@@ -958,7 +986,12 @@ class AgentLoop:
             # [P0-1] Freeze image_cutoff_seq at compaction.end_seq on hot sessions to prevent
             # mid-prefix KV-Cache busting! Only allow sliding visual pruning when the session has
             # been cold-idle >= 30min (cache already cold) or at a compaction boundary.
-            last_ev_ts = max((e.timestamp for e in base_events if e.timestamp > 0), default=0.0)
+            # seq and timestamp may diverge on imports, delayed events or clock changes.
+            last_activity = getattr(self.event_store, "last_activity_timestamp", None)
+            last_ev_ts = (
+                last_activity(session_key) if base_compactions and last_activity
+                else max((e.timestamp for e in base_events if e.timestamp > 0), default=0.0)
+            )
             cold_idle_s = (started_at - last_ev_ts) if last_ev_ts > 0 else 0.0
             is_cold_idle = bool(base_events and cold_idle_s >= self.cold_idle_prune_seconds)
 
@@ -993,14 +1026,9 @@ class AgentLoop:
                     break
 
                 surf_t0 = time.perf_counter()
-                events = self.event_store.list_events(session_key)
-                if pending_inbound_event is not None and not inbound_committed:
-                    next_seq = (events[-1].seq + 1) if events else 1
-                    events = [*events, pending_inbound_event.model_copy(update={"seq": next_seq})]
-                compactions = self.event_store.list_compactions(session_key)
                 messages = self.surface_builder.build(
-                    events,
-                    compactions=compactions,
+                    preview_events if pending_inbound_event is not None and not inbound_committed else base_events,
+                    compactions=base_compactions,
                     pinned_facts=pinned_facts,
                     image_cutoff_seq=turn_image_cutoff,
                 )
@@ -1096,6 +1124,15 @@ class AgentLoop:
                         # Once a tool can have side effects, finish this turn normally.
                         if any(spec is None or not spec.read_only for spec in specs):
                             has_pending_human = None
+                    # A same-speaker follow-up must not cause a write (e.g. creating
+                    # a reminder) to be replayed after the handler has already started.
+                    if any(
+                        spec and not spec.read_only and not spec.is_terminal
+                        for spec in (specs_by_name.get(tc.name) for tc in resp.tool_calls)
+                    ):
+                        if cancel_event is not None and cancel_event.is_set():
+                            raise StreamCancelledError("Preempted before write")
+                        _commit_pending_inbound()
                     tool_ctx.extra["round_index"] = round_idx
                     ro_count = sum(
                         1
@@ -1119,7 +1156,7 @@ class AgentLoop:
                             raise StreamCancelledError("Turn preempted after tool execution")
 
                     _commit_pending_inbound()
-                    self.event_store.append(
+                    _append(
                         SessionEvent(
                             session_key=session_key,
                             kind="assistant_turn",
@@ -1143,7 +1180,7 @@ class AgentLoop:
                             externalize_media_attachment(att, self.config.media_cache_dir)[1].model_dump()
                             for att in tr.image_attachments
                         ]
-                        self.event_store.append(
+                        _append(
                             SessionEvent(
                                 session_key=session_key,
                                 kind="tool_result",
@@ -1217,7 +1254,7 @@ class AgentLoop:
                 elif has_pending_human and has_pending_human():
                     action_taken = "superseded"
                 else:
-                    self.event_store.append(
+                    _append(
                         SessionEvent(
                             session_key=session_key,
                             kind="assistant_turn",
@@ -1344,6 +1381,21 @@ class AgentLoop:
             _update_session_trackers(update_last_trace=False)
             raise
 
+        # Notes are metadata, not model-generated system instructions. Old readers
+        # ignore notes without text; only the next eligible turn can project them.
+        if cues_enabled and effective_outbound and action_taken in (
+            "emit_reply", "emit_reply_fallback", "stay_silent", "send_voice", "send_emoji"
+        ):
+            cues = [{"type": "consumed", "speaker": uid} for uid in consumed]
+            if action_taken == "stay_silent":
+                pending = pending_topic(active_inbound, (terminal_payload or {}).get("revisit_msg_id", ""))
+                if pending:
+                    cues.append(pending)
+            for cue in cues:
+                self.event_store.append(SessionEvent(
+                    session_key=session_key, kind="system_note", timestamp=time.time(),
+                    payload={"turn_id": turn_id, "social_cue": cue},
+                ))
         trace.action_taken = action_taken
         trace.bubbles_emitted = [b.to_trace_dict() for b in bubbles]
         trace.ended_at = time.time()
@@ -1376,6 +1428,7 @@ class AgentLoop:
             preempted=False,
             inbound_committed=inbound_committed,
             terminal_payload=terminal_payload,
+            turn_id=turn_id,
         )
 
     def _filter_peer_bot_targets(

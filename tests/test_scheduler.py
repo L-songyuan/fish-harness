@@ -789,6 +789,7 @@ def test_time_parsing_validation_and_recurrence(tmp_path: Path) -> None:
             max_fires=2,
             now_ts=now_ts,
         )
+        assert store.claim_task_now(t_daily.task_id) is not None
         after_fire1 = store.mark_fire_succeeded(t_daily.task_id, trace_id="tr_1", fired_at=due_daily_next + 1.0)
         assert after_fire1 is not None
         assert after_fire1.status == "pending"
@@ -796,6 +797,7 @@ def test_time_parsing_validation_and_recurrence(tmp_path: Path) -> None:
         assert datetime.fromtimestamp(after_fire1.due_at, tz=CST) == datetime(2026, 12, 21, 8, 0, 0, tzinfo=CST)
 
         # Second fire reaches max_fires=2 -> completed
+        assert store.claim_task_now(t_daily.task_id) is not None
         after_fire2 = store.mark_fire_succeeded(
             t_daily.task_id, trace_id="tr_2", fired_at=after_fire1.due_at + 1.0
         )
@@ -814,9 +816,11 @@ def test_time_parsing_validation_and_recurrence(tmp_path: Path) -> None:
             recurrence_rule=rule_weekly,
             now_ts=now_ts,
         )
+        assert store.claim_task_now(t_weekly.task_id) is not None
         w1 = store.mark_fire_succeeded(t_weekly.task_id, trace_id="tr_w1", fired_at=due_weekly + 2.0)
         assert w1 is not None and w1.status == "pending"
         assert datetime.fromtimestamp(w1.due_at, tz=CST) == datetime(2026, 12, 21, 9, 0, 0, tzinfo=CST)
+        assert store.claim_task_now(t_weekly.task_id) is not None
         w2 = store.mark_fire_succeeded(t_weekly.task_id, trace_id="tr_w2", fired_at=w1.due_at + 2.0)
         assert w2 is not None and w2.status == "pending"
         assert datetime.fromtimestamp(w2.due_at, tz=CST) == datetime(2026, 12, 23, 9, 0, 0, tzinfo=CST)
@@ -832,6 +836,7 @@ def test_time_parsing_validation_and_recurrence(tmp_path: Path) -> None:
             recurrence_rule=rule_iv,
             now_ts=now_ts,
         )
+        assert store.claim_task_now(t_iv.task_id) is not None
         iv1 = store.mark_fire_succeeded(t_iv.task_id, trace_id="tr_iv1", fired_at=due_iv + 1.0)
         assert iv1 is not None and iv1.status == "pending"
         assert iv1.due_at == pytest.approx(due_iv + 120.0)
@@ -1402,7 +1407,7 @@ async def test_sandbox_dry_run_isolation_and_web_gui_api(tmp_path: Path) -> None
             assert len(provider.calls) == 1
             assert len(sent_live) == 0  # ZERO real QQ messages sent!
             assert trig_data["result"]["bubbles_delivered"][0]["status"] == "dry_run"
-            assert app.scheduler_store.get_task(sbx_task_id).status == "completed"  # type: ignore[union-attr]
+            assert app.scheduler_store.get_task(sbx_task_id) == sbx_task
 
             # POST /api/scheduled-tasks creates an authorized owner-private task & rejects unauthorized group/peer-bot.
             r_bad_grp = await client.post(
@@ -1617,3 +1622,103 @@ async def test_group_human_creator_isolation_and_mention_guard(tmp_path: Path):
     self_cancel = await _call("schedule_task_cancel", {"task_id": own_task_a2["task_id"]}, ctx_a)
     assert self_cancel["ok"] is True
     assert self_cancel["status"] == "cancelled"
+
+
+@pytest.mark.asyncio
+async def test_preview_preserves_real_task_history_and_permissions(tmp_path):
+    response = _emit_reply_response([{"text": "准备出发"}])
+    provider = _ScriptedProvider([response, response])
+    stack = _build_engine_stack(tmp_path, provider, outbound_enabled=True,
+                                scheduler_overrides={"allow_owner_group": True})
+    store, daemon = stack["sched_store"], stack["daemon"]
+    try:
+        task = store.create_task(
+            session_key=f"group:{GROUP_ID}", creator_user_id=OWNER_QQ,
+            title="集合", reminder_text="准备出发", due_at=time.time() + 3600,
+            mention_user_ids=[OWNER_QQ],
+        )
+        result = await daemon.trigger_task_now(task.task_id, dry_run_override=True)
+        assert result["status"] == "preview"
+        assert result["bubbles_emitted"][0]["at_user_ids"] == [OWNER_QQ]
+        assert result["bubbles_delivered"][0]["status"] == "dry_run"
+        assert {spec.name for spec in provider.calls[0]["tools"]} == {"emit_reply", "stay_silent"}
+        assert not stack["sent_live"] and not stack["sent_forward"]
+        assert store.get_task(task.task_id) == task
+        assert not stack["event_store"].list_events(task.session_key)
+        assert daemon.status()["fires_succeeded"] == 0
+
+        stack["config"].scheduler.allow_owner_group = False
+        denied = await daemon.trigger_task_now(task.task_id, dry_run_override=True)
+        assert denied["status"] == "revoked"
+        assert store.get_task(task.task_id) == task and len(provider.calls) == 1
+
+        stack["config"].scheduler.allow_owner_group = True
+        real = await daemon.trigger_task_now(task.task_id, dry_run_override=False)
+        assert real["status"] == "succeeded" and len(stack["sent_live"]) == 1
+        assert store.get_task(task.task_id).fire_count == 1
+    finally:
+        await stack["session_manager"].close_all()
+        stack["db"].close()
+
+
+@pytest.mark.asyncio
+async def test_cancel_during_inference_blocks_delivery_and_late_writebacks(tmp_path):
+    started, resume = asyncio.Event(), asyncio.Event()
+
+    class PausedProvider(_ScriptedProvider):
+        async def chat(self, *args, **kwargs):
+            started.set()
+            await resume.wait()
+            return await super().chat(*args, **kwargs)
+
+    provider = PausedProvider([_emit_reply_response([{"text": "提醒"}])])
+    stack = _build_engine_stack(tmp_path, provider, outbound_enabled=True)
+    store, daemon = stack["sched_store"], stack["daemon"]
+    try:
+        now = time.time()
+        tasks = [
+            store.create_task(
+                session_key=f"private:{OWNER_QQ}", creator_user_id=OWNER_QQ,
+                title="周期提醒", reminder_text="休息", due_at=now - delta, now_ts=now - 60,
+                schedule_kind="interval", recurrence_rule={"interval_seconds": 600},
+            )
+            for delta in (2, 1)
+        ]
+        tick = asyncio.create_task(daemon.run_once(now_ts=now))
+        await asyncio.wait_for(started.wait(), timeout=3)
+        for task in tasks:
+            assert store.get_task(task.task_id).status == "firing"
+            store.cancel_task(task.task_id)
+        resume.set()
+        result = await asyncio.wait_for(tick, timeout=3)
+        assert result["cancelled"] == 2 and result["succeeded"] == result["failed"] == 0
+        assert not stack["sent_live"] and len(provider.calls) == 1
+        for task in tasks:
+            cancelled = store.get_task(task.task_id)
+            assert cancelled.status == "cancelled" and cancelled.fire_count == 0
+            assert store.mark_fire_succeeded(task.task_id) == cancelled
+            assert store.mark_fire_failed(task.task_id, error="late") == cancelled
+            assert store.get_task(task.task_id) == cancelled
+    finally:
+        resume.set()
+        await stack["session_manager"].close_all()
+        stack["db"].close()
+
+
+@pytest.mark.asyncio
+async def test_silent_reminder_does_not_count_as_delivered(tmp_path):
+    silent = LLMResponse(tool_calls=[LLMToolCall(id="quiet", name="stay_silent", arguments="{}")])
+    stack = _build_engine_stack(tmp_path, _ScriptedProvider([silent]))
+    try:
+        task = stack["sched_store"].create_task(
+            session_key=f"private:{OWNER_QQ}", creator_user_id=OWNER_QQ,
+            title="提醒", reminder_text="喝水", due_at=time.time() + 60,
+        )
+        result = await stack["daemon"].trigger_task_now(task.task_id)
+        assert result["status"] == "delivery_failed"
+        assert result["error"] == "no_delivery_receipt:stay_silent"
+        assert result["task"].status == "failed" and result["task"].fire_count == 0
+        assert stack["daemon"].status()["fires_succeeded"] == 0
+    finally:
+        await stack["session_manager"].close_all()
+        stack["db"].close()

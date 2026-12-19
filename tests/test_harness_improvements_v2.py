@@ -993,6 +993,9 @@ async def test_all_7_telemetry_stages_end_to_end_and_diagnose_cli(tmp_path: Path
         )
         reg.freeze()
 
+        # This fixture simulates a *delivered* reply followed by a correction.
+        # Only the in-memory default sender below runs, never the gateway.
+        cfg = cfg.with_overrides(outbound_enabled=True)
         loop = AgentLoop(
             cfg,
             provider,

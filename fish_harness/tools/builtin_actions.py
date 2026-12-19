@@ -403,6 +403,7 @@ def register_action_tools(
         trigger_reason = str(ctx.extra.get("trigger_reason") or "").strip()
         suppress_ambient_at = ctx.session_key.is_group and trigger_reason in (
             "ambient_human_group",
+            "answer_to_fish",
             "human_group_photo",
         )
         seen_turn_at_uids: set[str] = set()
@@ -581,6 +582,8 @@ def register_action_tools(
             terminal_action="emit_reply",
             payload={
                 "bubbles": [b.model_dump() for b in validated],
+                "remember_keyword": str(args.get("remember_keyword") or "").strip(),
+                "await_reply_to": str(args.get("await_reply_to") or "").strip() or None,
                 "as_forward": any_forward,
                 "forward_title": eff_title,
                 "outbound_enabled": ctx.outbound_enabled,
@@ -598,6 +601,14 @@ def register_action_tools(
             parameters={
                 "type": "object",
                 "properties": {
+                    "remember_keyword": {
+                        "type": "string",
+                        "description": "可省略。本群新梗或你认真表达的偏好，填本次气泡原文中 2–16 字的关键词供以后同词回看。不记敏感内容。",
+                    },
+                    "await_reply_to": {
+                        "type": "string",
+                        "description": "仅在主动向一位群友提问并等待其回答时，填对方本轮的消息 ID。不会 @ 或定时追问。",
+                    },
                     "bubbles": {
                         "type": "array",
                         "minItems": 1,
@@ -649,7 +660,7 @@ def register_action_tools(
             is_error=False,
             is_terminal=True,
             terminal_action="stay_silent",
-            payload={"reason": reason},
+            payload={"reason": reason, "revisit_msg_id": str(args.get("revisit_msg_id") or "").strip()},
         )
 
     registry.register(
@@ -660,6 +671,10 @@ def register_action_tools(
                 "type": "object",
                 "properties": {
                     "reason": {"type": "string", "description": "保持安静的简短原因"},
+                    "revisit_msg_id": {
+                        "type": "string",
+                        "description": "可省略。群友提到有待后续的普通近况时，填本轮群友原消息 ID。仅作下次接话背景，勿标记隐私或转述。",
+                    },
                 },
                 "required": ["reason"],
             },

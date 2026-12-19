@@ -14,6 +14,13 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Literal, Sequence
 
 from fish_harness.config import HarnessConfig
+from fish_harness.engine.conversation import (
+    addressed_by_name,
+    callback_note,
+    question_recipient,
+    separate_thread,
+    visible_messages,
+)
 from fish_harness.engine.loop import AgentLoop, TurnOutcome
 from fish_harness.engine.surface import (
     estimate_text_tokens,
@@ -42,6 +49,7 @@ _REASON_PRIORITY: dict[str, int] = {
     "reply_to_bot": 80,
     "name_mentioned": 70,
     "human_group_photo": 60,
+    "answer_to_fish": 50,
     "ambient_human_group": 10,
 }
 
@@ -314,7 +322,7 @@ def evaluate_pre_gate(
 
     # Direct text alias mention (e.g. calling the bot's configured nickname in group).
     text_stripped = event.text.strip()
-    if text_stripped and any(alias and alias in text_stripped for alias in config.alias_names):
+    if text_stripped and addressed_by_name(text_stripped, config.alias_names):
         return PreGateDecision(
             action="wake",
             reason="name_mentioned",
@@ -452,11 +460,12 @@ class OutboundDeliveryWorker:
                     except BaseException:
                         pass
 
-    def _inter_bubble_delay_s(self) -> float:
-        return random.uniform(
-            min(self.config.bubble_delay_min_s, self.config.bubble_delay_max_s),
-            max(self.config.bubble_delay_min_s, self.config.bubble_delay_max_s),
-        )
+    def _inter_bubble_delay_s(self, bubble: BubbleSpec) -> float:
+        # Short reactions arrive faster than substantial follow-ups. Never add a
+        # first-token sleep or exceed the operator's configured pacing range.
+        lo, hi = sorted((self.config.bubble_delay_min_s, self.config.bubble_delay_max_s))
+        weight = min(len(bubble.text.strip()) / 60, 1.0)
+        return lo + (hi - lo) * (0.75 * weight + random.uniform(0, 0.25))
 
     async def _deliver_bubbles_normally(
         self,
@@ -469,6 +478,7 @@ class OutboundDeliveryWorker:
         start_index: int = 0,
         skip_first_delay: bool = False,
         use_inter_bubble_delay_on_first: bool = False,
+        is_current: Callable[[], bool] | None = None,
     ) -> tuple[list[DeliveryReceipt], bool, bool]:
         receipts: list[DeliveryReceipt] = []
         first_shipped = False
@@ -480,13 +490,13 @@ class OutboundDeliveryWorker:
                 if skip_first_delay:
                     delay_s = 0.0
                 elif use_inter_bubble_delay_on_first:
-                    delay_s = self._inter_bubble_delay_s()
+                    delay_s = self._inter_bubble_delay_s(bubble)
                 else:
                     delay_s = self.pre_first_bubble_delay_s
             else:
-                delay_s = self._inter_bubble_delay_s()
+                delay_s = self._inter_bubble_delay_s(bubble)
 
-            if await self._interruptible_delay(delay_s, abort_event):
+            if await self._interruptible_delay(delay_s, abort_event) or (is_current and not is_current()):
                 aborted = True
                 for rem_offset in range(offset, len(bubbles)):
                     receipts.append(
@@ -535,6 +545,7 @@ class OutboundDeliveryWorker:
         abort_event: asyncio.Event,
         on_first_shipped: Callable[[], None] | None = None,
         allow_auto_forward: bool = True,
+        is_current: Callable[[], bool] | None = None,
     ) -> DeliveryOutcome:
         """Deliver bubbles with natural human pacing or ONE merged forward card for long replies."""
         if not bubbles:
@@ -554,7 +565,9 @@ class OutboundDeliveryWorker:
             eligible_bubbles = [b for b in bubbles if not _is_voice_bubble(b)]
             voice_bubbles = [b for b in bubbles if _is_voice_bubble(b)]
 
-            if await self._interruptible_delay(self.pre_first_bubble_delay_s, abort_event):
+            if await self._interruptible_delay(self.pre_first_bubble_delay_s, abort_event) or (
+                is_current and not is_current()
+            ):
                 aborted_receipts = [
                     DeliveryReceipt(
                         bubble_index=idx,
@@ -608,6 +621,7 @@ class OutboundDeliveryWorker:
                     outbound_enabled=outbound_enabled,
                     abort_event=abort_event,
                     on_first_shipped=None,
+                    is_current=is_current,
                     start_index=0,
                     skip_first_delay=True,
                 )
@@ -652,6 +666,7 @@ class OutboundDeliveryWorker:
                     outbound_enabled=outbound_enabled,
                     abort_event=abort_event,
                     on_first_shipped=None,
+                    is_current=is_current,
                     start_index=len(receipts),
                     skip_first_delay=False,
                     use_inter_bubble_delay_on_first=True,
@@ -677,6 +692,7 @@ class OutboundDeliveryWorker:
             outbound_enabled=outbound_enabled,
             abort_event=abort_event,
             on_first_shipped=on_first_shipped,
+            is_current=is_current,
             start_index=0,
             skip_first_delay=False,
         )
@@ -699,6 +715,7 @@ class OutboundDeliveryWorker:
         abort_event: asyncio.Event | None = None,
         on_first_shipped: Callable[[], None] | None = None,
         allow_auto_forward: bool = True,
+        is_current: Callable[[], bool] | None = None,
     ) -> DeliveryOutcome:
         """Convenience wrapper around :meth:`deliver` for direct EQ delivery calls."""
         return await self.deliver(
@@ -749,6 +766,7 @@ class SessionActor:
 
         self._ambient_turn_times: deque[float] = deque(maxlen=64)
         self._last_ambient_reply_mono: float | None = None
+        self._awaiting_uid: str | None = None
         self._reconsidering: bool = False
 
         self._active_turn_task: asyncio.Task[None] | None = None
@@ -771,7 +789,9 @@ class SessionActor:
         self._last_bot_reply_trace_id: str = ""
         self._last_activity_ts: float = time.time()
         self._closed: bool = False
-        self._pending_scheduled: deque[tuple[Any, bool | None, asyncio.Future[TurnOutcome]]] = deque()
+        self._pending_scheduled: deque[
+            tuple[Any, bool | None, asyncio.Future[TurnOutcome], Callable[[], bool] | None]
+        ] = deque()
         self._active_turn_is_scheduled: bool = False
         self._close_cancel_event = asyncio.Event()
 
@@ -872,6 +892,29 @@ class SessionActor:
             last_ambient_reply_mono=self._last_ambient_reply_mono,
         )
 
+        # Never override a quota, a pause, a peer block, or an explicit reply to someone else.
+        # A delivered question grants one wake opportunity, not a recurring exemption.
+        continuing_answer = any(
+            reason == "answer_to_fish" and pending.sender_id == event.sender_id
+            for pending, reason in zip(self._pending_burst, self._pending_reasons)
+        )
+        if (
+            (continuing_answer or (self._awaiting_uid and self._awaiting_uid == event.sender_id))
+            and event.sender_role in ("owner", "human")
+            and not self._is_stale_event(event, now_wall)
+        ):
+            if (
+                decision.reason == "ambient_post_reply_cooldown"
+                and not event.mentioned_ids and not event.quote and not event.is_forward
+                and event.text.strip() and self.config.outbound_enabled
+            ):
+                decision = PreGateDecision(
+                    action="wake", reason="answer_to_fish",
+                    debounce_s=self.config.debounce_group_seconds,
+                    counts_towards_ambient_budget=True,
+                )
+            self._awaiting_uid = None
+
         if decision.action == "ignore":
             self._emit_gate_telemetry(
                 event,
@@ -910,15 +953,17 @@ class SessionActor:
         # reconsidering), a new human message queuing into _pending_burst would cause loop.py to
         # discard its emit_reply as `superseded` anyway — cancel the SSE stream immediately even
         # past preempt_grace_window_s so we free the concurrency slot and merge messages cleanly!
+        separate = self.session_key.is_group and separate_thread(event, self._active_turn_burst)
         same_speaker_followup = (
             self.session_key.is_private
-            or event.sender_id in self._active_turn_speakers
+            or (not separate and event.sender_id in self._active_turn_speakers)
         )
         turn_running = self._active_turn_task is not None and not self._active_turn_task.done()
         eq_running = self._active_delivery_task is not None and not self._active_delivery_task.done()
         is_ambient_supersede_cancel = (
             self._active_turn_trigger_reason == "ambient_human_group"
             and not self._reconsidering
+            and not separate
             and not self._active_turn_committed
             and self._active_turn_in_round1_llm
             and event.sender_role in ("human", "owner")
@@ -1013,7 +1058,7 @@ class SessionActor:
             self._debounce_handle.cancel()
             self._debounce_handle = None
 
-        task, dry_run_override, fut = self._pending_scheduled.popleft()
+        task, dry_run_override, fut, is_current = self._pending_scheduled.popleft()
         self._active_turn_is_scheduled = True
         self._active_turn_trigger_reason = "scheduled_task"
         self._active_cancel_reason = ""
@@ -1025,7 +1070,7 @@ class SessionActor:
         self._active_cancel_event = None
         self._first_bubble_shipped = False
         self._active_turn_task = asyncio.create_task(
-            self._run_scheduled_task_turn(task, dry_run_override, fut)
+            self._run_scheduled_task_turn(task, dry_run_override, fut, is_current)
         )
         return True
 
@@ -1034,6 +1079,7 @@ class SessionActor:
         task: Any,
         *,
         dry_run_override: bool | None = None,
+        is_current: Callable[[], bool] | None = None,
     ) -> TurnOutcome:
         """Serialize a due scheduled task cleanly through this session actor (never preempted)."""
         if self._closed:
@@ -1041,7 +1087,7 @@ class SessionActor:
         self._last_activity_ts = self._clock_fn()
         loop = asyncio.get_running_loop()
         fut: asyncio.Future[TurnOutcome] = loop.create_future()
-        self._pending_scheduled.append((task, dry_run_override, fut))
+        self._pending_scheduled.append((task, dry_run_override, fut, is_current))
         self._maybe_start_next_scheduled()
         return await fut
 
@@ -1168,7 +1214,7 @@ class SessionActor:
         self._active_turn_speakers = {ev.sender_id for ev in burst if ev.sender_role != "peer_bot"}
         self._active_turn_committed = False
         self._active_turn_started_mono = now_mono
-        if trigger_reason == "ambient_human_group":
+        if trigger_reason in ("ambient_human_group", "answer_to_fish"):
             self._ambient_turn_times.append(now_mono)
             self._active_turn_ambient_ts = now_mono
         else:
@@ -1216,7 +1262,8 @@ class SessionActor:
             and _supports_kwarg(self.agent_loop.run_turn, "has_pending_human")
         ):
             run_kwargs["has_pending_human"] = lambda: any(
-                ev.sender_role in ("human", "owner") for ev in self._pending_burst
+                ev.sender_role in ("human", "owner") and not separate_thread(ev, self._active_turn_burst)
+                for ev in self._pending_burst
             )
 
         try:
@@ -1256,18 +1303,12 @@ class SessionActor:
 
         # Let the next completed decision stand even in a continuously busy group.
         self._reconsidering = outcome.action_taken == "superseded"
-        if trigger_reason == "ambient_human_group" and outcome.action_taken in (
+        if trigger_reason in ("ambient_human_group", "answer_to_fish") and outcome.action_taken in (
             "superseded",
             "stay_silent",
             "stay_silent_empty",
         ):
             self._refund_ambient_ts()
-        if (
-            trigger_reason == "ambient_human_group"
-            and outcome.bubbles
-            and outcome.action_taken in ("emit_reply", "emit_reply_fallback", "send_emoji", "send_voice")
-        ):
-            self._last_ambient_reply_mono = time.monotonic()
 
         if not outcome.bubbles:
             self._clear_turn_context()
@@ -1287,7 +1328,7 @@ class SessionActor:
 
         # Inbound batch is already committed cleanly before EQ begins; retain only
         # _active_turn_speakers until EQ completes so same-speaker abort still works.
-        self._clear_turn_context()
+        self._active_turn_committed = True
 
         abort_ev = asyncio.Event()
         self._active_delivery_abort = abort_ev
@@ -1300,6 +1341,7 @@ class SessionActor:
         task: Any,
         dry_run_override: bool | None,
         fut: asyncio.Future[TurnOutcome],
+        is_current: Callable[[], bool] | None = None,
     ) -> None:
         now_wall = self._clock_fn()
         task_id = str(getattr(task, "task_id", "") or f"sched_{uuid.uuid4().hex[:8]}")
@@ -1338,7 +1380,18 @@ class SessionActor:
 
         outcome: TurnOutcome | None = None
         turn_exc: Exception | None = None
+
+        def ensure_current() -> None:
+            if fut.cancelled() or (is_current is not None and not is_current()):
+                if outcome and outcome.bubbles:
+                    self.agent_loop.event_store.append(SessionEvent(
+                        session_key=self.session_key, kind="system_note", timestamp=time.time(),
+                        payload={"turn_id": outcome.turn_id, "text": "上述定时提醒已取消，未向会话发送。"},
+                    ))
+                raise RuntimeError("scheduled task cancelled")
+
         try:
+            ensure_current()
             try:
                 outcome = await self.agent_loop.run_turn(
                     self.session_key,
@@ -1357,6 +1410,7 @@ class SessionActor:
                     self.session_key.canonical,
                 )
 
+            ensure_current()
             sched_cfg = getattr(self.config, "scheduler", None)
             fallback_enabled = bool(getattr(sched_cfg, "fallback_on_llm_error", True))
             has_error = (turn_exc is not None) or (
@@ -1424,6 +1478,7 @@ class SessionActor:
                     outcome.trace.action_taken = "scheduled_fallback"
                     outcome.trace.bubbles_emitted = [fallback_bubble.to_trace_dict()]
 
+                outcome.turn_id = f"sched_fb_{task_id}"
                 # Persist trigger + assistant turn so future turns know the reminder was delivered.
                 if not outcome.inbound_committed:
                     turn_ctx_text = format_turn_context(
@@ -1492,11 +1547,14 @@ class SessionActor:
 
             delivery: DeliveryOutcome | None = None
             if outcome.bubbles:
+                ensure_current()
                 deliver_kwargs: dict[str, Any] = {
-                    "outbound_enabled": effective_outbound and not outcome.trace.shadow_mode,
+                    "outbound_enabled": effective_outbound and self.config.outbound_enabled and not outcome.trace.shadow_mode,
                     "abort_event": self._close_cancel_event,
                     "on_first_shipped": lambda: setattr(self, "_first_bubble_shipped", True),
                 }
+                if is_current and _supports_kwarg(self.delivery_worker.deliver, "is_current"):
+                    deliver_kwargs["is_current"] = is_current
                 if _supports_kwarg(self.delivery_worker.deliver, "allow_auto_forward"):
                     deliver_kwargs["allow_auto_forward"] = False
                 delivery = await self.delivery_worker.deliver(
@@ -1537,9 +1595,25 @@ class SessionActor:
     ) -> None:
         """Persist receipts, telemetry, trace bus updates, and invoke on_turn_finished."""
         outcome.trace.bubbles_delivered = [r.model_dump() for r in delivery.receipts]
+        sent = visible_messages(outcome.bubbles, delivery.receipts)
         if any(r.status in ("sent", "dry_run") for r in delivery.receipts):
+            self._awaiting_uid = None
+            if outcome.trace.trigger_reason in ("ambient_human_group", "answer_to_fish"):
+                self._last_ambient_reply_mono = time.monotonic()
+                if (
+                    sent and outcome.trace.trigger_reason == "ambient_human_group"
+                    and delivery.mode == "normal" and not delivery.aborted
+                    and delivery.receipts[-1].status == "sent" and not outcome.trace.shadow_mode
+                ):
+                    self._awaiting_uid = question_recipient(
+                        self._active_turn_burst, sent, (outcome.terminal_payload or {}).get("await_reply_to")
+                    )
+        if sent:
             self._last_bot_reply_wall_ts = time.time()
             self._last_bot_reply_trace_id = outcome.trace.trace_id
+            note_delivery = getattr(self.agent_loop, "note_delivery", None)
+            if note_delivery:
+                note_delivery(self.session_key, self._last_bot_reply_wall_ts, outcome.trace.trace_id)
         if self.telemetry is not None:
             sent_logical = sum(
                 int(r.node_count or 1) if r.mode == "forward" else 1
@@ -1610,6 +1684,8 @@ class SessionActor:
                 timestamp=time.time(),
                 payload={
                     "trace_id": outcome.trace.trace_id,
+                    "turn_id": outcome.turn_id,
+                    "visible_messages": sent,
                     "first_bubble_shipped": delivery.first_bubble_shipped,
                     "aborted": delivery.aborted,
                     "receipts": [r.model_dump() for r in delivery.receipts],
@@ -1617,6 +1693,16 @@ class SessionActor:
                 token_estimate=24,
             )
         )
+        if (
+            self.session_key.is_group and self.config.engine.conversation_cues_enabled and sent
+            and not outcome.trace.shadow_mode and outcome.trace.trigger_reason != "scheduled_task"
+        ):
+            cue = callback_note(sent, (outcome.terminal_payload or {}).get("remember_keyword", ""))
+            if cue:
+                self.agent_loop.event_store.append(SessionEvent(
+                    session_key=self.session_key, kind="system_note", timestamp=time.time(),
+                    payload={"turn_id": outcome.turn_id, "social_cue": cue},
+                ))
         self.agent_loop.trace_bus.publish(
             "delivery_updated",
             {
@@ -1655,14 +1741,15 @@ class SessionActor:
                 abort_event=abort_event,
                 on_first_shipped=_mark_first_shipped,
             )
+            if not any(r.status in ("sent", "dry_run") for r in delivery.receipts):
+                self._refund_ambient_ts()
+            await self._finalize_delivery_outcome(outcome, delivery)
         finally:
             self._active_delivery_task = None
             self._active_delivery_abort = None
             self._clear_turn_context()
             self._active_turn_speakers.clear()
-
-        await self._finalize_delivery_outcome(outcome, delivery)
-        self._schedule_pending_flush()
+            self._schedule_pending_flush()
 
     async def wait_idle(self, *, timeout: float = 10.0) -> None:
         deadline = time.monotonic() + timeout
@@ -1689,7 +1776,7 @@ class SessionActor:
         if self._active_delivery_abort is not None:
             self._active_delivery_abort.set()
         while self._pending_scheduled:
-            _, _, fut = self._pending_scheduled.popleft()
+            _, _, fut, _ = self._pending_scheduled.popleft()
             if not fut.done():
                 fut.cancel()
         for task in (self._active_turn_task, self._active_delivery_task):
@@ -1743,10 +1830,11 @@ class SessionManager:
         task: Any,
         *,
         dry_run_override: bool | None = None,
+        is_current: Callable[[], bool] | None = None,
     ) -> TurnOutcome:
         """Serialize a scheduled task through its target SessionActor and await completion."""
         actor = self.get_actor(task.session_key)
-        return await actor.enqueue_scheduled_task(task, dry_run_override=dry_run_override)
+        return await actor.enqueue_scheduled_task(task, dry_run_override=dry_run_override, is_current=is_current)
 
     def list_sessions(self) -> list[dict[str, Any]]:
         return [
