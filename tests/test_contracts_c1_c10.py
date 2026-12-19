@@ -814,7 +814,7 @@ async def test_c9_deepseek_wire_reasoning_echo_scheduler_secrets_and_unicode_pat
         {
             "choices": [
                 {
-                    "delta": {"tool_calls": [{"index": 0, "function": {"arguments": '[{"text":"好哒"}]'}}]},
+                    "delta": {"tool_calls": [{"index": 0, "function": {"arguments": '[{"text":"好哒"}]}'}}]},
                     "finish_reason": "tool_calls",
                 }
             ]
@@ -834,6 +834,7 @@ async def test_c9_deepseek_wire_reasoning_echo_scheduler_secrets_and_unicode_pat
     resp = acc.finalize()
     assert resp.reasoning_content == "想一下"
     assert len(resp.tool_calls) == 1 and resp.tool_calls[0].name == "emit_reply"
+    assert resp.tool_calls[0].parsed_arguments() == {"bubbles": [{"text": "好哒"}]}
     assert resp.usage.cached_tokens == 420 and resp.usage.reasoning_tokens == 35
 
     sched3 = ProviderConcurrencyScheduler(max_concurrency=3, jitter_range=(0.01, 0.02))

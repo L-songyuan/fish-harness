@@ -53,6 +53,12 @@ _TOOL = {"tool_calls": [_REPLY]}
         (_event(_TOOL, "tool_calls") + _DONE, "emit_reply"),
         (_event(_TOOL), "error"),
         (_event({"content": "partial"}), "error"),
+        (
+            _event({"tool_calls": [dict(_REPLY, function={"name": "emit_reply", "arguments": '{"bubbles":'})]})
+            + _event({"tool_calls": [{"index": 0, "function": {"arguments": '[{"text":"好哒"}]'}}]}, "tool_calls")
+            + _DONE,
+            "error",
+        ),
         (_event(_TOOL, "length") + _DONE, "error"),
         (_event(_TOOL, "content_filter") + _DONE, "error"),
         (_event(_TOOL) + 'data: {"broken":\n\n' + _event({}, "tool_calls") + _DONE, "error"),
