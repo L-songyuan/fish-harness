@@ -260,7 +260,9 @@ async def test_index_html_served_support_assets_and_zero_external_cdn(gui_env):
         assert "/support-assets/alipay.jpg" in html
         assert "/support-assets/wechat-pay.png" in html
         assert "https://paypal.me/buzhengzhe" in html
-        assert "本项目始终免费、开源。赞助完全自愿，不影响软件功能、授权或问题处理。" in html
+        assert "本项目始终免费、源码可用。赞助完全自愿，不影响软件功能、授权或问题处理。" in html
+        assert "MITNC-1.0 · 完全自愿" in html
+        assert "Apache-2.0" not in html
 
         # Authorized support assets serve cleanly with strict allowlist
         r_ali = await client.get("/support-assets/alipay.jpg")

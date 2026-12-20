@@ -3,7 +3,7 @@
 [![Release](https://img.shields.io/github/v/release/bianwuqiong/fish-harness)](https://github.com/bianwuqiong/fish-harness/releases)
 [![CI](https://img.shields.io/github/actions/workflow/status/bianwuqiong/fish-harness/ci.yml?label=CI)](https://github.com/bianwuqiong/fish-harness/actions/workflows/ci.yml)
 [![Discussions](https://img.shields.io/github/discussions/bianwuqiong/fish-harness)](https://github.com/bianwuqiong/fish-harness/discussions)
-[![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](./LICENSE)
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](https://github.com/the-shop/mitnc/blob/main/LICENSE)
 [![Python](https://img.shields.io/badge/Python-3.12%2B-3776AB.svg)](https://www.python.org/)
 [![Protocol](https://img.shields.io/badge/Protocol-OneBot_v11-00A8E8.svg)](https://github.com/botuniverse/onebot-11)
 [![Model](https://img.shields.io/badge/Model-DeepSeek--V4.1_Native-6366F1.svg)](https://api-docs.deepseek.com/)
@@ -467,12 +467,12 @@ FishHarness draws direct engineering inspiration from leading modern agent harne
 
 ## Support the Project
 
-FishHarness is and will always remain free and open source. If it has helped you, you may [voluntarily support continued maintenance via Alipay, WeChat Pay, or PayPal](./SUPPORT.md). Sponsorship does not affect software functionality, licensing, or issue handling.
+FishHarness is and will always remain free and source-available. If it has helped you, you may [voluntarily support continued maintenance via Alipay, WeChat Pay, or PayPal](./SUPPORT.md). Sponsorship does not affect software functionality, licensing, or issue handling.
 
 ---
 
 ## License
 
-Open-sourced under the **[Apache License, Version 2.0](./LICENSE)**. See [LICENSE](./LICENSE) and [NOTICE](./NOTICE) for details.
+Licensed under the **[MIT + NO CLAUDE License (MITNC-1.0)](./LICENSE)** (`SPDX-License-Identifier: LicenseRef-MITNC-1.0`), an MIT-style permissive **source-available** license for everyone except Anthropic, PBC (not OSI-approved open source). See [LICENSE](./LICENSE) and [NOTICE](./NOTICE) for details.
 
-Copyright 2026 bianwuqiong.
+Copyright (c) 2026 bianwuqiong.

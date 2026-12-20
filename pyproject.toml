@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=68.0"]
+requires = ["setuptools>=77.0.3"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -7,14 +7,14 @@ name = "fish-harness"
 version = "0.4.0"
 description = "DeepSeek-V4.1 native single-brain social agent harness for OneBot v11 / QQ, inspired by Codex & DeepSeek Harness, with real-time Trace Web GUI"
 readme = "README.md"
-license = {text = "Apache-2.0"}
+license = "LicenseRef-MITNC-1.0"
+license-files = ["LICENSE", "NOTICE"]
 authors = [{name = "bianwuqiong"}]
 requires-python = ">=3.12"
 keywords = ["ai-agent", "deepseek", "onebot", "qq-bot", "agent-harness", "multimodal"]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
-    "License :: OSI Approved :: Apache Software License",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",

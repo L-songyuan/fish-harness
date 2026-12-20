@@ -3,7 +3,7 @@ FROM python:3.12-slim
 LABEL org.opencontainers.image.title="FishHarness" \
       org.opencontainers.image.description="DeepSeek-V4.1 native single-brain social agent harness for OneBot v11" \
       org.opencontainers.image.source="https://github.com/bianwuqiong/fish-harness" \
-      org.opencontainers.image.licenses="Apache-2.0"
+      org.opencontainers.image.licenses="LicenseRef-MITNC-1.0"
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
