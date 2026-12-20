@@ -126,10 +126,10 @@ source .venv/bin/activate
 pip install fish_harness-*.whl
 ```
 
-Or check out a specific release tag via Git (for example `v0.4.0`):
+Or check out a specific release tag via Git (for example `v0.4.1`):
 
 ```bash
-git clone --branch v0.4.0 https://github.com/bianwuqiong/fish-harness.git
+git clone --branch v0.4.1 https://github.com/bianwuqiong/fish-harness.git
 cd fish-harness
 
 python -m venv .venv

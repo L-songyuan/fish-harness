@@ -1722,7 +1722,7 @@
           <div class="grid-3" style="gap:12px;margin-bottom:10px;">
             <div class="inbound-item">
               <div class="kpi-label">当前版本</div>
-              <div class="mono" style="font-size:16px;font-weight:700;color:var(--accent-cyan);" id="sys-upd-current">v0.4.0</div>
+              <div class="mono" style="font-size:16px;font-weight:700;color:var(--accent-cyan);" id="sys-upd-current">v0.4.1</div>
             </div>
             <div class="inbound-item">
               <div class="kpi-label">最新 Release</div>
@@ -3362,7 +3362,7 @@
         return;
       }
 
-      const curVer = info.current_version || state.status?.version || '0.4.0';
+      const curVer = info.current_version || state.status?.version || '0.4.1';
       const latestVer = info.latest_version || '';
       const hasUpdate = Boolean(info.update_available && latestVer);
       const showBanner = Boolean(hasUpdate && !info.dismissed);
