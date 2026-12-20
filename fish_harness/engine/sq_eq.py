@@ -961,6 +961,12 @@ class SessionActor:
         )
         turn_running = self._active_turn_task is not None and not self._active_turn_task.done()
         eq_running = self._active_delivery_task is not None and not self._active_delivery_task.done()
+        is_direct_over_ambient_cancel = (
+            self._active_turn_trigger_reason == "ambient_human_group"
+            and decision.reason in ("at_bot", "reply_to_bot", "owner_at_while_paused")
+            and not self._active_turn_committed
+            and self._active_turn_in_round1_llm
+        )
         is_ambient_supersede_cancel = (
             self._active_turn_trigger_reason == "ambient_human_group"
             and not self._reconsidering
@@ -979,16 +985,19 @@ class SessionActor:
                 )
                 if same_speaker_followup:
                     can_preempt = not self._active_turn_committed and (
-                        turn_elapsed <= self._preempt_grace_window_s or is_ambient_supersede_cancel
+                        turn_elapsed <= self._preempt_grace_window_s
+                        or is_ambient_supersede_cancel
+                        or is_direct_over_ambient_cancel
                     )
                     if can_preempt:
                         # Signal cooperative cancellation; _run_turn_and_dispatch_eq rolls back
                         # uncommitted burst + passive_buffer only if Round 1 did not commit.
-                        self._active_cancel_reason = (
-                            "same_speaker_preempt"
-                            if turn_elapsed <= self._preempt_grace_window_s
-                            else "ambient_supersede"
-                        )
+                        if turn_elapsed <= self._preempt_grace_window_s:
+                            self._active_cancel_reason = "same_speaker_preempt"
+                        elif is_direct_over_ambient_cancel:
+                            self._active_cancel_reason = "direct_preempt_ambient"
+                        else:
+                            self._active_cancel_reason = "ambient_supersede"
                         self._active_cancel_event.set()
                     else:
                         logger.info(
@@ -1011,6 +1020,9 @@ class SessionActor:
                                 "same_speaker": True,
                             },
                         )
+                elif is_direct_over_ambient_cancel:
+                    self._active_cancel_reason = "direct_preempt_ambient"
+                    self._active_cancel_event.set()
                 elif is_ambient_supersede_cancel:
                     self._active_cancel_reason = "ambient_supersede"
                     self._active_cancel_event.set()
@@ -1291,14 +1303,16 @@ class SessionActor:
                 self._schedule_pending_flush()
 
         if outcome.preempted:
-            was_ambient_supersede = self._active_cancel_reason == "ambient_supersede"
+            cancel_reason = self._active_cancel_reason
             self._refund_ambient_ts()
             if not outcome.inbound_committed:
                 self._restore_uncommitted_batch()
             self._clear_turn_context()
             self._active_turn_speakers.clear()
-            if was_ambient_supersede:
+            if cancel_reason == "ambient_supersede":
                 self._reconsidering = True
+            elif cancel_reason == "direct_preempt_ambient":
+                self._reconsidering = False
             self._schedule_pending_flush()
             return
 

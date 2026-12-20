@@ -3823,10 +3823,16 @@
       const txt = document.getElementById('sb-sse-text');
       const es = new EventSource('/api/traces/stream');
       state.sse = es;
+      let hasConnectedOnce = false;
 
       es.addEventListener('connected', () => {
         dot.className = 'dot dot-green';
         txt.textContent = '实时在线';
+        if (hasConnectedOnce) {
+          loadTraces();
+          loadStatusAndMetrics();
+        }
+        hasConnectedOnce = true;
       });
       es.onopen = () => {
         dot.className = 'dot dot-green';
