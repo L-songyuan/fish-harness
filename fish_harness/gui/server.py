@@ -184,10 +184,12 @@ class TraceEventBus:
         serialized = serialize_trace(trace, secret_values=secret_values)
         tid = serialized.get("trace_id")
         if tid:
-            self._history = deque(
-                [serialized] + [item for item in self._history if item.get("trace_id") != tid],
-                maxlen=self._history.maxlen,
-            )
+            kept = [item for item in self._history if item.get("trace_id") != tid]
+            maxlen = self._history.maxlen
+            merged = [serialized, *kept]
+            if maxlen is not None:
+                merged = merged[:maxlen]
+            self._history = deque(merged, maxlen=maxlen)
         else:
             self._history.appendleft(serialized)
         self._broadcast("trace", serialized)
@@ -286,13 +288,23 @@ def serialize_trace(
 
     started_raw = raw.get("started_at")
     ended_raw = raw.get("ended_at")
+    started_ts = (
+        float(started_raw)
+        if isinstance(started_raw, (int, float))
+        else float(raw.get("started_at_ts") or 0.0)
+    )
+    ended_ts = (
+        float(ended_raw)
+        if isinstance(ended_raw, (int, float))
+        else float(raw.get("ended_at_ts") or 0.0)
+    )
     normalized = {
         "trace_id": str(raw.get("trace_id") or ""),
         "session_key": str(raw.get("session_key") or ""),
         "started_at": _to_iso(started_raw),
         "ended_at": _to_iso(ended_raw),
-        "started_at_ts": float(started_raw) if isinstance(started_raw, (int, float)) else 0.0,
-        "ended_at_ts": float(ended_raw) if isinstance(ended_raw, (int, float)) else 0.0,
+        "started_at_ts": started_ts,
+        "ended_at_ts": ended_ts,
         "trigger_reason": str(raw.get("trigger_reason") or ""),
         "inbound_msg_ids": list(raw.get("inbound_msg_ids") or []),
         "inbound_messages": inbound_messages,
@@ -1074,8 +1086,15 @@ def create_gui_app(
             traces = [serialize_trace(item, secret_values=_secrets()) for item in raw]
             seen_ids = {t["trace_id"] for t in traces if t.get("trace_id")}
             for item in bus.recent_traces(session_key=sk, limit=limit):
-                if item.get("trace_id") not in seen_ids:
-                    traces.insert(0, item)
+                item_tid = item.get("trace_id")
+                if not item_tid or item_tid not in seen_ids:
+                    traces.append(sanitize_secrets(item, secret_values=_secrets()))
+                    if item_tid:
+                        seen_ids.add(item_tid)
+            traces.sort(
+                key=lambda t: (float(t.get("started_at_ts") or 0.0), float(t.get("ended_at_ts") or 0.0)),
+                reverse=True,
+            )
             traces = traces[:limit]
         else:
             traces = bus.recent_traces(session_key=sk, limit=limit)

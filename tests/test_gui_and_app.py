@@ -260,7 +260,9 @@ async def test_index_html_served_support_assets_and_zero_external_cdn(gui_env):
         assert "/support-assets/alipay.jpg" in html
         assert "/support-assets/wechat-pay.png" in html
         assert "https://paypal.me/buzhengzhe" in html
-        assert "本项目始终免费、开源。赞助完全自愿，不影响软件功能、授权或问题处理。" in html
+        assert "本项目始终免费、源码可用。赞助完全自愿，不影响软件功能、授权或问题处理。" in html
+        assert "MITNC-1.0 · 完全自愿" in html
+        assert "Apache-2.0" not in html
 
         # Authorized support assets serve cleanly with strict allowlist
         r_ali = await client.get("/support-assets/alipay.jpg")
@@ -1559,3 +1561,92 @@ async def test_diagnostics_report_events_and_export_regressions_apis(tmp_path: P
             assert "TEST_ONEBOT_TOKEN_SECRET_11111" not in tr_resp.text
     finally:
         rt.db.close()
+
+
+@pytest.mark.asyncio
+async def test_trace_bus_overflow_past_maxlen_and_api_traces_ordering(gui_env):
+    bus = TraceEventBus(history_size=10)
+    base_ts = time.time() - 1000.0
+    for i in range(15):
+        bus.publish_trace(
+            TurnTrace(
+                trace_id=f"tr_bus_{i}",
+                session_key=f"group:{GROUP_ID}",
+                started_at=base_ts + i,
+                ended_at=base_ts + i + 0.5,
+                action_taken="emit_reply",
+                shadow_mode=True,
+            )
+        )
+    recent = bus.recent_traces(limit=10)
+    assert [t["trace_id"] for t in recent] == [f"tr_bus_{i}" for i in range(14, 4, -1)]
+
+    # Re-publishing an existing trace_id updates it in place at index 0 without growing past maxlen.
+    bus.publish_trace(
+        TurnTrace(
+            trace_id="tr_bus_14",
+            session_key=f"group:{GROUP_ID}",
+            started_at=base_ts + 14,
+            ended_at=base_ts + 14.9,
+            action_taken="emit_reply",
+            bubbles_emitted=[{"text": "updated delivery"}],
+            shadow_mode=True,
+        )
+    )
+    updated_recent = bus.recent_traces(limit=20)
+    assert len(updated_recent) == 10
+    assert updated_recent[0]["trace_id"] == "tr_bus_14"
+    assert updated_recent[0]["bubbles_emitted"] == [{"text": "updated delivery"}]
+    assert [t["trace_id"] for t in updated_recent] == [f"tr_bus_{i}" for i in range(14, 4, -1)]
+
+    rt, app = gui_env
+    now = time.time()
+    # Seed stale traces into the live bus that are NOT in the top-5 DB slice.
+    for i in range(6):
+        rt.trace_bus.publish_trace(
+            TurnTrace(
+                trace_id=f"tr_stale_{i}",
+                session_key=f"group:{GROUP_ID}",
+                started_at=now - 500 + i,
+                ended_at=now - 499 + i,
+                action_taken="emit_reply",
+                shadow_mode=True,
+            )
+        )
+    # Seed 8 newer traces into SQLite.
+    for i in range(8):
+        rt.db.save_turn_trace(
+            TurnTrace(
+                trace_id=f"tr_db_{i}",
+                session_key=f"group:{GROUP_ID}",
+                started_at=now - 10 + i,
+                ended_at=now - 9.5 + i,
+                action_taken="emit_reply",
+                shadow_mode=True,
+            )
+        )
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:18002") as client:
+        resp = await client.get("/api/traces", params={"limit": 5})
+        assert resp.status_code == 200
+        rows = resp.json()["traces"]
+        assert [t["trace_id"] for t in rows] == ["tr_db_7", "tr_db_6", "tr_db_5", "tr_db_4", "tr_db_3"]
+        ts_list = [t["started_at_ts"] for t in rows]
+        assert ts_list == sorted(ts_list, reverse=True)
+
+        # A brand-new bus-only trace appears at index 0 ahead of the 4 newest DB traces.
+        rt.trace_bus.publish_trace(
+            TurnTrace(
+                trace_id="tr_live_newest",
+                session_key=f"group:{GROUP_ID}",
+                started_at=now,
+                ended_at=now + 0.5,
+                action_taken="emit_reply",
+                shadow_mode=True,
+            )
+        )
+        resp2 = await client.get("/api/traces", params={"limit": 5})
+        assert resp2.status_code == 200
+        rows2 = resp2.json()["traces"]
+        assert [t["trace_id"] for t in rows2] == ["tr_live_newest", "tr_db_7", "tr_db_6", "tr_db_5", "tr_db_4"]

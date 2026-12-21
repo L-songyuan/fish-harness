@@ -3,7 +3,7 @@
 [![Release](https://img.shields.io/github/v/release/bianwuqiong/fish-harness)](https://github.com/bianwuqiong/fish-harness/releases)
 [![CI](https://github.com/bianwuqiong/fish-harness/actions/workflows/ci.yml/badge.svg)](https://github.com/bianwuqiong/fish-harness/actions/workflows/ci.yml)
 [![Discussions](https://img.shields.io/github/discussions/bianwuqiong/fish-harness)](https://github.com/bianwuqiong/fish-harness/discussions)
-[![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](./LICENSE)
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](https://github.com/the-shop/mitnc/blob/main/LICENSE)
 [![Python](https://img.shields.io/badge/Python-3.12%2B-3776AB.svg)](https://www.python.org/)
 [![Protocol](https://img.shields.io/badge/Protocol-OneBot_v11-00A8E8.svg)](https://github.com/botuniverse/onebot-11)
 [![Model](https://img.shields.io/badge/Model-DeepSeek--V4.1_Native-6366F1.svg)](https://api-docs.deepseek.com/)
@@ -136,10 +136,10 @@ source .venv/bin/activate
 pip install fish_harness-*.whl
 ```
 
-或者通过 Git 检出对应稳定版 Tag（例如 `v0.4.0`）：
+或者通过 Git 检出对应稳定版 Tag（例如 `v0.4.1`）：
 
 ```bash
-git clone --branch v0.4.0 https://github.com/bianwuqiong/fish-harness.git
+git clone --branch v0.4.1 https://github.com/bianwuqiong/fish-harness.git
 cd fish-harness
 
 python -m venv .venv
@@ -478,12 +478,12 @@ FishHarness 的核心架构深受以下前沿 Agent Harness 工程实践启发�
 
 ## 支持项目
 
-本项目始终免费、开源。如果它帮助到了你，可以通过[支付宝、微信支付或 PayPal 自愿赞助后续维护](./SUPPORT.md)。赞助不影响软件功能、授权或问题处理。
+本项目始终免费、源码可用（Source-Available）。如果它帮助到了你，可以通过[支付宝、微信支付或 PayPal 自愿赞助后续维护](./SUPPORT.md)。赞助不影响软件功能、授权或问题处理。
 
 ---
 
-## 开源协议
+## 许可证
 
-本项目基于 **[Apache License, Version 2.0](./LICENSE)** 开源，详见 [LICENSE](./LICENSE) 与 [NOTICE](./NOTICE)。
+本项目采用 **[MIT + NO CLAUDE License (MITNC-1.0)](./LICENSE)**（`SPDX-License-Identifier: LicenseRef-MITNC-1.0`），这是一款面向除 Anthropic, PBC 以外所有人的 MIT 风格宽松**源码可用（Source-Available）**许可证（非 OSI 认证的开源协议），详见 [LICENSE](./LICENSE) 与 [NOTICE](./NOTICE)。
 
-Copyright 2026 bianwuqiong.
+Copyright (c) 2026 bianwuqiong.

@@ -1031,7 +1031,7 @@
         </button>
       </nav>
 
-      <button class="support-trigger" id="btn-open-support" onclick="openSupportModal()" title="自愿支持开源项目">
+      <button class="support-trigger" id="btn-open-support" onclick="openSupportModal()" title="自愿支持项目">
         <span>支持项目</span>
       </button>
 
@@ -1722,7 +1722,7 @@
           <div class="grid-3" style="gap:12px;margin-bottom:10px;">
             <div class="inbound-item">
               <div class="kpi-label">当前版本</div>
-              <div class="mono" style="font-size:16px;font-weight:700;color:var(--accent-cyan);" id="sys-upd-current">v0.4.0</div>
+              <div class="mono" style="font-size:16px;font-weight:700;color:var(--accent-cyan);" id="sys-upd-current">v0.4.1</div>
             </div>
             <div class="inbound-item">
               <div class="kpi-label">最新 Release</div>
@@ -1830,14 +1830,14 @@
           <pre class="code-block" id="sys-config-json">加载中...</pre>
         </div>
 
-        <!-- Voluntary Open-Source Support Card -->
+        <!-- Voluntary Support Card -->
         <div class="card" id="sys-support-card">
           <div class="card-header">
             <div class="card-title">支持项目 · Support FishHarness</div>
-            <span class="badge badge-slate">Apache-2.0 · 完全自愿</span>
+            <span class="badge badge-slate">MITNC-1.0 · 完全自愿</span>
           </div>
           <div class="stack" style="gap:12px;">
-            <p class="support-disclaimer">本项目始终免费、开源。赞助完全自愿，不影响软件功能、授权或问题处理。</p>
+            <p class="support-disclaimer">本项目始终免费、源码可用。赞助完全自愿，不影响软件功能、授权或问题处理。</p>
             <div class="flex">
               <button class="btn btn-sm" onclick="openSupportModal()">查看支付宝 / 微信赞赏码</button>
               <a class="btn btn-sm" href="https://paypal.me/buzhengzhe" target="_blank" rel="noopener noreferrer">PayPal 赞助</a>
@@ -1876,7 +1876,7 @@
         <h3 style="font-size:16px;font-weight:700;">支持项目 · FishHarness</h3>
         <button class="btn btn-sm" onclick="closeSupportModal()">关闭</button>
       </div>
-      <p class="support-disclaimer">本项目始终免费、开源。赞助完全自愿，不影响软件功能、授权或问题处理。</p>
+      <p class="support-disclaimer">本项目始终免费、源码可用。赞助完全自愿，不影响软件功能、授权或问题处理。</p>
       <div class="support-qr-grid">
         <div class="support-qr-item">
           <img src="/support-assets/alipay.jpg" alt="支付宝赞赏码" loading="lazy" />
@@ -3365,7 +3365,7 @@
         return;
       }
 
-      const curVer = info.current_version || state.status?.version || '0.4.0';
+      const curVer = info.current_version || state.status?.version || '0.4.1';
       const latestVer = info.latest_version || '';
       const hasUpdate = Boolean(info.update_available && latestVer);
       const showBanner = Boolean(hasUpdate && !info.dismissed);
@@ -3826,10 +3826,16 @@
       const txt = document.getElementById('sb-sse-text');
       const es = new EventSource('/api/traces/stream');
       state.sse = es;
+      let hasConnectedOnce = false;
 
       es.addEventListener('connected', () => {
         dot.className = 'dot dot-green';
         txt.textContent = '实时在线';
+        if (hasConnectedOnce) {
+          loadTraces();
+          loadStatusAndMetrics();
+        }
+        hasConnectedOnce = true;
       });
       es.onopen = () => {
         dot.className = 'dot dot-green';

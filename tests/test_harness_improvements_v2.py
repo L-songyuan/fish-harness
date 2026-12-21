@@ -1105,3 +1105,79 @@ async def test_all_7_telemetry_stages_end_to_end_and_diagnose_cli(tmp_path: Path
     md_text = out_md.read_text(encoding="utf-8")
     assert "FishHarness" in md_text
     assert "Health" in md_text or "健康" in md_text
+
+
+@pytest.mark.asyncio
+async def test_direct_at_bot_preempts_stalled_reconsidering_ambient_turn(
+    tmp_path: Path,
+) -> None:
+    cfg = _make_cfg(
+        tmp_path,
+        group_talk_value=1.0,
+        ambient_rate_max_turns=6,
+        ambient_post_reply_cooldown_s=0.0,
+    )
+    reg = ToolRegistry()
+    register_action_tools(reg, config=cfg)
+    reg.freeze()
+
+    call1_started = asyncio.Event()
+    call1_cancelled = asyncio.Event()
+    seen_user_texts: list[str] = []
+
+    class StalledAmbientProvider:
+        def __init__(self) -> None:
+            self.n = 0
+
+        async def chat(
+            self,
+            messages: Sequence[LLMMessage],
+            *,
+            cancel_event: asyncio.Event | None = None,
+            **kwargs: Any,
+        ) -> LLMResponse:
+            del kwargs
+            self.n += 1
+            seen_user_texts.append(" ".join(str(m.content) for m in messages if m.role == "user"))
+            if self.n == 1:
+                call1_started.set()
+                assert cancel_event is not None
+                await asyncio.wait_for(cancel_event.wait(), timeout=2.0)
+                call1_cancelled.set()
+                raise StreamCancelledError("aborted stalled ambient SSE")
+            return LLMResponse(
+                tool_calls=[
+                    LLMToolCall(
+                        id="c_at_reply",
+                        name="emit_reply",
+                        arguments=json.dumps({"bubbles": [{"text": "在呢，这就评价"}]}),
+                    )
+                ]
+            )
+
+    sk = SessionKey(chat_type="group", chat_id=GROUP_ID)
+    loop = AgentLoop(cfg, StalledAmbientProvider(), reg, event_store=InMemoryEventStore())  # type: ignore[arg-type]
+    actor = SessionActor(sk, cfg, loop, preempt_grace_window_s=0.03)
+    try:
+        actor._reconsidering = True
+        actor.enqueue(_make_inbound(msg_id="amb_stall_1", sender_id=HUMAN_A, text="在室外自习室冻僵了"))
+        await asyncio.wait_for(call1_started.wait(), timeout=2.0)
+        # Wait past preempt_grace_window_s so normal grace preemption would NOT fire.
+        await asyncio.sleep(0.07)
+        # Different user sends direct @bot -> must preempt stalled reconsidering ambient immediately.
+        actor.enqueue(_make_inbound(msg_id="at_direct_1", sender_id=HUMAN_B, text="@FishBot 评价一下", mentions_bot=True))
+        await asyncio.wait_for(call1_cancelled.wait(), timeout=1.0)
+        await actor.wait_idle(timeout=2.0)
+        assert actor._reconsidering is False
+    finally:
+        await actor.close()
+
+    assert call1_cancelled.is_set()
+    assert len(seen_user_texts) == 2
+    assert "在室外自习室冻僵了" in seen_user_texts[1]
+    assert "@FishBot 评价一下" in seen_user_texts[1]
+    traces = loop.trace_bus.recent_traces()
+    assert traces[0].action_taken == "emit_reply"
+    assert traces[0].trigger_reason == "at_bot"
+    assert traces[1].action_taken == "preempted"
+    assert traces[1].trigger_reason == "ambient_human_group"
