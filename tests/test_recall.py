@@ -431,18 +431,22 @@ async def test_recall_concurrent_with_provider_failure_keeps_surviving_questions
         await actor.close()
 
 
+def _read_registry():
+    reg = ToolRegistry()
+    reg.register(
+        LLMToolSpec(name="lookup", parameters={}, description="fixture", read_only=True),
+        lambda *_: ToolExecutionResult(tool_call_id="", name="lookup", output="只读结果"),
+    )
+    return reg
+
+
 async def test_withdrawal_after_committed_read_resumes_once_without_duplicate_input(tmp_path):
     async def remove_history(kwargs):
         actor.recall("1", A)
         return action("emit_reply", bubbles=["旧草稿"])
 
-    reg = ToolRegistry()
-    reg.register(
-        LLMToolSpec(name="lookup", parameters={}, description="fixture", read_only=True),
-        lambda *_: ToolExecutionResult(tool_call_id="", name="lookup", output="旧资料"),
-    )
     bot = Provider(action(), action("lookup"), remove_history, action("emit_reply", bubbles=["新的回答"]))
-    actor, sent = make_actor(tmp_path, bot, registry=reg)
+    actor, sent = make_actor(tmp_path, bot, registry=_read_registry())
     try:
         actor.enqueue(msg("1", "旧话题"))
         await actor.wait_idle(timeout=2)
@@ -488,3 +492,91 @@ async def test_withdrawal_after_compression_suppresses_summary_not_its_neighbour
             assert "蓝鲸" not in str(bot.inputs[0]) and "保留这轮" in str(bot.inputs[0])
         finally:
             await actor.close()
+
+
+@pytest.mark.parametrize("direct", [True, False])
+@pytest.mark.parametrize("speak", [True, False])
+async def test_recall_resume_reclassifies_remaining_speakers_and_charges_once(tmp_path, direct, speak):
+    observed = []
+
+    async def withdraw(kwargs):
+        actor.recall("1", A)
+        return action("emit_reply", bubbles=["失效"])
+
+    async def resume(kwargs):
+        observed.append(
+            (actor._active_turn_trigger_reason, actor._active_turn_speakers.copy(), len(actor._ambient_turn_times))
+        )
+        return action("emit_reply", bubbles=["可以"]) if speak else action()
+
+    provider = Provider(action("lookup"), withdraw, resume)
+    actor, sent = make_actor(tmp_path, provider, registry=_read_registry())
+    try:
+        actor.enqueue(msg("1", "撤回的问题", mentions_bot=direct))
+        actor.enqueue(msg("2", "能去吗", B))
+        await actor.wait_idle(timeout=2)
+        assert observed == [("ambient_human_group", {B}, 1)]
+        assert len(actor._ambient_turn_times) == int(speak)
+        assert sent == (["可以"] if speak else [])
+        assert actor.agent_loop.trace_bus.recent_traces()[0].trigger_reason == "ambient_human_group"
+        batches = [e for e in actor.agent_loop.event_store.list_events(GROUP) if e.kind == "inbound_batch"]
+        assert len(batches) == 1
+    finally:
+        await actor.close()
+
+
+async def test_recall_wins_over_direct_message_arriving_before_cancellation_finishes(tmp_path):
+    async def withdraw(kwargs):
+        actor.recall("1", A)
+        actor.enqueue(msg("2", "新的直接提问", B, mentions_bot=True))
+        return action("emit_reply", bubbles=["旧答复"])
+
+    provider = Provider(withdraw, action("emit_reply", bubbles=["新答复"]))
+    actor, sent = make_actor(tmp_path, provider)
+    try:
+        actor._reconsidering = True
+        actor.enqueue(msg("1", "原消息"))
+        await actor.wait_idle(timeout=2)
+        last, interrupted = actor.agent_loop.trace_bus.recent_traces()
+        assert interrupted.preemption_reason == "recalled"
+        assert last.trigger_reason == "at_bot"
+        assert sent == ["新答复"] and not actor._reconsidering
+        assert "原消息" not in str(provider.inputs[-1][-1].content)
+    finally:
+        await actor.close()
+
+
+@pytest.mark.parametrize("arriving", ["direct", "ambient", "error"])
+async def test_pending_input_survives_ambient_resume_after_withdrawn_mention(tmp_path, arriving):
+    during_resume = []
+
+    async def withdraw(kwargs):
+        actor.recall("1", A)
+        return action()
+
+    async def resume(kwargs):
+        # Ensure the pending timer expires before the resumed call completes.
+        actor.enqueue(msg("3", "接着问", B, mentions_bot=arriving == "direct"))
+        await asyncio.sleep(0.01)
+        during_resume.append((kwargs["cancel_event"].is_set(), actor._active_cancel_reason))
+        if arriving == "error":
+            raise RuntimeError("synthetic resumed inference failure")
+        return action("emit_reply", bubbles=["过时回答"])
+
+    provider = Provider(action("lookup"), withdraw, resume, action("emit_reply", bubbles=["最新回答"]))
+    actor, sent = make_actor(tmp_path, provider, registry=_read_registry())
+    actor._reconsidering = arriving == "direct"
+    try:
+        actor.enqueue(msg("1", "鱼，几点", mentions_bot=True))
+        actor.enqueue(msg("2", "能去吗", B))
+        await actor.wait_idle(timeout=2)
+        assert during_resume == ([(True, "direct_preempt_ambient")] if arriving == "direct" else [(False, "")])
+        assert sent == ["最新回答"] and not actor._reconsidering
+        assert len(actor._ambient_turn_times) == (0 if arriving == "direct" else 1)
+        batches = [
+            e.payload["events"] for e in actor.agent_loop.event_store.list_events(GROUP) if e.kind == "inbound_batch"
+        ]
+        assert [[m["msg_id"] for m in batch] for batch in batches] == [["1", "2"], ["3"]]
+        assert "能去吗" in str(provider.inputs[-1]) and "鱼，几点" not in str(provider.inputs[-1])
+    finally:
+        await actor.close()
